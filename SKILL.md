@@ -1,0 +1,55 @@
+---
+name: rocq-proof
+description: Rocq（Coq）の .v ファイルで、定義・記法・補題の調査、証明失敗の診断、tactic の比較、依存先を含むビルド、仮定とカーネルの検査を行う。
+---
+
+# Rocq の証明と検証
+
+[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R` を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。対象パスを渡さない `about`・`search`・`verify`・`stop` では `--root DIR` でルートを指定できる。
+
+## 証明に使うものを探す
+
+| 目的 | コマンド |
+| --- | --- |
+| 証明本体を省いて公開宣言を一覧する | `rocq-proof outline Syntax.v Typing.v` |
+| 名前・型から補題を探す | `rocq-proof search add_succ`、`rocq-proof search '(_ && _ = _)'` |
+| 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod` |
+| 使用位置で見える名前を確認する | `rocq-proof about H lemma1 --in File.v:42` |
+
+`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞る。結果は既定 15 件。`--limit N` で増やせる。
+
+`about --in` は指定行の直前までを読み、行を省くと末尾まで読む。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
+
+## 失敗を調べ、候補を比較する
+
+まず `rocq-proof check File.v`。失敗位置と診断、該当する型の差分・名前候補・引数情報、先頭ゴールの仮説と結論、残りの結論を読む。進展がなければ同じ編集を繰り返さず、前提とゴールを照合して候補を試す。
+
+```sh
+rocq-proof probe File.v
+rocq-proof probe File.v:42:2 --try 'rewrite H' --try 'now rewrite <- H'
+rocq-proof probe File.v:42 -e 'Check @eq_trans.' -e 'Show.'
+```
+
+`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
+
+Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
+
+## 検証範囲を選ぶ
+
+- **定理の仮定**を確認するには `rocq-proof check File.v --closed lemma1 lemma2`。コンパイル、カーネル検査、`Print Assumptions` を行う。ソースへの検査文の追記は不要。
+- **変更の影響**は `rocq-proof verify --dependents Common.v` で変更元から利用先まで、対象を絞るなら `rocq-proof verify A.v B.v` で指定モジュールと必要な依存先をビルドする。全体監査は省略する。`--closed` を付けると対象のカーネルと仮定も検査する。
+- **最終検証**は指定のハーネス、またはプロジェクト全体に対して次を実行する。増分診断や部分ビルドだけで全体の成立を報告しない。
+
+```sh
+rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v Demo.Main.sound
+```
+
+全体の `verify` は、まず公理などの仮定・`Admitted`・検査回避を検出する。`--entry FILE.v ...` は指定した入口からの到達性、`--no-section-vars [PREFIX ...]` は全体または指定パス以下のセクション変数も検査する。違反時はビルド前に終了する。規模・証明の重複候補・ファイル分割の警告は見直しの目安にする。
+
+合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べる。公理を許可する場合だけ `--allow-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
+
+### CI と計測
+
+- `verify --static` は Rocq を起動せずソースだけを監査し、違反時は終了コード 1 を返す。`--json` を加えると標準出力に `files`、`total_loc`、`largest_files`（各要素は `file` と `loc`）、`critical_path_depth` などを出す。依存関係はソースの Require から推定する。
+- `check` と `verify` はキャッシュを再利用する。`--rebuild` で再コンパイルし、`verify --slow [N]` で遅いモジュールを既定 5 件表示する。`verify --export-vo DIR` は成功後に相対パスを保ってオブジェクトを出力する。
+- `ROCQ_PROOF_JOBS` は並列数（既定は CPU 数と 8 の小さい方）、`ROCQ_PROOF_TIMEOUT` は 1 回の起動あたりの秒数（既定 120、0 は無制限）。`verify` では `-j N` と `--timeout SEC` が優先される。

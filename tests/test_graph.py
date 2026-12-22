@@ -1,0 +1,200 @@
+"""Project-wide dependency scheduling, cache provenance and source search."""
+
+from proof_cli import ProofCLI
+
+
+class GraphTest(ProofCLI):
+    def test_dependents_verify_downstream_closure_and_skip_unrelated_failures(self):
+        (self.root / "Base.v").write_text("Definition value := 1.\n")
+        (self.root / "Middle.v").write_text("Require Export Base.\n")
+        (self.root / "Side.v").write_text("Require Import Base. Definition copy := value.\n")
+        (self.root / "Excluded.v").write_text("Require Import Missing. Axiom unrelated : False.\n")
+        self.file.write_text("Require Import Middle. Theorem one : value = 1. reflexivity. Qed.\n")
+        args = ("verify", "--dependents", "Base.v", "-j", "2")
+        out = self.invoke(*args, "--closed", "Example.v", "--export-vo", "objects")
+        self.assertIn("verified 4 modules", out)
+        self.assertIn("closed assumptions verified: 1", out)
+        self.assertEqual({p.stem for p in (self.root / "objects").glob("*.vo")},
+                         {"Base", "Middle", "Side", "Example"})
+        (self.root / "Base.v").write_text("Definition value := 2.\n")
+        failed = self.invoke(*args, ok=False)
+        self.assertIn("module Example.v failed", failed)
+        self.assertIn("1 failed, 0 blocked, 3 built", failed)
+        self.assertNotIn("Excluded", failed)
+
+    def test_dependent_seeds_discover_the_nested_project_and_repeat(self):
+        sub = self.root / "project"
+        sub.mkdir()
+        (sub / "_CoqProject").write_text("-Q . Inner\n")
+        for name in ("First", "Second", "Third", "Extra"):
+            (sub / f"{name}.v").write_text("Goal True. exact I. Qed.\n")
+        out = self.invoke("verify", "--dependents", str(sub / "First.v"), "project/Second.v",
+                          "--dependents", "project/Third.v", "project/First.v")
+        self.assertIn("verified 3 modules", out)
+        self.assertNotIn("rocq check", out)
+        out = self.invoke("verify", "--root", "project", "--dependents", "First.v")
+        self.assertIn("1 cached", out)
+        for src in ("Unknown.v", "../First.v"):
+            self.invoke("verify", "--root", "project", "--dependents", src, ok=False)
+
+    def test_full_verification_rejects_cached_postulates_and_bypasses(self):
+        (self.root / "Base.v").write_text("(* header *)\n  Axiom missing : False.\n")
+        self.file.write_text("Require Import Base. Definition bad := missing.\n")
+        self.assertIn("2 built", self.invoke("verify", "Example.v"))
+        self.assertIn("2 cached", self.invoke("verify", "Example.v"))
+        out = self.invoke("verify", ok=False)
+        self.assertIn("POSTULATE Base.v:2", out)
+        self.assertNotIn("verified", out)
+        self.file.write_text("Time Unset Guard Checking.\n")
+        self.assertIn("BYPASS Example.v", self.invoke("verify", ok=False))
+        self.file.write_text("(* Axiom ignored : False. *) Print Assumptions I.\n")
+        self.invoke("verify", "Example.v")
+
+    def test_legacy_stamp_and_unverified_target_cannot_satisfy_verify(self):
+        self.file.write_text("Axiom missing : False. Print Assumptions missing.\n")
+        self.invoke("check", "Example.v")
+        obj, = self.tmpdir.glob("*/*.vo")
+        obj.with_suffix(".verified-v2").write_text("ok\n")
+        out = self.invoke("verify", "Example.v", ok=False)
+        self.assertIn("0 of 1 Print Assumptions checks closed", out)
+
+    def test_verification_matches_the_exact_cached_object(self):
+        self.file.write_text("Print Assumptions I.\n")
+        self.invoke("verify")
+        obj, = self.tmpdir.glob("*/*.vo")
+        obj.write_bytes(b"replaced object")
+        self.assertIn("1 built", self.invoke("verify"))
+        self.assertIn("1 cached", self.invoke("verify"))
+
+    def test_reuse_recompiles_corrupt_or_unattested_objects(self):
+        self.file.write_text("Definition x := 1.\n")
+        args = ("check", "Example.v")
+        self.assertNotIn("reused target", self.invoke(*args))
+        obj, = self.tmpdir.glob("*/*.vo")
+        obj.write_bytes(b"broken")
+        self.assertNotIn("reused target", self.invoke(*args))
+        self.assertIn("reused target", self.invoke(*args))
+        obj.with_suffix(".compiled").unlink()
+        self.assertNotIn("reused target", self.invoke(*args))
+        self.assertIn("reused target", self.invoke(*args))
+
+    def test_reuse_requires_unchanged_target_and_dependencies(self):
+        base = self.root / "Base.v"
+        base.write_text("Definition x := 1.\n")
+        self.file.write_text("Require Import Base. Lemma one : x = 1. reflexivity. Qed.\n")
+        args = ("check", "Example.v")
+        self.assertNotIn("reused target", self.invoke(*args))
+        self.assertIn("reused target", self.invoke(*args))
+        for options in (("--slow",), ("--closed", "one"), ("--rebuild",)):
+            with self.subTest(options=options):
+                self.assertNotIn("reused target", self.invoke(*args, *options))
+        self.invoke(*args, "--closed", "unknown", ok=False)
+        base.write_text("Definition x := 2.\n")
+        self.invoke(*args, ok=False)
+        self.file.write_text("Require Import Base. Definition two := x.\n")
+        self.invoke("verify")
+        self.assertIn("reused target", self.invoke(*args))
+        self.file.write_text("Require Import Base. Definition invalid : False := x.\n")
+        self.invoke(*args, ok=False)
+
+    def test_keep_going_blocks_only_descendants_and_bounds_output(self):
+        (self.root / "Bad.v").write_text("Definition nope : False := I.\n")
+        (self.root / "Other.v").write_text("Require Import Missing.\n")
+        (self.root / "Child.v").write_text("Require Import Bad.\n")
+        (self.root / "Grandchild.v").write_text("Require Import Child.\n")
+        (self.root / "Good.v").write_text("Definition x := 1.\n")
+        self.file.write_text("Require Import Good. Definition y := x.\n")
+        args = ("verify", "-j", "2", "--export-vo", "out")
+        out = self.invoke(*args, ok=False)
+        self.assertIn("module Bad.v failed", out)
+        self.assertIn("module Other.v failed", out)
+        self.assertIn("BLOCKED Child.v by Bad.v", out)
+        self.assertIn("BLOCKED Grandchild.v by Child.v", out)
+        self.assertIn("2 failed, 2 blocked, 2 built", out)
+        self.assertNotIn("rocq check succeeded", out)
+        self.assertFalse((self.root / "out").exists())
+        for i in range(10):
+            (self.root / f"Fail{i}.v").write_text("Definition bad : True := O.\n")
+        limited = self.invoke(*args, ok=False)
+        self.assertEqual(limited.count(".v failed"), 10)
+        self.assertIn("12 failed, 2 blocked, 0 built, 2 cached", limited)
+        serial = self.invoke("verify", "-j", "1", "Bad.v", "Other.v", "Child.v", ok=False)
+        self.assertIn("2 failed, 1 blocked", serial)
+
+
+class SearchTest(ProofCLI):
+    def test_public_api_and_normalized_type_filters(self):
+        self.file.write_text(
+            'Local Definition private := 0.\n#[local] Lemma hidden : True. exact I. Qed.\n'
+            'Section S. Variable a : nat. Definition inner := a. End S.\n'
+            'Module Type Sig. Parameter required : nat. End Sig.\n'
+            'Module Export M. Definition double (n : nat) : nat := n + n.\n'
+            'Inductive color := Red | Blue. Record box := { contents : color }.\n'
+            'Notation "x ++ y" := (x + y) (at level 50).\n'
+            'Lemma red : forall c : color,\n  c = c. Proof. reflexivity. Qed.\n'
+            'End M. Theorem top : True. Proof. exact I. Qed.\n')
+        (self.root / "Other.v").write_text("Corollary outside : True. exact I. Qed.\n")
+        out = self.invoke("outline", str(self.file))
+        for part in ("Example.M.double", "Example.M.color", "Example.M.box", "Example.M.x ++ y",
+                     "Example.M.red", "Example.top", "contents : color", '"x ++ y"',
+                     "Lemma red : forall c : color, c = c"):
+            self.assertIn(part, out)
+        for part in ("private", "hidden", "inner", "required", "outside", "n + n", "reflexivity"):
+            self.assertNotIn(part, out)
+        self.assertIn("Other.outside", self.invoke("outline", "Example.v", "Other.v"))
+        (self.root / "Bad.txt").write_text("Not a proof")
+        for path in ("Bad.txt", "Missing.v"):
+            self.assertIn(path, self.invoke("outline", path, ok=False))
+
+    def test_api_preserves_quoted_types_and_skips_proof_declarations(self):
+        self.file.write_text(
+            'Lemma text : "a := b. c" = "a := b. c". Proof using.\n'
+            'Notation temp := True. reflexivity. Qed.\n'
+            'Definition public : nat := 0.\n')
+        out = self.invoke("outline", "Example.v")
+        self.assertIn('Lemma text : "a := b. c" = "a := b. c"', out)
+        self.assertIn("Example.public", out)
+        self.assertNotIn("temp", out)
+
+    def test_search_qualified_module_context_and_statements(self):
+        (self.root / "_CoqProject").write_text("-Q theories Demo\n")
+        sub = self.root / "theories" / "Core"
+        sub.mkdir(parents=True)
+        (sub / "Syntax.v").write_text(
+            "(* (* nested *) Lemma tsub_fake_tren : False. *)\n"
+            'Definition text := "fake. Lemma tsub_string_tren : False.".\n'
+            "Module Inner. Section Params.\n"
+            "Local Lemma tsub_tren' (n : nat)\n"
+            "  (* note *) : let x := n in x = n.\n"
+            "Proof. reflexivity. Qed. End Params.\n"
+            "Definition tsub_nat_tren (n : nat) : nat := Nat.add n n.\n"
+            "End Inner. Lemma tsub_tren : True. Proof. exact I. Qed.\n"
+            "Definition incomplete\n"
+        )
+        args = ("search", "tsub", "tren")
+        out = self.invoke(*args)
+        self.assertIn("theories/Core/Syntax.v:4  Demo.Core.Syntax.Inner.tsub_tren'", out)
+        self.assertIn("let x := n in x = n", out)
+        self.assertIn("Definition tsub_nat_tren (n : nat) : nat", out)
+        self.assertNotIn("fake", out)
+        self.assertNotIn("string", out)
+        self.assertIn("more matches", self.invoke(*args, "--limit", "1"))
+
+    def test_search_ranks_names_and_scopes_by_module_or_file(self):
+        (self.root / "A.v").write_text("Lemma first : keyword. Admitted.\n")
+        self.file.write_text("Definition keyword := True.\nLemma other : keyword. exact I. Qed.\n")
+        out = self.invoke("search", "keyword")
+        self.assertLess(out.index("Example.keyword"), out.index("A.first"))
+        for scope in ("Example", str(self.file)):
+            out = self.invoke("search", "keyword", "--in", scope)
+            self.assertNotIn("A.first", out)
+            self.assertIn("Example.keyword", out)
+        self.invoke("search", "keyword", "--in", "Missing.v", ok=False)
+
+    def test_semantic_file_search_and_source_fallback(self):
+        self.file.write_text("Definition custom (x:nat) := x.\nTheorem abc : custom 1=1. reflexivity. Qed.\n")
+        args = ("search", "(custom _ = _)")
+        self.assertIn("Example.abc", self.invoke(*args))
+        self.assertIn("Example.abc", self.invoke(*args, "--in", "Example.v"))
+        self.invoke("check", "Example.v")
+        self.assertIn("abc : custom 1 = 1", self.invoke(*args, "--in", "Example.v"))

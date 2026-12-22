@@ -1,0 +1,126 @@
+"""Read the kernel trust summary and marked Print Assumptions responses."""
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from rocq_diagnostics import ProofError, marker_text, qualified_names
+
+
+CONTEXT_FIELDS = {
+    "Axioms": "axioms",
+    "Constants/Inductives relying on type-in-type": "type_in_type",
+    "Constants/Inductives relying on unsafe (co)fixpoints": "unsafe_fixpoints",
+    "Inductives whose positivity is assumed": "assumed_positivity",
+}
+SAFE_THEORY = ["Rewrite rules are not allowed", "Set is predicative"]
+
+
+def parse_kernel_context(log: str) -> dict[str, list[str]]:
+    context: dict[str, list[str]] = {"theory": []}
+    for section in re.split(r"(?m)^\* ", log)[1:]:
+        label, _, value = section.strip().partition(":")
+        value = value.strip()
+        if label == "Theory":
+            context["theory"].append(value)
+            continue
+        key = CONTEXT_FIELDS.get(label)
+        if not key or key in context or not value:
+            raise ProofError(f"unexpected rocq check context: {section.strip()}")
+        context[key] = [] if value == "<none>" else value.split()
+    for label, key in CONTEXT_FIELDS.items():
+        if key not in context:
+            raise ProofError(f"missing rocq check context: {label}")
+    return context
+
+
+def require_safe_context(context: dict[str, list[str]], allowed: list[str]) -> None:
+    errors = []
+    if sorted(context["theory"]) != SAFE_THEORY:
+        errors.append("expected " + " and ".join(SAFE_THEORY) +
+                      ", got " + (", ".join(context["theory"]) or "<missing>"))
+    for label, key in CONTEXT_FIELDS.items():
+        names = context[key]
+        if key == "axioms":
+            names = [name for name in names if name not in allowed]
+        if names:
+            errors.append(f"{label}: {', '.join(names)}")
+    if errors:
+        raise ProofError("rocq check rejected unsafe context\n" + "\n".join(errors))
+
+
+def assumptions_allowed(response: str, allowed: set[str]) -> bool:
+    if response == "Closed under the global context":
+        return True
+    if not allowed or not response.startswith("Axioms:\n"):
+        return False
+    # Types may wrap onto indented lines. Unsafe assumptions have no 'name :'
+    # header and must fail even when the constant itself was allowlisted.
+    entries = [line for line in response.splitlines()[1:] if line and not line[0].isspace()]
+    for entry in entries:
+        name, sep, _ = entry.partition(" :")
+        if not sep or name not in allowed:
+            return False
+    return bool(entries)
+
+
+@dataclass
+class AssumptionQueries:
+    marker: str
+    names: list[str]
+    allowed: list[str]
+    modules: tuple[str, ...] = ()
+
+    def commands(self, *, locate: Iterable[str] = ()) -> str:
+        qualified_names(self.names)
+        lines = []
+        if self.modules:
+            qualified_names(list(self.modules), "module")
+            lines.append(f"Require Import {' '.join(self.modules)}.")
+        lines.append(f"About {self.marker}.")
+        # Locate relates kernel names to the spelling used after imports. It
+        # also exposes same-named constants shadowed by later target modules.
+        lines.extend(f"Locate {name}." for name in dict.fromkeys([*self.allowed, *locate]))
+        for name in self.names:
+            lines.extend([f"About {self.marker}Next.", f"Print Assumptions {name}."])
+        return "\n".join(lines) + "\n"
+
+    def parse(self, log: str, *, failed: bool = False) -> tuple[str, list[str]]:
+        before, sep, checks = log.partition(marker_text(self.marker))
+        locations, *responses = checks.split(marker_text(self.marker + "Next"))
+        if failed and not responses:
+            raise ProofError(log.strip() or "assumption query compilation failed")
+        if not sep or len(responses) > len(self.names) or (not failed and len(responses) != len(self.names)):
+            raise ProofError("unexpected Print Assumptions response count for " + ", ".join(self.names))
+        error = responses.pop() if failed else None
+
+        spellings = set(self.allowed)
+        candidates: dict[str, set[str]] = {}
+        for full, short in re.findall(
+            r"(?m)^Constant (\S+)(?:\s+\(shorter name to refer to it in current context is (\S+)\))?$",
+            locations,
+        ):
+            if full in self.allowed and short:
+                spellings.add(short)
+            module, _, name = full.rpartition(".")
+            if module in self.modules:
+                candidates.setdefault(name, set()).add(full)
+
+        failures = []
+        for name, response in zip(self.names, responses):
+            matches = candidates.get(name, set())
+            if len(matches) > 1:
+                failures.append(f"ambiguous {name}: {', '.join(sorted(matches))}")
+            elif not assumptions_allowed(response.strip(), spellings):
+                failures.append(f"{name}: {response.strip()}")
+        if error is not None:
+            # Compilation stops at the first unknown reference. Locate has
+            # already reported other missing names in the same batch.
+            name = self.names[len(responses)]
+            detail = error.rpartition("Error:")[2].strip() or "assumption query compilation failed"
+            failures.append(f"{name}: {detail}")
+            missing = set(re.findall(r"(?m)^No object of (?:basename|suffix)\s+(\S+)$", locations))
+            for name in self.names[len(responses) + 1:]:
+                if name in missing:
+                    failures.append(f"{name}: not found")
+        return before, failures

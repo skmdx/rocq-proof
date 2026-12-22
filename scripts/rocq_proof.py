@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""Check and inspect Rocq proofs in isolated source trees with reusable compiled objects."""
+
+import argparse
+import collections
+import concurrent.futures
+import functools
+import graphlib
+import hashlib
+import math
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterable
+from pathlib import Path
+
+from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
+from rocq_recovery import explain
+from rocq_source import (
+    SENTENCE_START, library_name, selected_sources, strip_comments_and_strings, theorem_names,
+)
+from rocq_diagnostics import (
+    Compilation, ProofError, Report, RocqTimeout, Step, bounded, byte_offset,
+    excerpt, failure_offset, location, marker_text, qualified_names, read_trials,
+    trace, trial_commands,
+)
+
+
+def project_path(path: Path) -> Path:
+    if path.is_absolute() or ".." in path.parts or re.search(r"[\s:#$\\]", str(path)):
+        raise ProofError(f"expected a project-relative path without Make metacharacters: {path}")
+    return path
+
+
+DEFAULT_TIMEOUT = 120.0
+
+PRINT_ASSUMPTIONS_RE = re.compile(rf"{SENTENCE_START}Print\s+Assumptions\s+[\w'.]+\s*\.")
+# Earlier stamps did not identify which object passed the assumptions audit.
+VERIFIED_SUFFIX = ".verified-v3"
+COMPILED_SUFFIX = ".compiled"
+
+
+def default_jobs() -> int:
+    nproc = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return min(8, nproc or 1)
+
+
+def discover_root(anchor: Path) -> Path:
+    for directory in (anchor, *anchor.parents):
+        if (directory / "_CoqProject").is_file():
+            return directory
+    return anchor
+
+
+def load_coqproject(root: Path) -> list[tuple[str, str, str]]:
+    cfg = root / "_CoqProject"
+    if not cfg.is_file():
+        return []
+    tokens: list[str] = []
+    for raw in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            tokens.extend(shlex.split(line))
+    maps: list[tuple[str, str, str]] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in ("-Q", "-R") and i + 2 < len(tokens):
+            maps.append((tokens[i], tokens[i + 1], tokens[i + 2]))
+            i += 3
+        else:
+            i += 1
+    return maps
+
+
+def stage(root: Path, tree: Path, mappings: list[tuple[str, str, str]]) -> list[Path]:
+    """Copy local sources only. Never import an old .vo from the checkout."""
+    for _, folder, _ in mappings:
+        if folder != "." and not (root / project_path(Path(folder))).is_dir():
+            raise ProofError(f"missing library directory: {folder}")
+    sources = set(root.glob("*.v"))
+    for _, folder, _ in mappings:
+        base = root if folder == "." else root / folder
+        for candidate in base.rglob("*.v"):
+            rel_parts = candidate.relative_to(root).parts
+            if not any(part.startswith(".") or part == "_build" for part in rel_parts):
+                sources.add(candidate)
+    staged: list[Path] = []
+    for src in sorted(sources):
+        rel = project_path(src.relative_to(root))
+        dest = tree / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        staged.append(rel)
+    return staged
+
+
+def cache_dir() -> Path:
+    # Scratch belongs to one job. Keep compiled dependencies across jobs.
+    cache = Path(tempfile.gettempdir()) / f"rocq-proof-{os.getuid()}"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = cache.lstat()
+    if cache.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ProofError(f"expected a private, owned cache directory: {cache}")
+    return cache
+
+
+def object_digest(obj: Path) -> bytes:
+    with obj.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def new_marker() -> str:
+    return "RocqProof" + secrets.token_hex(10)
+
+
+class Project:
+    def __init__(self, tree: Path, cache: Path, args: argparse.Namespace):
+        self.tree, self.cache, self.args = tree, cache, args
+        self.flags = [item for mapping in args.maps for item in mapping]
+        self.built = self.reused = 0
+        self.target_key: str | None = None
+        self.target_reused = False
+
+    @functools.cached_property
+    def rocq(self) -> str:
+        rocq = shutil.which("rocq")
+        if not rocq:
+            raise ProofError("rocq is not on PATH")
+        return rocq
+
+    def run(self, *args: str, allow_failure: bool = False) -> subprocess.CompletedProcess:
+        timeout = self.args.timeout
+        try:
+            result = subprocess.run([self.rocq, *args], cwd=self.tree, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            message = f"timeout after {timeout}s: rocq {args[0]} {args[-1]}"
+            raise RocqTimeout(message, error.stdout or b"") from error
+        if result.returncode and not allow_failure:
+            raise ProofError(result.stdout.strip() or f"rocq {args[0]} exited {result.returncode}")
+        return result
+
+    def dependencies(self, targets: list[Path]) -> dict[Path, list[Path]]:
+        # Restrict warnings and the parsed Make rules to the targets' closure.
+        target_args = [str(t) for t in targets]
+        order = self.run("dep", "-sort", *self.flags, *target_args).stdout.split()
+        paths = [project_path(Path(item)) for item in order]
+        if not paths or any(t not in paths for t in targets) or any(p.suffix != ".v" for p in paths):
+            raise ProofError("unexpected rocq dep -sort output: " + " ".join(order))
+        graph = self.dependency_rules(paths)
+        if set(paths) != graph.keys():
+            raise ProofError("dependency rules disagree with rocq dep -sort")
+        return {p: graph[p] for p in paths}
+
+    def dependency_rules(self, sources: list[Path], *, discovery: bool = False) -> dict[Path, list[Path]]:
+        # Let the compiler report unresolved imports per branch during verify.
+        # A global dep error would prevent even independent builds from running.
+        rules = self.run("dep", "-w", "-module-not-found", *self.flags, *map(str, sources)).stdout
+        graph = {}
+        for line in rules.splitlines():
+            left, _, right = line.partition(": ")
+            if not left.split() or not left.split()[0].endswith(".vo"):
+                if line:
+                    print(line, file=sys.stderr)
+                continue
+            src = Path(left.split()[0]).with_suffix(".v")
+            inputs = [Path(word) for word in right.split()]
+            if not discovery and any(f.suffix == ".v" and f != src for f in inputs):
+                raise ProofError(f"Load dependencies are unsupported: {src}")
+            graph[src] = [p.with_suffix(".v") for p in inputs if p.suffix == ".vo"]
+        return graph
+
+    def dependents(self, staged: list[Path]) -> list[Path]:
+        seeds = selected_sources(self.args.dependents, staged, "--dependents")
+        graph = self.dependency_rules(staged, discovery=True)
+        if set(staged) != graph.keys():
+            raise ProofError("dependency rules disagree with staged sources")
+        consumers = collections.defaultdict(list)
+        for src, imports in graph.items():
+            for dep in imports:
+                consumers[dep].append(src)
+        selected = set(seeds)
+        pending = collections.deque(seeds)
+        while pending:
+            for src in consumers[pending.popleft()]:
+                if src not in selected:
+                    selected.add(src)
+                    pending.append(src)
+        return sorted(selected)
+
+    def compile(self, path: Path) -> Compilation:
+        try:
+            result = self.run("compile", "-q", *self.flags, "-time", str(path), allow_failure=True)
+        except RocqTimeout as error:
+            log, spans = trace(error.output)
+            if spans:
+                log += "\nlast completed: " + excerpt((self.tree / path).read_bytes(), spans[-1])
+            return Compilation(124, f"{log}\n{error}", spans, timeout=True)
+        return Compilation(result.returncode, *trace(result.stdout))
+
+    @functools.cached_property
+    def _version(self) -> str:
+        return self.run("--print-version").stdout
+
+    @functools.cached_property
+    def coqlib(self) -> Path:
+        for line in self.run("c", "-config").stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "COQLIB" and value:
+                return Path(value)
+        raise ProofError("rocq c -config did not report COQLIB")
+
+    def cache_keys(self, graph: dict[Path, list[Path]]) -> dict[Path, str]:
+        settings = (self.rocq, self._version, self.flags, os.getenv("ROCQPATH"), os.getenv("COQPATH"))
+        keys: dict[Path, str] = {}
+        for src, deps in graph.items():
+            unknown = [dep for dep in deps if dep not in keys]
+            if unknown:
+                raise ProofError(f"unresolved local dependencies of {src}: {unknown}")
+            inputs = (settings, str(src), [keys[dep] for dep in deps])
+            keys[src] = hashlib.sha256(repr(inputs).encode() + (self.tree / src).read_bytes()).hexdigest()
+        return keys
+
+    def restore(self, src: Path, key: str, *, verified: bool = False) -> bool:
+        stamps = (VERIFIED_SUFFIX,) if verified else (VERIFIED_SUFFIX, COMPILED_SUFFIX)
+        item = self.cache / f"{key}.vo"
+        if getattr(self.args, "rebuild", False) or not item.is_file() or not item.stat().st_size:
+            return False
+        evidence = {stamp.read_bytes() for stamp in map(item.with_suffix, stamps) if stamp.is_file()}
+        if not evidence:
+            return False
+        obj = self.tree / src.with_suffix(".vo")
+        shutil.copyfile(item, obj)
+        # A concurrent check may have republished the same key without auditing.
+        if object_digest(obj) not in evidence:
+            obj.unlink()
+            return False
+        return True
+
+    def _publish_cache(self, src: Path, key: str, *, audited: bool) -> None:
+        obj = self.tree / src.with_suffix(".vo")
+        if not obj.is_file() or not obj.stat().st_size:
+            raise ProofError(f"missing object for {src}")
+        # Publish atomically even when Scratch is on another filesystem.
+        with tempfile.TemporaryDirectory(dir=self.cache) as staging:
+            pending = Path(staging) / f"{key}.vo"
+            shutil.copyfile(obj, pending)
+            pending.replace(self.cache / pending.name)
+            stamp = pending.with_suffix(VERIFIED_SUFFIX if audited else COMPILED_SUFFIX)
+            stamp.write_bytes(object_digest(obj))
+            stamp.replace(self.cache / stamp.name)
+
+    def _build_one(self, src: Path, key: str, audit_assumptions: bool) -> float | None:
+        if self.restore(src, key, verified=audit_assumptions):
+            return None
+        start = time.monotonic()
+        result = self.compile(src)
+        elapsed = time.monotonic() - start
+        if result.returncode:
+            label = "module" if audit_assumptions else "dependency"
+            failure = RocqTimeout if result.timeout else ProofError
+            raise failure(f"{label} {src} failed\n{result.log}")
+        if audit_assumptions:
+            stripped = strip_comments_and_strings((self.tree / src).read_text(encoding="utf-8"))
+            expected = len(PRINT_ASSUMPTIONS_RE.findall(stripped))
+            closed = result.log.splitlines().count("Closed under the global context")
+            if closed != expected:
+                raise ProofError(f"{src}: {closed} of {expected} Print Assumptions checks closed\n{result.log}")
+        self._publish_cache(src, key, audited=audit_assumptions)
+        return elapsed
+
+    def build_graph(self, graph: dict[Path, list[Path]], *,
+                    exclude: set[Path] | None = None,
+                    keys: dict[Path, str] | None = None,
+                    audit_assumptions: bool = False) -> list[tuple[float, Path]]:
+        if keys is None:
+            keys = self.cache_keys(graph)
+        sorter = graphlib.TopologicalSorter({s: deps for s, deps in graph.items() if not exclude or s not in exclude})
+        sorter.prepare()
+        timings: list[tuple[float, Path]] = []
+        failures: dict[Path, str] = {}
+        blocked: dict[Path, Path] = {}
+        ready = collections.deque(sorter.get_ready())
+        jobs = min(self.args.jobs, len(graph))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            inflight = {}
+            while sorter.is_active():
+                while ready and len(inflight) < jobs:
+                    src = ready.popleft()
+                    cause = next((d for d in graph[src] if d in failures or d in blocked), None)
+                    if cause:
+                        blocked[src] = cause
+                        sorter.done(src)
+                        ready.extend(sorter.get_ready())
+                    else:
+                        inflight[pool.submit(self._build_one, src, keys[src], audit_assumptions)] = src
+                if not inflight:
+                    break
+                done, _ = concurrent.futures.wait(inflight, return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    src = inflight.pop(fut)
+                    try:
+                        elapsed = fut.result()
+                    except ProofError as err:
+                        message = bounded(str(err))
+                        if not audit_assumptions:
+                            raise type(err)(message) from None
+                        failures[src] = message
+                    else:
+                        if elapsed is None:
+                            self.reused += 1
+                        else:
+                            self.built += 1
+                            timings.append((elapsed, src))
+                    sorter.done(src)
+                ready.extend(sorter.get_ready())
+
+        if failures:
+            limit = 10
+            for src in sorted(failures)[:limit]:
+                print(failures[src], file=sys.stderr)
+            for src in sorted(blocked)[:limit]:
+                print(f"BLOCKED {src} by {blocked[src]}", file=sys.stderr)
+            raise ProofError(f"{len(failures)} failed, {len(blocked)} blocked, "
+                             f"{self.built} built, {self.reused} cached")
+        return timings
+
+    def prefix(self, target: Path, at: str | None) -> bytes:
+        path = self.tree / target
+        data = path.read_bytes()
+        if at not in (None, "end"):
+            data = data[:byte_offset(data, at)]
+        # Only rocq dep needs a terminator after a trailing proof bullet.
+        path.write_bytes(data + b"\nShow.\n")
+        return data
+
+    def prepare(self, target: Path) -> None:
+        graph = self.dependencies([target])
+        reuse = self.args.mode == "check" and not self.args.closed and not self.args.slow
+        if len(graph) == 1 and not reuse:
+            return
+        keys = self.cache_keys(graph)
+        self.target_key = keys[target] if reuse else None
+        self.build_graph(graph, exclude={target}, keys=keys)
+
+    def compile_check(self, target: Path) -> Compilation:
+        if self.target_key is None:
+            return self.compile(target)
+        if self.restore(target, self.target_key):
+            self.target_reused = True
+            return Compilation(0, "", [])
+        result = self.compile(target)
+        if not result.returncode:
+            self._publish_cache(target, self.target_key, audited=False)
+        return result
+
+    def check_kernel(self, sources: Iterable[Path], output: Report | None = None) -> None:
+        vos = [str(p.with_suffix(".vo")) for p in sources]
+        result = self.run("check", "-silent", "-o", *self.flags, *vos)
+        context = parse_kernel_context(result.stdout)
+        require_safe_context(context, self.args.allow_axiom)
+        if output is not None:
+            output.kernel = True
+        else:
+            print(f"rocq check succeeded (axioms: {', '.join(context['axioms']) or '<none>'})")
+
+    def verify_closed(self, targets: list[Path], graph: dict[Path, list[Path]]) -> None:
+        names = self.args.closed.copy()
+        imports = list(targets) if names else []
+        for src in self.args.closed_files:
+            if src not in graph:
+                raise ProofError(f"--closed {src}: expected a .v file in the verified graph")
+            found = theorem_names((self.tree / src).read_text(encoding="utf-8"),
+                                  library_name(src, self.args.maps))
+            if not found:
+                raise ProofError(f"--closed {src}: no top-level Theorem or Corollary declarations")
+            names.extend(found)
+            imports.append(src)
+        names = list(dict.fromkeys(names))
+        modules = tuple(library_name(src, self.args.maps) for src in dict.fromkeys(imports))
+        queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom, modules)
+        query = Path(f"{queries.marker}Queries.v")
+        (self.tree / query).write_text(queries.commands(locate=self.args.closed), encoding="utf-8")
+        result = self.run("c", "-q", *self.flags, str(query), allow_failure=True)
+        _, failures = queries.parse(result.stdout, failed=bool(result.returncode))
+        if failures:
+            raise ProofError("assumption check failed\n" + "\n".join(failures))
+        print(f"closed assumptions verified: {len(names)} theorem{'s' if len(names) != 1 else ''}")
+
+    def verify(self, targets: list[Path], *, full: bool) -> None:
+        start = time.monotonic()
+        graph = self.dependencies(targets)
+        timings = self.build_graph(graph, audit_assumptions=True)
+        closure = self.args.closed or self.args.closed_files
+        if full or closure:
+            self.check_kernel(graph)
+        if closure:
+            self.verify_closed(targets, graph)
+        if self.args.export_vo:
+            out_dir = self.args.export_vo.resolve()
+            for p in graph:
+                vo_rel = p.with_suffix(".vo")
+                dest = out_dir / vo_rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.tree / vo_rel, dest)
+        if self.args.slow:
+            for elapsed, src in sorted(timings, key=lambda x: -x[0])[:self.args.slow]:
+                print(f"{elapsed:7.2f}s  {src}")
+        print(f"verified {len(graph)} modules: {self.built} built, {self.reused} cached "
+              f"({time.monotonic() - start:.2f}s)")
+
+    def query(self, target: Path, lines: list[str], marker: str,
+              steps: list[str] | None = None) -> tuple[str, list[Step]]:
+        """Load the prefix once, separating its output from the query responses."""
+        query = self.tree / f"{marker}.v"
+        commands = [f"About {marker}.", *lines, *trial_commands(steps or [], marker)]
+        query.write_text("\n".join(commands) + "\n")
+        timed_out = False
+        try:
+            # Bare filenames can resolve to a library source (e.g. Syntax.v).
+            result = self.run("repl", "-q", "-batch", *self.flags, "-topfile", str(target),
+                              "-l", f"./{target}", "-l", f"./{query.name}", allow_failure=True)
+            raw, failed = result.stdout, bool(result.returncode)
+        except RocqTimeout as error:
+            if not steps or marker_text(marker + "Step") not in error.output:
+                raise
+            raw, failed, timed_out = f"{error.output}\n{error}", True, True
+        _, sep, after = raw.partition(marker_text(marker))
+        if not sep:
+            raise ProofError(raw.strip() or "prefix failed")
+        if steps:
+            return read_trials(after, steps, marker, failed, timed_out)
+        if failed:
+            raise ProofError(after.strip() or "query failed")
+        return after.strip(), []
+
+    def query_each(self, target: Path, commands: list[str]) -> list[str]:
+        """Keep individual responses separate, including empty and multiline ones."""
+        marker = new_marker()
+        lines = f"\nAbout {marker}Next.\n".join(commands)
+        text, _ = self.query(target, [lines], marker)
+        responses = text.split(marker_text(marker + "Next"))
+        if len(responses) != len(commands):
+            raise ProofError("missing response separator in Rocq query")
+        return [response.strip() for response in responses]
+
+    def check(self, target: Path, data: bytes, staged: list[Path], output: Report) -> None:
+        names = self.args.closed
+        queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom)
+        if names:
+            # Only the throwaway copy receives these commands. Keep their output
+            # separate from the file's own (possibly unrelated) declarations.
+            with (self.tree / target).open("ab") as handle:
+                handle.write(f"\n{queries.commands()}".encode())
+        phase = "compile_with_assumptions" if names else "compile"
+        with output.phase(phase):
+            result = self.compile_check(target)
+        if result.timeout:
+            output.timeout_phase = phase
+        output.target_reused = self.target_reused
+        if self.args.slow:
+            timed = [span for span in result.spans if span.end <= len(data)]
+            for span in sorted(timed, key=lambda s: -s.seconds)[:self.args.slow]:
+                command = " ".join(data[span.start:span.end].decode().split())
+                output.slow.append(dict(phase=phase, start=location(data, span.start),
+                                        command=command[:110], seconds=span.seconds))
+        if result.returncode:
+            source = data
+            if names:
+                # Hide generated queries. Unfinished proofs are reported at
+                # EOF and need the position in the original source.
+                before, sep, checks = result.log.partition(marker_text(queries.marker))
+                if sep:
+                    last = checks.rsplit(marker_text(queries.marker + "Next"), 1)[-1]
+                    result = Compilation(result.returncode, before + last, result.spans, result.timeout)
+                if "pending proofs in file" not in result.log:
+                    source = (self.tree / target).read_bytes()
+            offset = failure_offset(source, result, output)
+            if offset > len(data):
+                output.command = None
+                raise ProofError("assumption query failed")
+            output.at = location(data, offset)
+            explain(self, target, staged, data, offset, result, output)
+            raise ProofError(f"{target}:{output.at}: check failed")
+        log = result.log
+        if names:
+            log, failures = queries.parse(log)
+            if failures:
+                output.diagnostics.append(dict(severity="error", message="\n".join(failures)))
+                raise ProofError("assumption check failed")
+            output.closed = names
+        if "Warning:" in log or "Axioms:" in log:
+            output.diagnostics.append(dict(severity="warning" if "Warning:" in log else "info", message=log))
+        if names or self.args.allow_axiom:
+            with output.phase("kernel"):
+                self.check_kernel([target], output)
+
+    def probe(self, target: Path, data: bytes, output: Report) -> None:
+        offset = len(data)
+        if self.args.at is None:
+            result = self.compile(target)
+            if result.returncode:
+                offset = failure_offset(data, result, output)
+                (self.tree / target).write_bytes(data[:offset])
+        output.at = location(data, offset)
+        marker = new_marker()
+        lines = self.args.commands or ["Show."]
+        # A syntax error or timeout aborts rocq repl. Resume only untried
+        # candidates, re-running the same prefix and initial query commands.
+        remaining = self.args.tactics
+        while True:
+            try:
+                response, trials = self.query(target, lines, marker, remaining)
+            except ProofError as error:
+                if not self.args.commands and not remaining and "This command requires an open proof" in str(error):
+                    output.goals = "no open proof"
+                    return
+                raise
+            if not output.steps:
+                if self.args.commands:
+                    output.output = response
+                else:
+                    output.goals = response
+            output.steps.extend(trials)
+            remaining = remaining[len(trials):]
+            if not remaining:
+                break
+
+
+def arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="rocq-proof", description=__doc__, allow_abbrev=False)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    outline = sub.add_parser("outline", help="list public source signatures", allow_abbrev=False)
+    outline.add_argument("files", type=Path, nargs="+", metavar="FILE.v")
+
+    about = sub.add_parser("about", help="inspect types, arguments and notation scopes", allow_abbrev=False)
+    about.add_argument("targets", nargs="+", metavar="TARGET")
+    about.add_argument("--in", dest="context", metavar="FILE.v[:LINE]")
+    search = sub.add_parser("search", help="find declarations by name or type", allow_abbrev=False)
+    search.add_argument("query", nargs="+", metavar="QUERY")
+    search.add_argument("--in", dest="context", metavar="FILE.v|MODULE")
+    search.add_argument("--limit", type=int, default=15, metavar="N")
+
+    check = sub.add_parser("check", help="check a file and explain its first error", allow_abbrev=False)
+    check.add_argument("file", type=Path, metavar="FILE.v")
+    check.add_argument("--slow", action="store_const", const=5, help="profile phases and the five slowest sentences")
+    probe = sub.add_parser("probe", help="inspect a goal or try tactics at a prefix", allow_abbrev=False)
+    probe.add_argument("position", metavar="FILE.v[:LINE[:BYTE]|:end]")
+    probe.add_argument("--try", dest="tactics", action="append", default=[], metavar="TACTIC")
+    probe.add_argument("-e", dest="commands", action="append", default=[], metavar="VERNAC")
+
+    verify = sub.add_parser("verify", help="audit and verify a project or build selected modules", allow_abbrev=False)
+    verify.add_argument("files", type=Path, nargs="*", metavar="DIR|FILE.v")
+    verify.add_argument("--dependents", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",
+                        help="build these files and their transitive consumers")
+    verify.add_argument("--entry", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",
+                        help="require every source to be reachable from these entry points")
+    verify.add_argument("--no-section-vars", nargs="*", metavar="PREFIX")
+    verify.add_argument("--static", action="store_true", help="only audit project sources, without running Rocq")
+    verify.add_argument("--json", action="store_true", help="emit the static audit as JSON")
+    verify.add_argument("--export-vo", type=Path, metavar="DIR")
+    verify.add_argument("--slow", type=int, nargs="?", const=5, metavar="N", help="report slowest modules (default 5)")
+    verify.add_argument("-j", dest="jobs", type=int, metavar="N")
+    verify.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
+    for cmd in (check, verify):
+        cmd.add_argument("--closed", action="extend", nargs="+", default=[],
+                         metavar="NAME" if cmd is check else "FILE.v|NAME",
+                         help="check kernel safety and assumptions")
+        cmd.add_argument("--allow-axiom", action="extend", nargs="+", default=[], metavar="NAME",
+                         help="allow these fully qualified axioms")
+        cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
+    stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
+    for cmd in (about, search, verify, stop):
+        cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
+    args = parser.parse_args()
+    if args.mode == "outline":
+        return args
+    if args.mode == "search" and args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.mode == "verify":
+        if args.json and not args.static:
+            parser.error("--json requires --static")
+        if args.slow is not None and args.slow < 1:
+            parser.error("--slow must be positive")
+        args.closed_files = [Path(x) for x in args.closed if x.endswith(".v")]
+        args.closed = [x for x in args.closed if not x.endswith(".v")]
+    if args.mode in ("check", "verify"):
+        qualified_names(args.closed)
+        qualified_names(args.allow_axiom, "axiom")
+    if args.mode == "stop":
+        args.root = project_root(args.root)
+        return args
+    if getattr(args, "timeout", None) is None:
+        try:
+            args.timeout = float(os.getenv("ROCQ_PROOF_TIMEOUT", str(DEFAULT_TIMEOUT)))
+        except ValueError:
+            parser.error("invalid ROCQ_PROOF_TIMEOUT")
+    if not math.isfinite(args.timeout) or args.timeout < 0:
+        parser.error("timeout must be finite and nonnegative")
+    args.timeout = args.timeout or None
+    if getattr(args, "jobs", None) is None:
+        try:
+            args.jobs = int(os.getenv("ROCQ_PROOF_JOBS", str(default_jobs())))
+        except ValueError:
+            parser.error("invalid ROCQ_PROOF_JOBS")
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    normalize_paths(args)
+    return args
+
+
+def project_root(override: Path | None, anchor: Path | None = None) -> Path:
+    root = override.resolve() if override else discover_root((anchor or Path.cwd()).resolve())
+    if not root.is_dir():
+        raise ProofError(f"missing project directory: {root}")
+    return root
+
+
+def source_path(file: Path, root: Path) -> Path:
+    path = file.resolve()
+    if not path.is_file() or path.suffix != ".v" or not path.is_relative_to(root):
+        raise ProofError(f"expected an existing .v file under {root}: {file}")
+    return project_path(path.relative_to(root))
+
+
+def normalize_paths(args: argparse.Namespace) -> None:
+    override = getattr(args, "root", None)
+    args.at = None
+    if args.mode == "verify":
+        directory = None
+        if len(args.files) == 1 and args.files[0].is_dir():
+            directory = args.files.pop()
+        paths = args.files + args.dependents + args.entry + args.closed_files
+        anchor = directory or (paths[0].resolve().parent if paths else None)
+        args.root = project_root(override, anchor)
+        base = args.root if override else directory or Path.cwd()
+        for group in (args.files, args.dependents, args.entry, args.closed_files):
+            group[:] = [source_path(base / f, args.root) for f in group]
+        if (args.files or args.dependents) and (args.static or args.entry or args.no_section_vars is not None):
+            raise ProofError("--static, --entry and --no-section-vars require full-project verification")
+    else:
+        if args.mode == "probe":
+            filename, colon, at = args.position.partition(":")
+            if colon and not at:
+                raise ProofError("expected FILE.v:LINE[:BYTE] or FILE.v:end")
+            args.file, args.at = Path(filename), at or None
+            args.tactics = [t.strip().removesuffix(".").rstrip() for t in args.tactics]
+        elif args.mode == "about":
+            args.file = None
+            if args.context:
+                filename, colon, line = args.context.partition(":")
+                if colon and not line.isdigit():
+                    raise ProofError("expected FILE.v[:LINE]")
+                args.file, args.at = Path(filename), line or "end"
+        elif args.mode == "search":
+            args.file = args.module = None
+            if args.context:
+                if args.context.endswith(".v"):
+                    args.file = Path(args.context)
+                else:
+                    qualified_names([args.context], "module")
+                    args.module = args.context
+        args.root = project_root(override, args.file.resolve().parent if args.file else None)
+        if args.file:
+            args.file = source_path(args.root / args.file if override else args.file, args.root)
+    args.maps = load_coqproject(args.root)
+
+
+def use_lsp(args: argparse.Namespace) -> bool:
+    if args.mode == "check":
+        batch = args.closed or args.allow_axiom or args.slow or args.rebuild
+    elif args.mode == "probe":
+        batch = args.commands or args.tactics
+    else:
+        return False
+    return (not batch and sys.platform.startswith("linux") and os.getenv("ROCQ_PROOF_NO_LSP") != "1"
+            and shutil.which("rocq-lsp") is not None)
+
+
+def run_file(job: Project, staged: list[Path]) -> None:
+    args = job.args
+    target = args.file
+    path = job.tree / target
+    output = Report(args.mode, str(target))
+    if args.mode == "check" and args.slow:
+        output.profile = {}
+    try:
+        data = job.prefix(target, args.at) if args.mode == "probe" else path.read_bytes()
+        with output.phase("dependencies"):
+            job.prepare(target)
+        if args.mode == "check":
+            job.check(target, data, staged, output)
+        else:
+            path.write_bytes(data)
+            job.probe(target, data, output)
+    except (OSError, ProofError, UnicodeError) as error:
+        output.error = str(error)
+    output.emit()
+    if output.error is not None:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    args = arguments()
+    if args.mode == "outline":
+        from rocq_source import candidates
+
+        for file in args.files:
+            root = discover_root(file.resolve().parent)
+            src = source_path(file, root)
+            for item in candidates(root, [src], load_coqproject(root), public=True):
+                print(f"{src}:{item['line']}  {item['name']}  {item['statement']}")
+        return
+    if args.mode == "stop" or use_lsp(args):
+        import rocq_session
+
+        return rocq_session.run(args)
+    with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as workspace:
+        tree = Path(workspace)
+        staged = stage(args.root, tree, args.maps)
+        if args.mode == "verify":
+            from rocq_audit import audit
+
+            scoped = args.files or args.dependents
+            if not scoped:
+                audit(tree, staged, args)
+                if args.static:
+                    return
+            job = Project(tree, cache_dir(), args)
+            targets = selected_sources(args.files, staged, "verify")
+            if args.dependents:
+                targets = sorted(set(targets).union(job.dependents(staged)))
+            job.verify(targets or staged, full=not scoped)
+            return
+        if args.file and args.file not in staged:
+            raise ProofError(f"{args.file} is outside the load paths in _CoqProject")
+        job = Project(tree, cache_dir(), args)
+        if args.mode in ("about", "search"):
+            from rocq_stdlib import about, search
+
+            return (about if args.mode == "about" else search)(job, staged)
+        run_file(job, staged)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ProofError, UnicodeError) as e:
+        sys.exit(f"rocq-proof: {e}")

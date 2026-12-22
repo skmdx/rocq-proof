@@ -1,0 +1,51 @@
+# rocq-proof
+
+Rocq (Coq) の証明開発・調査・並列検証・カーネル監査を隔離ビルドと再利用キャッシュで行う CLI ツール兼エージェントスキルです。
+
+## 主な特徴
+
+- **隔離コピー＋SHA-256 キャッシュ**: プロジェクトの作業ツリーを汚さず、`_CoqProject` を自動検出して依存関係を並列ビルド・再利用します。
+- **ワークフロー指向の 6 コマンド＋`stop`**: 日常操作に定型フラグ（`--lsp` / `--strict` / `--keep-going` / `--format` 等）を要求しません。
+- **自動 LSP＋統一失敗診断**: Linux で `rocq-lsp` が利用可能な環境では `check` / `probe` がプロジェクト単位の常駐セッションを自動起動・利用します（30 分無操作で自動終了）。証明内で失敗した際は、LSP・バッチ双方でエラー位置・型の最小差分・名前候補・引数情報・先頭ゴールの全仮定と結論・残サブゴール結論を返します。
+- **ソース汚染なしの閉性・カーネル検証**: `.v` ファイルに手動で `Print Assumptions` を書かずに、`rocq check -silent -o` 全 6 項目（公理・`type-in-type`・危険な再帰・正値性・書換え規則禁止・`Set` 可述性）と定理の仮定閉性を自動検証します。
+
+## 動作要件
+
+- Python 3.11 以上（標準ライブラリのみ、外部 Python パッケージ不要）
+- Rocq 9.x（`rocq` コマンドが `PATH` 上にあること）
+- 任意: `rocq-lsp`（Linux 環境での増分診断・高速ゴール取得に自動利用）
+
+## 導入
+
+```sh
+git clone https://github.com/skmdx/rocq-proof.git
+ln -s "$PWD/rocq-proof/scripts/rocq_proof.py" ~/.local/bin/rocq-proof
+```
+
+Codex / エージェントスキルとして利用する場合は、リポジトリディレクトリをスキル配置先（例: `~/.codex/skills/rocq-proof`）へシンボリックリンクしてください。詳細な運用規約は [SKILL.md](SKILL.md) を参照してください。
+
+## 使い方
+
+| コマンド | 用途 | 例 |
+| --- | --- | --- |
+| `outline` | `.v` ファイルの公開宣言一覧（証明本体抜き） | `rocq-proof outline Syntax.v Typing.v` |
+| `about` | シンボルの型・暗黙引数・定義元、演算子記法のスコープ確認 | `rocq-proof about Nat.add_comm '+' mod`<br>`rocq-proof about lem --in File.v:42` |
+| `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索 | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)'` |
+| `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --slow` |
+| `probe` | 指定位置のゴール表示・タクティク候補の独立比較 | `rocq-proof probe File.v:42`<br>`rocq-proof probe File.v:42 --try 'rewrite H' --try 'lia'` |
+| `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify --dependents Common.v`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v`<br>`rocq-proof verify --static --entry Entry.v --json` |
+| `stop` | 常駐 `rocq-lsp` デーモンの明示停止 | `rocq-proof stop` |
+
+実行環境変数の上書き:
+- `ROCQ_PROOF_JOBS`: 並列ジョブ数（既定: `min(CPU数, 8)`）
+- `ROCQ_PROOF_TIMEOUT`: 1 回の Rocq 呼出し制限秒数（既定: `120`、`0` で無制限）
+
+## テスト
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+## ライセンス
+
+[MIT](LICENSE)

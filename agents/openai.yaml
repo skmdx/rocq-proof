@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rocq Proof"
+  short_description: "Rocq の型・ゴールを調べ、証明候補を比較して増分診断と最終検証を行う"
+  default_prompt: "Use $rocq-proof to inspect relevant types, diagnose proof failures, compare tactics and verify the corrected proof."

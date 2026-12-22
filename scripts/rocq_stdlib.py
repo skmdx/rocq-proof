@@ -1,0 +1,353 @@
+"""Inspect declarations and combine source matches with Rocq queries."""
+
+import secrets
+import shutil
+import re
+from collections import defaultdict
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from rocq_diagnostics import IDENTIFIER, ProofError, RocqTimeout, qualified_names
+from rocq_source import SENTENCE_END, candidates, library_name, strip_comments_and_strings
+
+if TYPE_CHECKING:
+    from rocq_proof import Project
+
+
+NAME = re.compile(rf"{IDENTIFIER}(?:\.{IDENTIFIER})*")
+ERROR = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
+GLOB_DECL = re.compile(r"^(mod|def|prf|ind|constr|scheme) \d+:\d+ <> ([\w']+)$", re.MULTILINE)
+
+
+def search_command(queries: list[str], module: str | None) -> tuple[bool, list[str], str]:
+    checks, items = [], []
+    semantic = False
+    for item in queries:
+        item = item.strip()
+        code = strip_comments_and_strings(item, strict=True).strip()
+        if not code or SENTENCE_END.search(code):
+            raise ProofError("expected a nonempty Search item without a terminating period")
+        depth = 0
+        for ch in code:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    break
+        if depth:
+            raise ProofError("unbalanced parentheses in search query")
+        # Names containing underscores also need substring Search, e.g. add_succ.
+        pattern = code.startswith("(") or any(op in code for op in ("_", "->", "=", "?"))
+        semantic |= pattern
+        if NAME.fullmatch(item) and item != "_":
+            item = f'"{item}"'
+        elif pattern:
+            if not code.startswith("("):
+                item = f"({item})"
+            if not re.search(r"\?\w", code):
+                checks.append(f"Check {item}.")
+        items.append(item)
+    if module:
+        items.extend(["inside", module])
+    return semantic, checks, "Search " + " ".join(items) + "."
+
+
+def prelude(job: "Project", *, inspect: bool = False) -> Path:
+    lines = ['Set Warnings "-all".', "Set Printing Width 100000."]
+    if (job.coqlib / "user-contrib/Stdlib/All/All.vo").is_file():
+        lines.append("From Stdlib.All Require All.")
+    if inspect:
+        lines.append("From Stdlib Require Import Arith.PeanoNat Lists.List Bool.Bool ZArith.BinInt.")
+    else:
+        lines.extend([
+            "From Stdlib Require Arith.PeanoNat Lists.List Bool.Bool ZArith.BinInt.",
+            "Import Corelib.Init.Nat Stdlib.Lists.List.ListNotations Stdlib.ZArith.BinInt.",
+            "Close Scope Z_scope. Open Scope list_scope. Open Scope bool_scope. Open Scope nat_scope.",
+            'Add Search Blacklist "_as_OT" "_as_DT" "_as_UBE" "_as_DEC" '
+            '"OrdersAlt" "Private" "_sind" "_rec" "_rect".',
+        ])
+    return environment(job, lines)
+
+
+def environment(job: "Project", lines: list[str]) -> Path:
+    path = Path(f"Inspect{secrets.token_hex(8)}.v")
+    (job.tree / path).write_text("\n".join(lines) + "\n")
+    return path
+
+
+def compiled(job: "Project", target: Path) -> bool:
+    """Stage existing objects for inspection only. Never publish them as verified."""
+    try:
+        keys = job.cache_keys(job.dependencies([target]))
+    except RocqTimeout:
+        raise
+    except ProofError:
+        # An unfinished file can still provide useful source signatures.
+        return False
+    for src, key in keys.items():
+        if job.restore(src, key):
+            continue
+        obj = src.with_suffix(".vo")
+        original = job.args.root / obj
+        if not original.is_file() or original.stat().st_mtime_ns < (job.args.root / src).stat().st_mtime_ns:
+            return False
+        shutil.copyfile(original, job.tree / obj)
+    return True
+
+
+def parse_hits(output: str) -> Iterator[dict]:
+    # A new result starts at column zero. Wrapped type lines are indented.
+    for block in re.split(r"\n(?=\S)", output):
+        if not block or block.startswith('(use "About"'):
+            return
+        name, colon, statement = block.partition(":")
+        if not colon:
+            raise ProofError(f"unexpected Search output: {block}")
+        yield {"name": name, "statement": " ".join(statement.split())}
+
+
+def library_index(coqlib: Path, libraries: set[str]) -> dict[str, set[str]]:
+    """Index suffixes of loaded libraries and names shortened by the default imports."""
+    index = defaultdict(set)
+    for library in libraries:
+        parts = library.split(".")
+        for i in range(len(parts)):
+            index[".".join(parts[i:]) + "."].add(library)
+
+    core = coqlib / "theories"
+    std = coqlib / "user-contrib/Stdlib"
+    for path in [*core.glob("Init/*.glob"), core / "Numbers/BinNums.glob",
+                 std / "ZArith/BinInt.glob", std / "PArith/BinPos.glob"]:
+        if not path.is_file():
+            continue
+        data = path.read_text()
+        header = re.search(r"^F(\S+)$", data, re.MULTILINE)
+        if header and header[1] in libraries:
+            for kind, name in GLOB_DECL.findall(data):
+                index[name + ("." if kind == "mod" else "")].add(header[1])
+    return index
+
+
+def query(job: "Project", target: Path, commands: list[str]) -> list[str]:
+    try:
+        responses = job.query_each(target, commands)
+    except ProofError as error:
+        detail = ERROR.search(str(error))
+        if detail:
+            raise ProofError(detail.group()) from error
+        raise
+    for response in responses:
+        if detail := ERROR.search(response):
+            raise ProofError(detail.group())
+    return responses
+
+
+def resolve_libraries(job: "Project", target: Path, hits: list[dict], libraries: set[str]) -> None:
+    # Extra imports can shadow even prelude names. Ask Rocq about all
+    # ambiguous or missing entries together, including on glob-less installs.
+    index = library_index(job.coqlib, libraries)
+    unresolved = []
+    for hit in hits:
+        name = hit["name"]
+        candidates = set(index.get(name, ()))
+        for i, ch in enumerate(name):
+            if ch == ".":
+                candidates.update(index.get(name[:i + 1], ()))
+        if len(candidates) == 1:
+            hit["library"] = candidates.pop()
+        else:
+            unresolved.append(hit)
+    if not unresolved:
+        return
+    names = [hit["name"] for hit in unresolved]
+    qualified_names(names)
+    responses = query(job, target, [f"About {name}." for name in names])
+    for hit, response in zip(unresolved, responses, strict=True):
+        # "Declared in library" can refer to the source of a functor,
+        # whereas "Expands to" names the usable instance.
+        path = re.search(r"^Expands to: \w+ (\S+)", response, re.MULTILINE)
+        if not path:
+            raise ProofError(f"could not resolve {hit['name']} with About")
+        hit["library"] = containing_library(path[1], libraries)
+
+
+def containing_library(name: str, libraries: set[str]) -> str:
+    library = name.rpartition(".")[0]
+    while library and library not in libraries:
+        library = library.rpartition(".")[0]
+    if not library:
+        raise ProofError(f"no loaded library for {name}")
+    return library
+
+
+def source_matches(job: "Project", staged: list[Path]) -> tuple[list[dict], list[dict]]:
+    args = job.args
+    names, signatures = [], []
+    terms = [q.strip().strip('"').casefold() for q in args.query]
+    # Source matching is deliberately approximate. Ignore holes and pattern
+    # variables but keep identifiers with embedded underscores intact.
+    fragments = [re.findall(r"[\w']+|[^\w\s()]+", re.sub(r"\?\w+|\b_\b", " ", q)) for q in terms]
+    for item in candidates(job.tree, [args.file] if args.file else staged, args.maps):
+        module, _, name = item["name"].rpartition(".")
+        if args.module and f".{args.module}." not in f".{module}.":
+            continue
+        statement = item["statement"].casefold()
+        if all(q in name.casefold() for q in terms):
+            names.append(item)
+        elif all(q in statement or (parts and all(p in statement for p in parts))
+                 for q, parts in zip(terms, fragments)):
+            signatures.append(item)
+    names.sort(key=lambda item: (item["name"].split(".")[-1].casefold() not in terms, len(item["name"])))
+    return names, signatures
+
+
+def semantic_search(job: "Project", checks: list[str], command: str) -> list[dict]:
+    args = job.args
+    target = args.file or prelude(job)
+    *_, libraries, output = query(job, target, [*checks, "Print Libraries.", command])
+    hits = []
+    for hit in parse_hits(output):
+        hits.append(hit)
+        if len(hits) > args.limit:
+            break
+    if not args.file:
+        header, _, paths = libraries.partition("\n")
+        if header.strip() != "Loaded library files:" or not paths:
+            raise ProofError("missing loaded library list")
+        resolve_libraries(job, target, hits[:args.limit], set(paths.split()))
+    return hits
+
+
+def search(job: "Project", staged: list[Path]) -> None:
+    args = job.args
+    semantic, checks, command = search_command(args.query, args.module)
+    names, signatures = source_matches(job, staged)
+    results = names + signatures
+    if args.file:
+        if semantic and compiled(job, args.file):
+            results = semantic_search(job, checks, command)
+    elif semantic or not names or args.module:
+        try:
+            hits = semantic_search(job, checks, command)
+        except ProofError as error:
+            if not results or not re.search(r"not found in the current environment|[Uu]nknown module|No module|Module/Section .* not found", str(error)):
+                raise
+        else:
+            results = names + hits + signatures
+    for item in results[:args.limit]:
+        statement = item["statement"]
+        if len(statement) > 200:
+            statement = statement[:199] + "…"
+        if "file" in item:
+            print(f"{item['file']}:{item['line']}  {item['name']}  {statement}")
+        else:
+            print(f"{item.get('library', args.file)}  {item['name']} : {statement}")
+    if len(results) > args.limit:
+        print(f"… more matches (limit {args.limit}, raise --limit)")
+    if not results:
+        print("No matching declarations")
+
+
+def locate(target: str) -> str:
+    notation = target.removeprefix('"').removesuffix('"').replace('"', '""')
+    return f'Locate "{notation}".'
+
+
+def describe(job: "Project", context: Path, targets: list[str], *, standard: bool = False):
+    """Load one prefix per batch. Isolate a failing name if Rocq aborts the query."""
+    commands = [f"Check @{name}. About {name}." if NAME.fullmatch(name) else locate(name)
+                for name in targets]
+    if standard:
+        commands.append("Print Libraries.")
+    try:
+        answers = query(job, context, commands)
+    except RocqTimeout:
+        raise
+    except ProofError as error:
+        if len(targets) > 1:
+            for name in targets:
+                yield from describe(job, context, [name], standard=standard)
+            return
+        name = targets[0]
+        if not NAME.fullmatch(name):
+            raise
+        # Alphanumeric notation (mod) can be a syntax error after @.
+        notation, = query(job, context, [locate(name)])
+        if "Unknown notation" not in notation:
+            yield name, notation
+            return
+        if standard and "not found" in str(error):
+            # The library may be loaded without importing its short names.
+            locations, = query(job, context, [f"Locate {name}."])
+            full = re.search(r"^(?:Constant|Inductive|Constructor) (\S+)", locations, re.M)
+            if full and full[1] != name and NAME.fullmatch(full[1]):
+                yield from describe(job, context, [full[1]], standard=True)
+                return
+        yield name, None
+        return
+    libraries = set(answers.pop().split()) if standard else set()
+    for name, info in zip(targets, answers, strict=True):
+        if "Unknown notation" in info:
+            yield name, None
+            continue
+        if standard and (match := re.search(r"^Expands to: \w+ (\S+)", info, re.M)):
+            library = containing_library(match[1], libraries)
+            info += f"\nRequire Import {library}."
+        yield name, info
+
+
+def about(job: "Project", staged: list[Path]) -> None:
+    args = job.args
+    if args.file:
+        prefix = job.prefix(args.file, args.at)
+        job.prepare(args.file)
+        (job.tree / args.file).write_bytes(prefix)
+        items = []
+    else:
+        items = list(candidates(job.tree, staged, args.maps))
+    project = defaultdict(list)
+    remaining = []
+    local_notation = set()
+    for target in args.targets:
+        ident = NAME.fullmatch(target)
+        hits = [item for item in items if ident and item["kind"] not in ("Notation", "Infix")
+                and ("." + item["name"]).endswith("." + target)]
+        if hits:
+            for hit in hits:
+                project[Path(hit["file"])].append(hit)
+            continue
+        symbol = target.strip('"').strip("_ ")
+        for item in items:
+            if item["kind"] in ("Notation", "Infix"):
+                pattern = item["statement"].partition('"')[2].partition('"')[0]
+                if symbol in pattern.split():
+                    print(f"{item['file']}:{item['line']}  {item['statement']}")
+                    local_notation.add(target)
+        remaining.append(target)
+
+    failed = False
+    for src, hits in project.items():
+        if not compiled(job, src):
+            for hit in hits:
+                print(f"{src}:{hit['line']}  {hit['statement']} (source)")
+            continue
+        library = library_name(src, args.maps)
+        prefix, _, module = library.rpartition(".")
+        require = (f"From {prefix} " if prefix else "") + f"Require {module}."
+        answers = describe(job, environment(job, [require]), [hit["name"] for hit in hits])
+        for hit, (name, info) in zip(hits, answers, strict=True):
+            print(f"{src}:{hit['line']}  {name}")
+            print(info or f"{hit['statement']} (source)")
+
+    if remaining:
+        context = args.file or prelude(job, inspect=True)
+        for name, info in describe(job, context, remaining, standard=not args.file):
+            if info:
+                print(info)
+            elif name not in local_notation:
+                print(f"{name}: not found")
+                failed = True
+    if failed:
+        raise SystemExit(1)

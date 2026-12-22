@@ -1,0 +1,380 @@
+"""End-to-end tests. Require a working Rocq installation."""
+
+import importlib
+import json
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+from proof_cli import ProofCLI, TOOL
+
+with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+    assumptions = importlib.import_module("rocq_assumptions")
+
+
+class KernelContextTest(unittest.TestCase):
+    def test_incomplete_or_unsafe_summaries_never_pass_strict(self):
+        clean = (
+            "* Theory: Set is predicative\n"
+            "* Theory: Rewrite rules are not allowed\n"
+            "* Axioms: <none>\n"
+            "* Constants/Inductives relying on type-in-type: <none>\n"
+            "* Constants/Inductives relying on unsafe (co)fixpoints: <none>\n"
+            "* Inductives whose positivity is assumed: <none>\n"
+        )
+        for broken in ("", clean.replace("* Axioms: <none>", ""), clean.replace("<none>", "", 1),
+                       clean + "* Axioms: <none>\n", clean.replace("predicative", "impredicative"),
+                       clean.replace("not allowed", "allowed"), clean.split("\n", 1)[1]):
+            with self.subTest(log=broken), self.assertRaises(assumptions.ProofError):
+                assumptions.require_safe_context(assumptions.parse_kernel_context(broken), [])
+
+
+class RocqProofTest(ProofCLI):
+    def test_removed_commands_have_no_aliases(self):
+        for command in ("diagnose", "goals", "inspect", "stdlib", "session", "audit"):
+            with self.subTest(command=command):
+                self.assertIn("invalid choice", self.invoke(command, ok=False))
+
+    def test_removed_options_are_rejected(self):
+        self.file.write_text("Goal True. exact I. Qed.\n")
+        for mode, target, flags in [
+            ("check", "Example.v", "--lsp --profile --format --reuse --explain --no-explain -v --timeout"),
+            ("verify", ".", "--kernel --strict --keep-going --max-errors --no-timeout --zip -Q -R --no-coqproject"),
+            ("probe", "Example.v", "--at --step --about"),
+            ("search", "foo", "--name --type --stdlib --outside --open --import --include-all --api"),
+        ]:
+            for flag in flags.split():
+                with self.subTest(flag=flag):
+                    self.assertIn(flag, self.invoke(mode, target, flag, ok=False))
+        self.assertIn("--static", self.invoke("verify", "--json", ok=False))
+
+    def test_multiple_trials_do_not_consume_the_goal(self):
+        text = ("Lemma duplicate : forall n : nat, n = n.\n"
+                'Proof. (* 例. (* ... *) *) intros n. exact O. Qed.\n')
+        self.file.write_text(text)
+        before = self.file.stat()
+        at = len(text.splitlines()[1].split("exact")[0].encode())
+        failed = self.invoke("check", "Example.v", "--slow", ok=False)
+        self.assertIn(f"Example.v:2:{at}", failed)
+        self.assertIn("explain=", failed)
+        self.assertIn("n = n", failed)
+        out = self.invoke("probe", "Example.v", "--try", "exact O",
+                          "--try", "reflexivity", "--try", "exact (eq_refl n)")
+        self.assertIn(f"Example.v:2:{at}", out)
+        self.assertIn("n = n", out)
+        self.assertIn("try 1 failed", out)
+        self.assertEqual(out.count(" solved:"), 2)
+        self.assertEqual(self.file.read_text(), text)
+        self.assertEqual(self.file.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(list(self.root.glob("Example.*")), [self.file])
+
+    def test_parser_failure_and_stdlib_name_collision(self):
+        # A bare -l Syntax.v can locate Rocq's own Syntax.v.
+        (self.root / "Syntax.v").write_text("Goal True.\nProof. apply .\n")
+        out = self.invoke("probe", "Syntax.v", "--try", "exact I")
+        self.assertIn("Syntax error", out)
+        self.assertIn("try 1 solved", out)
+
+    def test_explicit_prefix_and_custom_queries(self):
+        self.file.write_text("Goal forall n : nat, n = n.\nProof. intros n.\n"
+                             "exact O. Qed.\nRequire Import Missing.\n")
+        out = self.invoke("probe", "Example.v:3", "-e", "Check n.",
+                          "-e", "Show.", "--try", "reflexivity")
+        self.assertIn("n = n", out)
+        self.assertIn("try 1 solved", out)
+        self.invoke("probe", "Example.v:3", "-e", "Check unknown_name.", ok=False)
+
+    def test_probe_after_bullet(self):
+        self.file.write_text("Goal True /\\ False.\nProof. split.\n  - exact I.\n  - exact I.\n")
+        self.assertIn("Example.v:4:4", self.invoke("check", "Example.v", ok=False))
+        out = self.invoke("probe", "Example.v:4:4")
+        self.assertIn("False", out)
+        self.assertNotIn("True", out)
+
+    def test_open_proof_and_utf8_offsets(self):
+        self.file.write_text("Goal True.\nProof. (* 説明 *)\n")
+        self.assertIn("1 focused goal", self.invoke("probe", "Example.v"))
+        self.assertIn("UTF-8", self.invoke("probe", "Example.v:2:11", ok=False))
+        self.assertIn("Example.v:3:0", self.invoke("probe", "Example.v:12"))
+
+    def test_query_at_end_uses_current_source(self):
+        self.file.write_text("Definition answer := 6 * 7.\n")
+        out = self.invoke("probe", "Example.v:end", "-e", "Eval compute in answer.")
+        self.assertIn("= 42", out)
+        self.file.write_text("Definition answer := 6 * 8.\n")
+        out = self.invoke("probe", "Example.v:end", "-e", "Eval compute in answer.")
+        self.assertIn("= 48", out)
+
+    def test_closure_includes_kernel_safety(self):
+        self.file.write_text("Lemma good : True. exact I. Qed.\nLemma bad : False. Admitted.\n")
+        self.invoke("check", "Example.v")
+        out = self.invoke("check", "Example.v", "--closed", "good", ok=False)
+        self.assertIn("Axioms: Example.bad", out)
+        self.assertIn("Axioms:", self.invoke("check", "Example.v", "--closed", "good", "bad", ok=False))
+        self.invoke("check", "Example.v", "--closed", "no_such_lemma", ok=False)
+
+    def test_dependency_change_propagates_even_with_same_mtime(self):
+        base = self.root / "Origin.v"
+        base.write_text("Definition k := 1.\n")
+        (self.root / "Middle.v").write_text("Require Import Origin. Definition j := k.\n")
+        (self.root / "Unrelated.v").write_text("Require Import Missing.\n")
+        self.file.write_text("Require Import Middle. Goal j = 1. reflexivity. Qed.\n")
+        self.invoke("check", "Example.v")
+        self.assertIn("reused target", self.invoke("check", "Example.v"))
+        before = base.stat()
+        base.write_text("Definition k := 2.\n")
+        os.utime(base, ns=(before.st_atime_ns, before.st_mtime_ns))
+        out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("Unable to unify", out)
+        base.unlink()
+        self.invoke("check", "Example.v", ok=False)
+
+    def test_project_load_path_and_rebuild(self):
+        lib = self.root / "src"
+        lib.mkdir()
+        (lib / "Constant.v").write_text("Definition answer := 42.\n")
+        (lib / "Test.v").write_text("From Demo Require Import Constant.\n"
+                                    "Lemma ok : answer = 42. reflexivity. Qed.\n")
+        (self.root / "_CoqProject").write_text("-Q src Demo\n")
+        args = ("verify", "src/Test.v", "--closed", "Demo.Test.ok")
+        self.assertIn("2 built", self.invoke(*args))
+        self.assertIn("2 cached", self.invoke(*args))
+        self.assertIn("2 built", self.invoke(*args, "--rebuild"))
+
+    def test_environment_and_ci_overrides(self):
+        self.file.write_text("Goal True. exact I. Qed.\n")
+        self.env.update(ROCQ_PROOF_TIMEOUT="0", ROCQ_PROOF_JOBS="1")
+        self.invoke("check", "Example.v")
+        for limit in ("-1", "inf", "nan", "invalid"):
+            self.env["ROCQ_PROOF_TIMEOUT"] = limit
+            self.assertIn("timeout", self.invoke("check", "Example.v", ok=False).lower())
+        self.env["ROCQ_PROOF_JOBS"] = "0"
+        self.assertIn("jobs", self.invoke("verify", "--timeout", "0", ok=False))
+        self.invoke("verify", "--timeout", "0", "-j", "1")
+
+    def test_consecutive_print_assumptions(self):
+        self.file.write_text(
+            "  Print Assumptions eq_refl. Print Assumptions I.\n"
+            "(* a comment *) Print Assumptions Nat.add.\n"
+        )
+        self.assertIn("verified 1 module", self.invoke("verify"))
+        self.file.write_text(
+            "Axiom missing : True. Print Assumptions I. Print Assumptions missing.\n"
+        )
+        self.assertIn("1 of 2 Print Assumptions checks closed", self.invoke("verify", "Example.v", ok=False))
+
+    def test_kernel_and_named_checks_without_inline_commands(self):
+        text = ("Definition answer := 42.\n"
+                "Theorem good : answer = 42. reflexivity. Qed.\n"
+                "Corollary also_good : True. exact I. Qed.\n")
+        self.file.write_text(text)
+        before = self.file.stat().st_mtime_ns
+        first = self.invoke("verify")
+        self.assertIn("rocq check succeeded (axioms: <none>)", first)
+        self.assertIn("1 built, 0 cached", first)
+        obj, = self.tmpdir.glob("*/*.vo")
+        stamp = obj.stat().st_mtime_ns
+        out = self.invoke("verify", "--closed", "good", "--closed", "Example.answer")
+        self.assertIn("closed assumptions verified: 2", out)
+        self.assertIn("0 built, 1 cached", out)
+        out = self.invoke("verify", "--closed", "Example.v")
+        self.assertIn("closed assumptions verified: 2", out)
+        self.assertIn("0 built, 1 cached", out)
+        self.assertEqual(list(self.tmpdir.glob("*/*.vo")), [obj])
+        self.assertEqual(obj.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.file.read_text(), text)
+        self.assertEqual(self.file.stat().st_mtime_ns, before)
+        self.assertEqual(list(self.root.glob("*.v")), [self.file])
+        self.assertNotIn("Print Assumptions", self.file.read_text())
+
+    def test_kernel_rechecks_transitive_axioms_on_cache_hits(self):
+        (self.root / "Base.v").write_text("Time Axioms ax other : True.\n")
+        self.file.write_text("Require Base. Theorem independent : True. exact I. Qed.\n")
+        args = ("verify", "Example.v", "--closed", "independent")
+        self.invoke("verify", "Example.v")
+        failure = self.invoke(*args, ok=False)
+        self.assertIn("rocq check", failure)
+        self.assertIn("Base.ax", failure)
+        self.assertIn("Base.other", failure)
+        allow = ("--allow-axiom", "Base.ax", "Base.other")
+        self.assertIn("Axioms: Base.other", self.invoke(*args, *allow[:2], ok=False))
+        self.assertIn("0 built, 2 cached", self.invoke(*args, *allow))
+        self.assertIn("POSTULATE", self.invoke("verify", *allow[:2], ok=False))
+        self.invoke("verify", *allow)
+        self.invoke("check", "Example.v", "--closed", "independent", *allow)
+
+    def test_kernel_never_allows_unsafe_context(self):
+        (self.root / "Unsafe.v").write_text(
+            "Time Unset Guard Checking.\n"
+            "Fixpoint loop (n : nat) : False := loop n.\n"
+            "Time Unset Positivity Checking.\n"
+            "Inductive Bad := embed : (Bad -> False) -> Bad.\n"
+            "Time Unset Universe Checking.\n"
+            "Definition small : Set := Set.\n"
+        )
+        self.file.write_text("Require Unsafe. Theorem ok : True. exact I. Qed.\n")
+        args = ("Example.v", "--closed", "ok", "--allow-axiom", "Unsafe.loop")
+        out = self.invoke("verify", *args, ok=False)
+        for name in ("Unsafe.loop", "Unsafe.Bad", "Unsafe.small"):
+            self.assertIn(name, out)
+        failure = self.invoke("check", *args, ok=False)
+        for name in ("Unsafe.loop", "Unsafe.Bad", "Unsafe.small"):
+            self.assertIn(name, failure)
+
+    def test_named_checks_report_each_theorem_and_resolve_imported_axioms(self):
+        self.file.write_text(
+            "Axiom ax : True.\n"
+            "Axiom ext : forall (A B : Type) (f g : A -> B), (forall x, f x = g x) -> f = g.\n"
+            "Theorem clean : True. exact I. Qed.\n"
+            "Theorem bad : True. exact ax. Qed.\n"
+            "Corollary both : True /\\ (forall (f g : nat -> nat), (forall x, f x = g x) -> f = g).\n"
+            "split. exact ax. exact (ext nat nat). Qed.\n"
+        )
+        allow = ("--allow-axiom", "Example.ax", "Example.ext")
+        self.assertIn("POSTULATE", self.invoke("verify", "--closed", "Example.v", *allow[:2], ok=False))
+        passed = self.invoke("verify", "--closed", "Example.v", *allow)
+        self.assertIn("closed assumptions verified: 3", passed)
+        self.assertIn("closed: both", self.invoke("check", "Example.v", "--closed", "both", *allow))
+
+    def test_closed_in_qualifies_nested_modules_and_skips_local_scopes(self):
+        (self.root / "_CoqProject").write_text("-Q theories Slice\n")
+        lib = self.root / "theories"
+        lib.mkdir()
+        (lib / "Base.v").write_text(
+            "Module Type Sig. Theorem spec : True. exact I. Qed. End Sig.\n"
+            "Module Inner. Section S. Local Theorem local_ok : True. exact I. Qed. End S.\n"
+            "Module N. (* Theorem fake : False. *) #[local] Theorem ok : True. exact I. Qed. End N.\n"
+            "End Inner. Module Alias := Inner.\n"
+            "Lemma ignored : True. exact I. Qed.\n"
+            "Timeout 5 Corollary top : True. exact I. Qed.\n"
+        )
+        (lib / "Main.v").write_text(
+            "From Slice Require Base.\nTime Theorem ok : True. exact Base.Inner.N.ok. Qed.\n"
+        )
+        out = self.invoke("verify", "theories/Main.v", "--closed", "theories/Base.v",
+                          "--closed", "theories/Main.v", "--closed", "Slice.Base.Inner.N.ok")
+        self.assertIn("closed assumptions verified: 3", out)
+
+    def test_import_order_cannot_hide_a_dependency(self):
+        self.file.write_text("Axiom ax : True. Theorem same : True. exact ax. Qed.\n")
+        (self.root / "Other.v").write_text("Axiom ax : True. Theorem same : True. exact I. Qed.\n")
+        args = ("verify", "Example.v", "Other.v", "--allow-axiom", "Example.ax", "Other.ax", "--closed")
+        out = self.invoke(*args, "same", ok=False)
+        self.assertIn("ambiguous same", out)
+        self.assertIn("Example.same", out)
+        self.assertIn("Other.same", out)
+        self.invoke(*args, "Other.same")
+        self.invoke("verify", "Example.v", "--closed", "Example.same", "--allow-axiom", "Other.ax", ok=False)
+        self.invoke(*args, "Example.same", "--allow-axiom", "Example.ax")
+
+    def test_closed_invalid_or_empty_requests(self):
+        self.file.write_text("Lemma only : True. exact I. Qed.\n")
+        (self.root / "Other.v").write_text("Theorem other : True. exact I. Qed.\n")
+        args = ("verify", "Example.v")
+        out = self.invoke(*args, "--closed", "Example.missing", ok=False)
+        self.assertIn("Example.missing", out)
+        self.assertIn("not found", out)
+        out = self.invoke(*args, "--closed", "missing1", "--closed", "Example.missing2", ok=False)
+        self.assertIn("missing1", out)
+        self.assertIn("Example.missing2", out)
+        self.assertNotIn("RocqProof", out)
+        self.assertIn("no top-level", self.invoke(*args, "--closed", "Example.v", ok=False))
+        self.assertIn("verified graph", self.invoke(*args, "--closed", "Other.v", ok=False))
+        self.assertIn("no top-level", self.invoke(*args, "--closed", str(self.file), ok=False))
+        self.assertIn("qualified", self.invoke(*args, "--closed", "only. Check I", ok=False))
+        self.assertIn("qualified", self.invoke(*args, "--allow-axiom", "x. Check I", ok=False))
+
+    def test_parallel_verify_and_assumption_audit(self):
+        (self.root / "Base.v").write_text("Definition base := 1.\n")
+        (self.root / "Left.v").write_text(
+            "Require Export Base. Lemma l : base = 1. reflexivity. Qed.\nPrint Assumptions l.\n"
+        )
+        (self.root / "Right.v").write_text(
+            "Require Import Base. Lemma r : base + 1 = 2. reflexivity. Qed.\nPrint Assumptions r.\n"
+        )
+        (self.root / "Top.v").write_text(
+            "Require Import Left Right. Lemma top : base + base = 2. reflexivity. Qed.\n"
+            "Print Assumptions top.\n"
+        )
+        out1 = self.invoke("verify", "--root", ".", "-j", "2", "--slow", "2")
+        self.assertIn("4 built, 0 cached", out1)
+        self.assertIn("rocq check succeeded", out1)
+        self.assertIn("verified 4 modules", out1)
+        out2 = self.invoke("verify", "--root", ".", "-j", "2")
+        self.assertIn("0 built, 4 cached", out2)
+        self.assertIn("rocq check succeeded", out2)
+        # Rebuilding with an unclosed axiom must fail verify even after check cached .vo
+        (self.root / "Bad.v").write_text(
+            "Axiom ax : False. Lemma bad : False. exact ax. Qed.\nPrint Assumptions bad.\n"
+        )
+        self.invoke("check", "Bad.v")
+        out_bad = self.invoke("verify", "--root", ".", "-j", "2", ok=False)
+        self.assertIn("POSTULATE Bad.v", out_bad)
+
+    def test_static_without_rocq_and_entry_discovery(self):
+        sub = self.root / "nested"
+        lib = sub / "theories"
+        lib.mkdir(parents=True)
+        (sub / "_CoqProject").write_text("-Q theories Demo\n")
+        base = lib / "Base.v"
+        main = lib / "Main.v"
+        base.write_text('(* (* Axiom fake : False. *) *) Definition x := 1.\n')
+        main.write_text("From Demo Require Export\n  Base.\nTheorem ok : x = 1. reflexivity. Qed.\n")
+        self.invoke("verify", "nested", "--entry", "theories/Main.v", "--slow")
+        self.invoke("verify", "--closed", str(main), "Demo.Main.ok")
+        self.env["PATH"] = str(self.root)
+        args = ("verify", "--entry", str(main), "--no-section-vars")
+        report = json.loads(self.invoke(*args, "--static", "--json"))
+        self.assertEqual(report["files"], 2)
+        self.assertEqual(report["total_loc"], 4)
+        self.assertEqual(report["critical_path_depth"], 2)
+        self.assertEqual(report["largest_files"][0], {"file": "theories/Main.v", "loc": 3})
+        (lib / "Orphan.v").write_text("Definition unused := 0.\n")
+        base.write_text("Section S. Variable x : Type. End S.\nUnset Guard Checking.\n"
+                        "Lemma foo : False. Admitted.\n")
+        for options in ((), ("--static",)):
+            out = self.invoke(*args, *options, ok=False)
+            for part in ("unreachable", "FORBIDDEN SECTION VAR", "BYPASS", "POSTULATE"):
+                self.assertIn(part, out)
+            self.assertNotIn("rocq is not on PATH", out)
+        out = self.invoke(*args, "--static", "--json", ok=False)
+        self.assertEqual(len(json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["violations"]), 4)
+
+    def test_allowlist_matches_each_qualified_name_and_never_admitted(self):
+        self.file.write_text("Module Inner. Axioms one two : True. End Inner.\n")
+        args = ("verify", "--static", "--allow-axiom", "Example.Inner.one")
+        self.invoke(*args, "Example.two", ok=False)
+        self.invoke(*args, "Example.Inner.two")
+        self.file.write_text("Axioms (one : True) (two three : True).\n")
+        self.invoke(*args, "Example.one", "Example.two", ok=False)
+        self.invoke(*args, "Example.one", "Example.two", "Example.three")
+        self.file.write_text("Theorem one : True. Admitted.\n")
+        self.invoke(*args, "Example.one", ok=False)
+
+    def test_section_prefix_and_smells(self):
+        self.file.write_text("Section S. Variable x : nat. End S.\n"
+                             "Goal True. assert (H : forall a : nat, a=a) by reflexivity. exact I. Qed.\n")
+        args = ("verify", "--static", "--no-section-vars")
+        self.invoke(*args, "Example.v", ok=False)
+        self.assertIn("forall-assert", self.invoke(*args, "Elsewhere"))
+
+    def test_audit_fragmentation_warnings(self):
+        # 10 chained files right at 105 LOC each trigger both near-floor clustering
+        # and deep serial chain warnings without failing verification.
+        for idx in range(10):
+            header = "" if idx == 0 else f"Require Import M{idx - 1}.\n"
+            body = "".join(f"Definition d{idx}_{k} := {k}.\n" for k in range(104))
+            (self.root / f"M{idx}.v").write_text(header + body)
+        out_json = self.invoke("verify", "--static", "--root", ".", "--entry", "M9.v", "--json")
+        payload = json.loads(out_json)
+        self.assertEqual(payload["critical_path_depth"], 10)
+        self.assertEqual(len(payload["fragmentation_warnings"]), 2)
+        out_text = self.invoke("verify", "--static", "--root", ".", "--entry", "M9.v")
+        self.assertIn("10/10 files at 100-130 LOC", out_text)
+        self.assertIn("FRAGMENTATION WARNING: near-floor clustering", out_text)
+        self.assertIn("FRAGMENTATION WARNING: deep serial chain", out_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
