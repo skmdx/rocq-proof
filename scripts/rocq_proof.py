@@ -544,7 +544,9 @@ def arguments() -> argparse.Namespace:
     about.add_argument("targets", nargs="+", metavar="TARGET")
     about.add_argument("--in", dest="context", metavar="FILE.v[:LINE]")
     search = sub.add_parser("search", help="find declarations by name or type", allow_abbrev=False)
-    search.add_argument("query", nargs="+", metavar="QUERY")
+    search.add_argument("query", nargs="*", metavar="QUERY")
+    search.add_argument("-q", "--query", dest="queries", action="append", nargs="+", metavar="QUERY",
+                        help="query group to execute in a batched search (repeatable)")
     search.add_argument("--in", dest="context", metavar="FILE.v|MODULE")
     search.add_argument("--limit", type=int, default=15, metavar="N")
 
@@ -582,8 +584,13 @@ def arguments() -> argparse.Namespace:
     args = parser.parse_args()
     if args.mode == "outline":
         return args
-    if args.mode == "search" and args.limit < 1:
-        parser.error("--limit must be positive")
+    if args.mode == "search":
+        if args.limit < 1:
+            parser.error("--limit must be positive")
+        if args.query and args.queries:
+            parser.error("cannot combine positional QUERY with -q/--query")
+        if not args.query and not args.queries:
+            parser.error("expected QUERY or at least one -q/--query")
     if args.mode == "verify":
         if args.json and not args.static:
             parser.error("--json requires --static")

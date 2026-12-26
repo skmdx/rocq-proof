@@ -198,3 +198,34 @@ class SearchTest(ProofCLI):
         self.assertIn("Example.abc", self.invoke(*args, "--in", "Example.v"))
         self.invoke("check", "Example.v")
         self.assertIn("abc : custom 1 = 1", self.invoke(*args, "--in", "Example.v"))
+
+    def test_batch_search_mixed_project_stdlib_and_file_scope(self):
+        self.file.write_text(
+            "Definition keyword := True.\n"
+            "Definition add_succ_local (n : nat) := S n.\n"
+            "Definition custom (x : nat) := x.\n"
+            "Theorem abc : custom 1 = 1. reflexivity. Qed.\n"
+        )
+        out = self.invoke("search", "-q", "keyword", "-q", "add_succ", "-q", "divide_dec", "--limit", "3")
+        sections = out.strip().split("\n\n")
+        self.assertEqual(len(sections), 3, out)
+        self.assertIn("Example.keyword", sections[0])
+        # Project name matches appear ahead of stdlib hits.
+        self.assertIn("Example.add_succ_local", sections[1])
+        self.assertIn("Stdlib.", sections[1])
+        self.assertLess(sections[1].index("Example.add_succ_local"), sections[1].index("Stdlib."))
+        self.assertIn("Stdlib.ZArith.Znumtheory  Znumtheory.Zdivide_dec", sections[2])
+
+        fallback = self.invoke("search", "-q", "(custom _ = _)", "-q", "divide_dec")
+        self.assertIn("== (custom _ = _) ==\n", fallback)
+        self.assertIn("Example.abc", fallback)
+        self.assertNotIn("Error:", fallback)
+        self.assertIn("== divide_dec ==\nStdlib.ZArith.Znumtheory  Znumtheory.Zdivide_dec", fallback)
+
+        self.invoke("check", "Example.v")
+        file_out = self.invoke("search", "-q", "keyword", "-q", "(custom _ = _)", "-q", "(1 + true)",
+                               "--in", "Example.v", ok=False)
+        self.assertIn("== keyword ==\n", file_out)
+        self.assertIn("Example.keyword", file_out)
+        self.assertIn("== (custom _ = _) ==\nExample.v  abc : custom 1 = 1", file_out)
+        self.assertIn("== (1 + true) ==\nError:", file_out)
