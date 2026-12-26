@@ -3,8 +3,17 @@
 import re
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+
+
+IDENTIFIER = r"[^\W\d][\w']*"
+TYPE_TOKEN_RE = re.compile(r"[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
+UNABLE_TO_APPLY_RE = re.compile(
+    r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
+)
+ALREADY_USED_RE = re.compile(rf"(?:The variable\s+)?({IDENTIFIER})\s+is already (?:used|declared)\.")
 
 
 class ProofError(Exception):
@@ -24,7 +33,8 @@ def bounded(text: str) -> str:
     return text
 
 
-def render_goals(hypotheses: list[str], conclusions: list[str]) -> str:
+def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
+                 shelf: Sequence[str] = (), stack: Sequence[str] = (), given_up: Sequence[str] = ()) -> str:
     lines = [f"{len(conclusions)} focused goal(s)"]
     if conclusions:
         lines.extend(f"  {hyp}" for hyp in hypotheses)
@@ -33,35 +43,147 @@ def render_goals(hypotheses: list[str], conclusions: list[str]) -> str:
         lines.append(f"subgoal {index}: ⊢ {bounded(goal)}")
     if len(conclusions) > 10:
         lines.append(f"… {len(conclusions)-10} more (probe with -e 'Show N.')")
+    for label, items in (("stack", stack), ("shelf", shelf), ("given up", given_up)):
+        if items:
+            lines.append(f"{label} ({len(items)}):")
+            for item in items[:5]:
+                lines.append(f"  ⊢ {bounded(' '.join(item.split()))}")
+            if len(items) > 5:
+                lines.append(f"  … {len(items) - 5} more")
     return "\n".join(lines)
 
 
-def show_goals(response: str) -> str:
-    """Normalize Rocq Show output without truncating the first goal."""
+def parse_existentials(existentials: str) -> tuple[list[str], list[str]]:
+    """Extract (shelved, given_up) goals from Rocq `Show Existentials.` output."""
+    shelf: list[str] = []
+    given_up: list[str] = []
+    for block in re.split(r"(?m)^Existential \d+ =\s*", existentials):
+        entry = " ".join(block.split())
+        match = re.match(r"(\?[\w']+)\s*:\s*\[.*?\|-\s*(.+)\]\s*\((shelved|given up)\)$", entry)
+        if not match:
+            continue
+        name, ty, status = match.groups()
+        label = f"{name} : {ty}" if not name.startswith("?Goal") else ty
+        (shelf if status == "shelved" else given_up).append(label)
+    return shelf, given_up
+
+
+def parse_show_goals(response: str) -> tuple[list[str], list[str]] | None:
+    """Extract (hypotheses, conclusions) from Rocq `Show.` output with focused goals."""
     context, separator, goals = response.partition("============================")
     if not separator:
-        return response
-    hypotheses = [line.strip() for line in context.splitlines()[1:] if line.strip()]
+        return None
+    hypotheses: list[str] = []
+    for line in context.splitlines()[1:]:
+        if not line.strip():
+            continue
+        if hypotheses and line.startswith("    "):
+            hypotheses[-1] = f"{hypotheses[-1]} {line.strip()}"
+        else:
+            hypotheses.append(line.strip())
     conclusions = re.split(r"(?m)^goal \d+ (?:\([^\n]*\) )?is:\s*", goals)
-    return render_goals(hypotheses, [" ".join(goal.split()) for goal in conclusions])
+    return hypotheses, [" ".join(goal.split()) for goal in conclusions]
 
 
-def type_difference(actual: str, expected: str) -> str:
-    """Trim equal tokens at both ends, retaining spelling inside the change."""
-    token = re.compile(r"[\w']+(?:\.[\w']+)*|->|=>|:=|\S")
-    left, right = list(token.finditer(actual)), list(token.finditer(expected))
+def show_goals(response: str, existentials: str | None = None) -> str:
+    """Normalize Rocq Show output without truncating the first goal."""
+    shelf, given_up = parse_existentials(existentials) if existentials else ([], [])
+    parsed = parse_show_goals(response)
+    if parsed is None:
+        if shelf or given_up or response.strip() == "No more goals.":
+            return render_goals([], [], shelf=shelf, given_up=given_up)
+        return response
+    hypotheses, conclusions = parsed
+    return render_goals(hypotheses, conclusions, shelf=shelf, given_up=given_up)
+
+
+def _boundary_match(actual: str, expected: str) -> tuple[int, str]:
+    left = list(TYPE_TOKEN_RE.finditer(actual))
+    right = list(TYPE_TOKEN_RE.finditer(expected))
     start = end = 0
     size = min(len(left), len(right))
     while start < size and left[start][0] == right[start][0]:
         start += 1
-    while end < size - start and left[-end-1][0] == right[-end-1][0]:
+    while end < size - start and left[-end - 1][0] == right[-end - 1][0]:
         end += 1
 
     def changed(text, tokens):
         part = tokens[start:len(tokens) - end]
         return " ".join(text[part[0].start():part[-1].end()].split()) if part else "∅"
 
-    return f"{changed(actual, left)} → {changed(expected, right)}"
+    return start + end, f"{changed(actual, left)} → {changed(expected, right)}"
+
+
+def type_difference(actual: str, expected: str) -> str:
+    """Trim equal tokens at both ends, retaining spelling inside the change."""
+    return _boundary_match(actual, expected)[1]
+
+
+def _top_level_index(text: str, target: str, start: int = 0) -> int | None:
+    depth = 0
+    i = start
+    limit = len(text) - len(target)
+    while i <= limit:
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(target, i):
+            if target == "->" and i > 0 and text[i - 1] == "<":
+                i += 1
+                continue
+            return i
+        i += 1
+    return None
+
+
+def _strip_outer_parens(text: str) -> str:
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0 and i < len(text) - 1:
+                    return text
+        if depth != 0:
+            return text
+        text = text[1:-1].strip()
+    return text
+
+
+def _iff_sides(lemma_type: str) -> tuple[str, str] | None:
+    """Return (lhs, rhs) when the lemma conclusion is an equivalence `lhs <-> rhs`."""
+    body = _strip_outer_parens(lemma_type)
+    while True:
+        if re.match(r"forall\b", body):
+            comma = _top_level_index(body, ",", 6)
+            if comma is None:
+                break
+            body = _strip_outer_parens(body[comma + 1:])
+            continue
+        arrow = _top_level_index(body, "->")
+        if arrow is not None:
+            body = _strip_outer_parens(body[arrow + 2:])
+            continue
+        break
+    iff = _top_level_index(body, "<->")
+    if iff is None:
+        return None
+    lhs, rhs = body[:iff].strip(), body[iff + 3:].strip()
+    return (lhs, rhs) if lhs and rhs else None
+
+
+def find_hypothesis(hypotheses: Sequence[str], name: str) -> str | None:
+    """Return the first hypothesis declaration introducing `name` (handling `a, b : T`)."""
+    for hyp in hypotheses:
+        head = hyp.split(":", 1)[0]
+        if name in (part.strip() for part in head.split(",")):
+            return hyp
+    return None
 
 
 def annotate_types(diagnostic: dict) -> None:
@@ -71,11 +193,65 @@ def annotate_types(diagnostic: dict) -> None:
     if mismatch:
         diagnostic.update(actual_type=mismatch[1], expected_type=mismatch[2],
                           type_diff=type_difference(*mismatch.groups()))
+        return
+    apply_err = UNABLE_TO_APPLY_RE.search(error)
+    if apply_err:
+        lemma_type = " ".join(apply_err[1].split())
+        if sides := _iff_sides(lemma_type):
+            diagnostic.setdefault("hints", []).append(
+                "equivalence (<->) lemma; try rewrite, apply ->, or apply <-"
+            )
+            if apply_err[2]:
+                hyp_type = " ".join(apply_err[2].split())
+                shared, diff = max((_boundary_match(hyp_type, side) for side in sides),
+                                   key=lambda pair: pair[0])
+                if shared > 0 and diff != "∅ → ∅":
+                    diagnostic["type_diff"] = diff
+
+
+def annotate_context_hints(diagnostic: dict, hypotheses: Sequence[str]) -> None:
+    """Attach Ltac hints that depend on the focused goal's local context."""
+    error = diagnostic["message"].rpartition("Error:")[2]
+    if match := ALREADY_USED_RE.search(error):
+        name = match[1]
+        if existing := find_hypothesis(hypotheses, name):
+            diagnostic.setdefault("hints", []).append(
+                f"colliding hypothesis: {existing} (choose a fresh name or clear {name})"
+            )
+
+
+def concise_error(message: str) -> str:
+    """Collapse a diagnostic message to one bounded line for multi-error summaries."""
+    text = " ".join(message.split())
+    if len(text) > 180:
+        return text[:60] + " … " + text[-115:]
+    return text
+
+
+def normalize_proof_name(name: str | None) -> str | None:
+    if not name:
+        return None
+    names = [part.strip() for part in name.splitlines() if part.strip() and part.strip() != "Unnamed_thm"]
+    return ", ".join(names) if names else None
+
+
+def format_pending_proof(file: str, at: str, proof_name: str | None = None) -> str:
+    name = normalize_proof_name(proof_name)
+    label = f"pending proof {name}" if name else "pending proof"
+    return f"{file}:{at}: {label} (all preceding declarations checked)"
+
+
+def admitted_note(count: int) -> str | None:
+    if not count:
+        return None
+    return f"note: {count} Admitted {'proof' if count == 1 else 'proofs'} remaining"
 
 
 def diagnostic_hints(diagnostic: dict):
     if "type_diff" in diagnostic:
         yield "type diff: " + diagnostic["type_diff"]
+    for hint in diagnostic.get("hints", ()):
+        yield "hint: " + hint
     if "suggestions" in diagnostic:
         yield "suggestions:\n  " + "\n  ".join(diagnostic["suggestions"])
     if "signature" in diagnostic:
@@ -102,6 +278,9 @@ class Report:
     proof: str | None = None
     command: str | None = None
     goals: str | None = None
+    existentials: str | None = None
+    pending_proof: bool = False
+    admitted: int = 0
     explanation_error: str | None = None
     output: str | None = None
     target_reused: bool = False
@@ -123,20 +302,27 @@ class Report:
                 self.profile[name] = time.monotonic() - start
 
     def emit(self) -> None:
-        for diagnostic in self.diagnostics:
-            print(bounded(diagnostic["message"]), file=sys.stderr)
-            for hint in diagnostic_hints(diagnostic):
-                print(bounded(hint), file=sys.stderr)
-        if self.command:
-            print("command:", bounded(self.command))
-        if self.proof:
-            print("proof:", self.proof)
-        if self.explanation_error:
-            print("explanation unavailable:", bounded(self.explanation_error), file=sys.stderr)
-        if self.mode == "probe" and self.at:
-            print(f"{self.file}:{self.at}")
-        if self.goals:
-            print(show_goals(self.goals))
+        if self.pending_proof:
+            print(format_pending_proof(self.file, self.at or "", self.proof), file=sys.stderr)
+            if self.explanation_error:
+                print("explanation unavailable:", bounded(self.explanation_error), file=sys.stderr)
+            if self.goals:
+                print(show_goals(self.goals, self.existentials), file=sys.stderr)
+        else:
+            for diagnostic in self.diagnostics:
+                print(bounded(diagnostic["message"]), file=sys.stderr)
+                for hint in diagnostic_hints(diagnostic):
+                    print(bounded(hint), file=sys.stderr)
+            if self.command:
+                print("command:", bounded(self.command))
+            if self.proof:
+                print("proof:", self.proof)
+            if self.explanation_error:
+                print("explanation unavailable:", bounded(self.explanation_error), file=sys.stderr)
+            if self.mode == "probe" and self.at:
+                print(f"{self.file}:{self.at}")
+            if self.goals:
+                print(show_goals(self.goals, self.existentials))
         if self.output:
             print(bounded(self.output))
         for i, step in enumerate(self.steps, 1):
@@ -158,9 +344,12 @@ class Report:
         if self.timeout_phase:
             print(f"timeout during {self.timeout_phase}", file=sys.stderr)
         if self.error:
-            print("rocq-proof:", bounded(self.error), file=sys.stderr)
+            if not self.pending_proof:
+                print("rocq-proof:", bounded(self.error), file=sys.stderr)
         elif self.mode == "check":
             print(f"checked {self.file}")
+            if note := admitted_note(self.admitted):
+                print(note)
 
 
 def location(data: bytes, offset: int) -> str:
@@ -254,9 +443,6 @@ def marker_text(marker: str) -> str:
     return f"{marker} not a defined object."
 
 
-IDENTIFIER = r"[^\W\d][\w']*"
-
-
 def qualified_names(names: list[str], kind: str = "theorem") -> None:
     for name in names:
         if not re.fullmatch(rf"{IDENTIFIER}(?:\.{IDENTIFIER})*", name):
@@ -289,7 +475,8 @@ def trial_commands(steps: list[str], marker: str) -> list[str]:
 
 
 def pending_goals(existentials: str) -> int:
-    return len(re.findall(r"\((?:shelved|given up)\)$", existentials, re.MULTILINE))
+    shelf, given_up = parse_existentials(existentials)
+    return len(shelf) + len(given_up)
 
 
 def read_trials(text: str, steps: list[str], marker: str, failed: bool, timeout: bool) -> tuple[str, list[Step]]:

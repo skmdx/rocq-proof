@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
-from rocq_recovery import explain
+from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
     SENTENCE_START, library_name, selected_sources, strip_comments_and_strings, theorem_names,
 )
@@ -482,12 +482,16 @@ class Project:
                     result = Compilation(result.returncode, before + last, result.spans, result.timeout)
                 if "pending proofs in file" not in result.log:
                     source = (self.tree / target).read_bytes()
+            pending = "pending proofs in file" in result.log
             offset = failure_offset(source, result, output)
             if offset > len(data):
                 output.command = None
                 raise ProofError("assumption query failed")
             output.at = location(data, offset)
+            output.pending_proof = pending
             explain(self, target, staged, data, offset, result, output)
+            if pending and not output.proof:
+                output.proof = pending_proof_name(data)
             raise ProofError(f"{target}:{output.at}: check failed")
         log = result.log
         if names:
@@ -501,6 +505,8 @@ class Project:
         if names or self.args.allow_axiom:
             with output.phase("kernel"):
                 self.check_kernel([target], output)
+        if not names:
+            output.admitted = count_admitted(data)
 
     def probe(self, target: Path, data: bytes, output: Report) -> None:
         offset = len(data)

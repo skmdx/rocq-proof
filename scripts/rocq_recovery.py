@@ -3,11 +3,16 @@
 import difflib
 import heapq
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rocq_diagnostics import IDENTIFIER, Compilation, ProofError, Report, byte_offset, marker_text
-from rocq_source import PROOF_END, PROOF_START, VERNAC_MODS, candidates, signature_end, strip_comments_and_strings
+from rocq_diagnostics import (
+    IDENTIFIER, Compilation, ProofError, Report, annotate_context_hints, byte_offset, marker_text, parse_show_goals,
+)
+from rocq_source import (
+    PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end, strip_comments_and_strings,
+)
 
 if TYPE_CHECKING:
     from rocq_proof import Project
@@ -25,6 +30,115 @@ HEADS = (
     rf'"?@?({NAME})"?\s+(?:is )?applied to too many',
     rf'(?:expression|term|function|constant|constructor)\s+"\(?@?({NAME})',
 )
+SENTENCE_PREFIX = re.compile(rf"^(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}(?:(?:Time|Timeout\s+\d+)\s+)*")
+PROOF_OPEN_DECL = re.compile(
+    r"(?:Program\s+)?(?:Theorem|Lemma|Fact|Remark|Corollary|Proposition|Property|Example|"
+    r"Definition|Fixpoint|CoFixpoint|Instance)(?:\s+([\w']+)|\s*:)"
+)
+PROOF_OPEN_ANON = re.compile(r"(?:Goal|(?:Next\s+)?Obligation)\b")
+INCOMPLETE_PROOF_RE = re.compile(r"Attempt to save an incomplete proof")
+EXISTENTIAL_ERROR_RE = re.compile(
+    r"proof term is not complete|Attempt to save an incomplete proof|"
+    r"existential|shelved|given up|Cannot instantiate metavariable|Unable to find an instance",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class ProofSpan:
+    start: int
+    end: int
+    name: str | None
+    closed: bool
+
+
+def scan_proofs(data: bytes) -> tuple[list[ProofSpan], int]:
+    """Return (proof byte spans, Admitted count) via comment-safe sentence scanning."""
+    source = data.decode()
+    masked = strip_comments_and_strings(source)
+    spans: list[ProofSpan] = []
+    stack: list[tuple[int, str | None]] = []
+    admitted = 0
+    prev_char = prev_byte = 0
+    for end in SENTENCE_END.finditer(masked):
+        begin_char, begin_byte = prev_char, prev_byte
+        end_char = end.end()
+        end_byte = prev_byte + len(source[prev_char:end_char].encode())
+        prev_char, prev_byte = end_char, end_byte
+        sentence = SENTENCE_PREFIX.sub("", masked[begin_char:end.end()].lstrip("} \t\r\n").rstrip())
+        if not sentence:
+            continue
+        if match := PROOF_END.match(sentence):
+            if match[0].strip() == "Admitted":
+                admitted += 1
+            if stack:
+                open_start, open_name = stack.pop()
+                spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+            continue
+        if PROOF_START.match(sentence):
+            if not stack:
+                stack.append((begin_byte, None))
+            continue
+        if re.match(r"Proof\b", sentence):  # `Proof <term>.` closes immediately.
+            if stack:
+                open_start, open_name = stack.pop()
+                spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+            continue
+        if PROOF_OPEN_ANON.match(sentence):
+            stack.append((begin_byte, None))
+        elif decl := PROOF_OPEN_DECL.match(sentence):
+            if signature_end(sentence) == len(sentence):
+                stack.append((begin_byte, decl[1]))
+    while stack:
+        open_start, open_name = stack.pop()
+        spans.append(ProofSpan(open_start, len(data), open_name, closed=False))
+    return spans, admitted
+
+
+def count_admitted(data: bytes) -> int:
+    return scan_proofs(data)[1]
+
+
+def pending_proof_name(data: bytes) -> str | None:
+    for span in reversed(scan_proofs(data)[0]):
+        if not span.closed:
+            return span.name
+    return None
+
+
+def _enclosing_proof(spans: list[ProofSpan], offset: int) -> int | None:
+    best = best_width = None
+    for idx, span in enumerate(spans):
+        if span.start <= offset < span.end:
+            width = span.end - span.start
+            if best_width is None or width < best_width:
+                best, best_width = idx, width
+    return best
+
+
+def subsequent_errors(data: bytes, diagnostics: list[dict], *, limit: int = 4) -> tuple[list[dict], int]:
+    """Return (up to `limit` subsequent independent errors, omitted count).
+
+    Suppresses cascading 'Attempt to save an incomplete proof' inside a proof
+    that already reported an earlier error.
+    """
+    errors = [issue for issue in diagnostics if issue["severity"] == "error"]
+    if len(errors) <= 1:
+        return [], 0
+    spans, _ = scan_proofs(data)
+    errored_proofs: set[int] = set()
+    first_proof = _enclosing_proof(spans, byte_offset(data, errors[0]["start"]))
+    if first_proof is not None:
+        errored_proofs.add(first_proof)
+    independent: list[dict] = []
+    for issue in errors[1:]:
+        proof_idx = _enclosing_proof(spans, byte_offset(data, issue["start"]))
+        if INCOMPLETE_PROOF_RE.search(issue["message"]) and proof_idx in errored_proofs:
+            continue
+        if proof_idx is not None:
+            errored_proofs.add(proof_idx)
+        independent.append(issue)
+    return independent[:limit], max(0, len(independent) - limit)
 
 
 def in_proof(data: bytes, result: Compilation, offset: int) -> bool:
@@ -32,16 +146,15 @@ def in_proof(data: bytes, result: Compilation, offset: int) -> bool:
     for span in reversed(result.spans):
         if span.end > offset:
             continue
-        sentence = strip_comments_and_strings(data[span.start:span.end].decode()).strip()
-        sentence = re.sub(rf"^(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}", "", sentence)
+        sentence = strip_comments_and_strings(data[span.start:span.end].decode()).lstrip("} \t\r\n").rstrip()
+        sentence = SENTENCE_PREFIX.sub("", sentence)
         if PROOF_END.match(sentence):
             return False
-        if PROOF_START.match(sentence) or re.match(r"(?:Goal|(?:Next )?Obligation)\b", sentence):
+        if PROOF_START.match(sentence) or PROOF_OPEN_ANON.match(sentence):
             return True
         if re.match(r"Proof\b", sentence):  # Proof <term>. closes immediately.
             return False
-        if re.match(r"(?:Theorem|Lemma|Fact|Remark|Corollary|Proposition|Property|Example|"
-                    r"Definition|Fixpoint|CoFixpoint|Instance)\b", sentence):
+        if PROOF_OPEN_DECL.match(sentence):
             return signature_end(sentence) == len(sentence)
     return False
 
@@ -92,7 +205,7 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
             if not match:
                 return None
             name = match[1]
-    elif "type_diff" in diagnostic and "start" in diagnostic:
+    elif "actual_type" in diagnostic and "start" in diagnostic:
         # For a mistyped argument Rocq points at the argument, omitting
         # the head of the application from the error message.
         point = byte_offset(data, diagnostic["start"])
@@ -117,13 +230,16 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
             result: Compilation, output: Report) -> None:
     diagnostic = output.diagnostics[-1]
     try:
-        about = source_hints(diagnostic, data, project.tree, staged, project.args.maps)
-        goals = in_proof(data, result, offset)
+        about = None if output.pending_proof else source_hints(diagnostic, data, project.tree, staged, project.args.maps)
+        goals = output.pending_proof or in_proof(data, result, offset)
         if not goals and not about:
             return
         commands = [f"About {about}."] if about else []
+        show_evars = goals and (output.pending_proof or bool(EXISTENTIAL_ERROR_RE.search(diagnostic["message"])))
         if goals:
             commands.extend(["Show Conjectures.", "Show."])
+            if show_evars:
+                commands.append("Show Existentials.")
         (project.tree / target).write_bytes(data[:offset])
         with output.phase("explain"):
             answers = project.query_each(target, commands)
@@ -132,6 +248,12 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
             if info != marker_text(about):
                 diagnostic["signature"] = info
         if goals:
-            output.proof, output.goals = answers
+            output.proof, output.goals = answers[:2]
+            if show_evars:
+                output.existentials = answers[2]
+            if not output.pending_proof:
+                parsed = parse_show_goals(output.goals)
+                if parsed:
+                    annotate_context_hints(diagnostic, parsed[0])
     except (OSError, ProofError, UnicodeError) as error:
         output.explanation_error = str(error)

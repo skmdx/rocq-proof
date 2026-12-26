@@ -129,3 +129,107 @@ class SessionTest(ProofCLI):
         out = self.invoke("check", "Example.v", ok=False)
         self.assertIn("Syntax error", out)
         self.assertIn("⊢ True", out)
+
+    def test_lsp_shelf_stack_and_given_up_goals(self):
+        self.file.write_text(
+            "Goal exists n : nat, n = 0.\n"
+            "Proof. unshelve eexists ?[my_n]. - shelve. - shelve. Qed.\n"
+        )
+        shelf_out = self.invoke("check", "Example.v", ok=False)
+        for part in ("0 focused goal(s)", "shelf (2):", "⊢ ?my_n : nat", "⊢ ?my_n = 0"):
+            self.assertIn(part, shelf_out)
+        self.assertNotIn("stack (", shelf_out)
+        self.assertNotIn("given up (", shelf_out)
+
+        self.file.write_text(
+            "Goal (True /\\ True) /\\ (True /\\ False).\n"
+            "Proof. split.\n- split.\n  + exact I.\n  + exact O.\n- split; exact I.\nQed.\n"
+        )
+        stack_out = self.invoke("check", "Example.v", ok=False)
+        for part in ("1 focused goal(s)", "⊢ True", "stack (1):", "⊢ True /\\ False"):
+            self.assertIn(part, stack_out)
+        self.assertNotIn("shelf (", stack_out)
+        probe_before_bullet = self.invoke("probe", "Example.v:5")
+        self.assertIn("stack (2):", probe_before_bullet)
+        self.assertIn("⊢ True /\\ False", probe_before_bullet)
+        probe_after_bullet = self.invoke("probe", "Example.v:5:4")
+        self.assertIn("stack (1):", probe_after_bullet)
+        self.assertIn("⊢ True /\\ False", probe_after_bullet)
+
+        self.file.write_text("Goal True /\\ True.\nProof. split. - admit. - exact I. Qed.\n")
+        given_up_out = self.invoke("check", "Example.v", ok=False)
+        for part in ("0 focused goal(s)", "given up (1):", "⊢ True"):
+            self.assertIn(part, given_up_out)
+
+        self.file.write_text("Goal True /\\ False.\nProof. split.\n- exact I.\n- exact I.\nQed.\n")
+        empty_extra = self.invoke("check", "Example.v", ok=False)
+        self.assertNotIn("stack (", empty_extra)
+        self.assertNotIn("shelf (", empty_extra)
+        self.assertNotIn("given up (", empty_extra)
+
+    def test_lsp_multi_error_summary_and_cascading_suppression(self):
+        self.file.write_text("Lemma single : True.\nProof. exact O. Qed.\n")
+        single = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: nat → True", single)
+        self.assertNotIn("additional errors:", single)
+        self.assertNotIn("Attempt to save an incomplete proof", single)
+
+        self.file.write_text(
+            "Lemma l1 : True.\nProof. exact O. Qed.\n"
+            "Lemma l2 : nat.\nProof. exact true. Qed.\n"
+            "Lemma l3 : True.\nProof. Qed.\n"
+            "Lemma l4 : bool.\nProof. exact 0. Qed.\n"
+            "Lemma l5 : True.\nProof. exact 1. Qed.\n"
+            "Lemma l6 : True.\nProof. exact 2. Qed.\n"
+            "Lemma l7 : True.\nProof. exact 3. Qed.\n"
+        )
+        multi = self.invoke("check", "Example.v", ok=False)
+        for part in ("type diff: nat → True", "additional errors:", "4:13", "(in proof l3): Attempt to save",
+                     "8:13", "10:13", "… 2 more error(s)"):
+            self.assertIn(part, multi)
+        for suppressed in ("(in proof l1)", "(in proof l2)", "(in proof l4)", "(in proof l5)"):
+            self.assertNotIn(suppressed, multi)
+
+        self.file.write_text("Definition bad : True := O.\nLemma empty : True. Proof. Qed.\n")
+        def_then_empty = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("additional errors:", def_then_empty)
+        self.assertIn("(in proof empty): Attempt to save an incomplete proof", def_then_empty)
+
+    def test_lsp_ltac_hints_eof_pending_and_admitted_note(self):
+        self.file.write_text(
+            "From Stdlib Require Import Arith.\n"
+            "Goal forall n m : nat, (n =? m) = false -> n = m.\n"
+            "Proof. intros n m H. apply Nat.eqb_eq in H. Qed.\n"
+        )
+        iff_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: false → true", iff_out)
+        for part in ("hint:", "rewrite", "apply ->", "apply <-"):
+            self.assertIn(part, iff_out)
+        self.assertNotIn("additional errors:", iff_out)
+
+        self.file.write_text("Lemma dup (H : True) : True -> True.\nProof. intro H. exact H. Qed.\n")
+        dup_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("hint: colliding hypothesis: H : True", dup_out)
+        self.assertNotIn("Attempt to save an incomplete proof", dup_out)
+
+        self.file.write_text("Lemma done : True. exact I. Qed.\nLemma wip : True /\\ False.\nProof. split.\n")
+        pending = self.invoke("check", "Example.v", ok=False)
+        for part in ("pending proof wip (all preceding declarations checked)",
+                     "2 focused goal(s)", "⊢ True", "subgoal 2: ⊢ False"):
+            self.assertIn(part, pending)
+        self.assertNotIn("unfinished proof", pending)
+
+        self.file.write_text(
+            "(* Lemma fake : False. Admitted. *)\n"
+            "Lemma ok : True. exact I. Qed.\n"
+            "Lemma todo : False. Admitted.\n"
+        )
+        admitted = self.invoke("check", "Example.v")
+        self.assertIn("checked Example.v (rocq-lsp)", admitted)
+        self.assertIn("note: 1 Admitted proof remaining", admitted)
+
+        self.file.write_text("Lemma ok : True. exact I. Qed.\n")
+        clean = self.invoke("check", "Example.v")
+        self.assertIn("checked Example.v (rocq-lsp)", clean)
+        self.assertNotIn("Admitted", clean)
+        self.assertNotIn("note:", clean)

@@ -108,8 +108,9 @@ class RocqProofTest(ProofCLI):
 
     def test_closure_includes_kernel_safety(self):
         self.file.write_text("Lemma good : True. exact I. Qed.\nLemma bad : False. Admitted.\n")
-        self.invoke("check", "Example.v")
+        self.assertIn("note: 1 Admitted proof remaining", self.invoke("check", "Example.v"))
         out = self.invoke("check", "Example.v", "--closed", "good", ok=False)
+        self.assertNotIn("note:", out)
         self.assertIn("Axioms: Example.bad", out)
         self.assertIn("Axioms:", self.invoke("check", "Example.v", "--closed", "good", "bad", ok=False))
         self.invoke("check", "Example.v", "--closed", "no_such_lemma", ok=False)

@@ -15,8 +15,11 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import rocq_proof as proof
-from rocq_diagnostics import ProofError, Report, annotate_types, bounded, diagnostic_hints, render_goals
-from rocq_recovery import source_hints
+from rocq_diagnostics import (
+    ProofError, Report, admitted_note, annotate_context_hints, annotate_types, bounded, concise_error,
+    diagnostic_hints, format_pending_proof, render_goals,
+)
+from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors
 from rocq_rpc import Document, deadline, open_document
 
 
@@ -89,38 +92,55 @@ class Session:
             assert self.document is not None
             with deadline(args.timeout):
                 result = self.document.inspect(data, offset)
+            issue = first_error(result)
             # rocq-lsp accepts a prefix being edited. A successful check
             # requires the final proof to have been closed as well.
-            if offset is None and not first_error(result) and self.document.eof.get("goals") is not None:
-                result["diagnostics"].append(dict(severity="error", start=proof.location(data, len(data)),
-                                                  message="unfinished proof at end of file"))
-            issue = first_error(result)
-            if offset is None and (issue or request["action"] == "probe"):
+            result["pending_proof"] = None
+            result["more_errors"] = []
+            result["omitted_errors"] = 0
+            result["admitted"] = 0
+            if offset is None and not issue and self.document.eof.get("goals") is not None:
+                offset = len(data)
+                result["goals"] = self.document.eof.get("goals")
+                if request["action"] == "check":
+                    result["pending_proof"] = {
+                        "at": proof.location(data, len(data)),
+                        "name": pending_proof_name(data),
+                    }
+            elif offset is None and (issue or request["action"] == "probe"):
                 offset = proof.byte_offset(data, issue["start"]) if issue else len(data)
                 with deadline(args.timeout):
-                    result["goals"] = self.document.goals(data, offset).get("goals")
+                    state = self.document.eof if offset == len(data) else self.document.goals(data, offset)
+                    result["goals"] = state.get("goals")
             if offset is not None:
                 result["at"] = proof.location(data, offset)
-            if issue and request["action"] == "check":
-                annotate_types(issue)
-                # Re-scan current sources even if the active document did not change.
-                name = source_hints(issue, data, tree, staged, maps)
-                if name:
-                    # Resolve a non-local or ambiguous application in its precise
-                    # prefix, using the session's already compiled dependencies.
-                    try:
-                        if reused:
-                            project.build_graph(graph, exclude={target}, keys=keys)
-                        failure = project.compile(target)
-                        point = proof.failure_offset(data, failure, Report("check", str(target)))
-                        (tree / target).write_bytes(data[:point])
-                        info, = project.query_each(target, [f"About {name}."])
-                        if info != proof.marker_text(name):
-                            issue["signature"] = info
-                    except ProofError as error:
-                        result["signature_error"] = str(error)
-                    finally:
-                        (tree / target).write_bytes(data)
+            if request["action"] == "check":
+                if issue:
+                    annotate_types(issue)
+                    annotate_context_hints(issue, lsp_hypotheses(result["goals"]))
+                    # Re-scan current sources even if the active document did not change.
+                    name = source_hints(issue, data, tree, staged, maps)
+                    if name:
+                        # Resolve a non-local or ambiguous application in its precise
+                        # prefix, using the session's already compiled dependencies.
+                        try:
+                            if reused:
+                                project.build_graph(graph, exclude={target}, keys=keys)
+                            failure = project.compile(target)
+                            point = proof.failure_offset(data, failure, Report("check", str(target)))
+                            (tree / target).write_bytes(data[:point])
+                            info, = project.query_each(target, [f"About {name}."])
+                            if info != proof.marker_text(name):
+                                issue["signature"] = info
+                        except ProofError as error:
+                            result["signature_error"] = str(error)
+                        finally:
+                            (tree / target).write_bytes(data)
+                    more, omitted = subsequent_errors(data, result["diagnostics"])
+                    result["more_errors"] = more
+                    result["omitted_errors"] = omitted
+                elif result["pending_proof"] is None:
+                    result["admitted"] = count_admitted(data)
         result["file"] = str(target)
         return result
 
@@ -214,16 +234,33 @@ def transact(root: Path, request: dict) -> dict:
     return result
 
 
+def lsp_hypotheses(goals: dict | None) -> list[str]:
+    if not goals or not goals["goals"]:
+        return []
+    hypotheses = []
+    for hyp in goals["goals"][0]["hyps"]:
+        body = f" := {' '.join(hyp['def'].split())}" if hyp["def"] is not None else ""
+        hypotheses.append(f"{', '.join(hyp['names'])}{body} : {' '.join(hyp['ty'].split())}")
+    return hypotheses
+
+
+def _goal_label(goal: dict) -> str:
+    name = goal["info"]["name"]
+    ty = " ".join(goal["ty"].split())
+    if isinstance(name, list) and len(name) == 2 and name[0] == "Id":
+        return f"?{name[1]} : {ty}"
+    return ty
+
+
 def focused_goals(goals: dict | None) -> str:
     if goals is None:
         return "no open proof"
     focused = goals["goals"]
-    hypotheses = []
-    if focused:
-        for hyp in focused[0]["hyps"]:
-            body = f" := {hyp['def']}" if hyp["def"] is not None else ""
-            hypotheses.append(f"{', '.join(hyp['names'])}{body} : {hyp['ty']}")
-    return render_goals(hypotheses, [goal["ty"] for goal in focused])
+    stack = [_goal_label(g) for before, after in goals["stack"] for g in (*reversed(before), *after)]
+    shelf = [_goal_label(g) for g in goals["shelf"]]
+    given_up = [_goal_label(g) for g in goals["given_up"]]
+    return render_goals(lsp_hypotheses(goals), [" ".join(goal["ty"].split()) for goal in focused],
+                        shelf=shelf, stack=stack, given_up=given_up)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -237,6 +274,10 @@ def run(args: argparse.Namespace) -> None:
     if args.mode == "probe":
         print(f"{args.file}:{result['at']}: {focused_goals(result['goals'])}")
         return
+    if pending := result["pending_proof"]:
+        print(format_pending_proof(str(args.file), pending["at"], pending["name"]), file=sys.stderr)
+        print(focused_goals(result["goals"]), file=sys.stderr)
+        raise SystemExit(1)
     if issue := first_error(result):
         print(f"{args.file}:{issue['start']}: error: {bounded(issue['message'])}", file=sys.stderr)
         for hint in diagnostic_hints(issue):
@@ -244,10 +285,18 @@ def run(args: argparse.Namespace) -> None:
         if "signature_error" in result:
             print("signature unavailable:", bounded(result["signature_error"]), file=sys.stderr)
         print(focused_goals(result["goals"]), file=sys.stderr)
+        if more := result["more_errors"]:
+            print("additional errors:", file=sys.stderr)
+            for extra in more:
+                print(f"  {args.file}:{extra['start']}: {concise_error(extra['message'])}", file=sys.stderr)
+            if omitted := result["omitted_errors"]:
+                print(f"  … {omitted} more error(s)", file=sys.stderr)
         raise SystemExit(1)
     for issue in result["diagnostics"][:5]:
         print(f"{args.file}:{issue['start']}: {issue['severity']}: {bounded(issue['message'])}")
     print(f"checked {args.file} (rocq-lsp)")
+    if note := admitted_note(result["admitted"]):
+        print(note)
 
 
 if __name__ == "__main__":

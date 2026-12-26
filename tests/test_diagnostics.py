@@ -1,8 +1,16 @@
 """Compiler failures, prefix replay and tactic isolation against installed Rocq."""
 
+import importlib
 import re
+import sys
+import unittest
+from unittest.mock import patch
 
-from proof_cli import ProofCLI
+from proof_cli import ProofCLI, TOOL
+
+with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+    diag = importlib.import_module("rocq_diagnostics")
+    recovery = importlib.import_module("rocq_recovery")
 
 
 class DiagnosticTests(ProofCLI):
@@ -99,3 +107,166 @@ class DiagnosticTests(ProofCLI):
         self.assertIn("…", out)
         self.invoke("probe", "Example.v:99:0", ok=False)
         self.invoke("check", "Missing.v", ok=False)
+
+    def test_existentials_shown_on_incomplete_proof_term(self):
+        self.file.write_text("Goal exists n : nat, n = 0.\nProof. eexists. shelve. Qed.\n")
+        shelf_out = self.invoke("check", "Example.v", ok=False)
+        for part in ("0 focused goal(s)", "shelf (2):", "⊢ ?n : nat", "⊢ ?n = 0"):
+            self.assertIn(part, shelf_out)
+        self.assertNotIn("given up", shelf_out)
+
+        self.file.write_text("Goal True /\\ True.\nProof. split. - admit. - exact I. Qed.\n")
+        admit_out = self.invoke("check", "Example.v", ok=False)
+        for part in ("0 focused goal(s)", "given up (1):", "⊢ True"):
+            self.assertIn(part, admit_out)
+        self.assertNotIn("shelf (", admit_out)
+
+        self.file.write_text("Lemma open_goal : True.\nProof. Qed.\n")
+        plain_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("1 focused goal(s)", plain_out)
+        self.assertNotIn("shelf (", plain_out)
+        self.assertNotIn("given up (", plain_out)
+
+    def test_ltac_iff_apply_and_already_used_hints(self):
+        self.file.write_text(
+            "From Stdlib Require Import Arith.\n"
+            "Goal forall n m : nat, (n =? m) = false -> n = m.\n"
+            "Proof. intros n m H. apply Nat.eqb_eq in H. Qed.\n"
+        )
+        iff_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: false → true", iff_out)
+        for part in ("hint:", "rewrite", "apply ->", "apply <-"):
+            self.assertIn(part, iff_out)
+
+        self.file.write_text(
+            "Lemma L (A B : Prop) : A <-> B. Admitted.\n"
+            "Goal forall C : Prop, C -> True.\n"
+            "Proof. intros C H. apply L in H. Qed.\n"
+        )
+        no_diff_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("apply ->", no_diff_out)
+        self.assertNotIn("type diff:", no_diff_out)
+
+        self.file.write_text("Lemma dup (A H : True) : True -> True.\nProof. intro H. exact H. Qed.\n")
+        dup_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("hint: colliding hypothesis: A, H : True", dup_out)
+
+        self.file.write_text("Lemma dup2 (x : nat) : True.\nProof. pose (x := 1). exact I. Qed.\n")
+        pose_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("hint: colliding hypothesis: x : nat", pose_out)
+
+    def test_eof_pending_proof_and_admitted_note(self):
+        self.file.write_text("Lemma done : True. exact I. Qed.\nLemma wip : True /\\ False.\nProof. split.\n")
+        pending = self.invoke("check", "Example.v", ok=False)
+        for part in ("pending proof wip (all preceding declarations checked)",
+                     "2 focused goal(s)", "⊢ True", "subgoal 2: ⊢ False"):
+            self.assertIn(part, pending)
+        self.assertNotIn("check failed", pending)
+
+        self.file.write_text("Lemma wip_evar : exists n : nat, n = 0.\nProof. eexists. shelve.\n")
+        pending_shelf = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("pending proof wip_evar (all preceding declarations checked)", pending_shelf)
+        self.assertIn("shelf (2):", pending_shelf)
+
+        self.file.write_text(
+            "From Stdlib Require Import String.\nOpen Scope string_scope.\n"
+            "(* (* Lemma fake : False. Admitted. *) *)\n"
+            "Definition s := \"Admitted.\".\n"
+            "Lemma ok : True. exact I. Qed.\n"
+            "Lemma todo1 : False. Admitted.\n"
+            "Lemma todo2 : False. Proof. { admit. } Admitted.\n"
+        )
+        first = self.invoke("check", "Example.v")
+        cached = self.invoke("check", "Example.v")
+        for out in (first, cached):
+            self.assertIn("checked Example.v", out)
+            self.assertIn("note: 2 Admitted proofs remaining", out)
+        closed_fail = self.invoke("check", "Example.v", "--closed", "ok", ok=False)
+        self.assertNotIn("note:", closed_fail)
+
+        self.file.write_text("Lemma ok : True. exact I. Qed.\n")
+        clean = self.invoke("check", "Example.v")
+        self.assertIn("checked Example.v", clean)
+        self.assertNotIn("Admitted", clean)
+        self.assertNotIn("note:", clean)
+
+
+class DiagnosticHelperTests(unittest.TestCase):
+    def test_render_goals_and_existential_parsing(self):
+        plain = diag.render_goals(["x : nat"], ["x = x"])
+        self.assertEqual(plain, "1 focused goal(s)\n  x : nat\n  ⊢ x = x")
+        rich = diag.render_goals(
+            [], [],
+            stack=[f"S{i}" for i in range(6)],
+            shelf=["?n : nat"],
+            given_up=["False"],
+        )
+        for part in ("0 focused goal(s)", "stack (6):", "⊢ S0", "… 1 more", "shelf (1):", "⊢ ?n : nat",
+                     "given up (1):", "⊢ False"):
+            self.assertIn(part, rich)
+        evars = (
+            "Existential 1 = ?Goal : [x : nat |- True]\n"
+            "Existential 2 =\n?n :\n  [x : nat\n  |- nat] (shelved)\n"
+            "Existential 3 = ?Goal0 : [ |- False] (given up)\n"
+        )
+        self.assertEqual(diag.parse_existentials(evars), (["?n : nat"], ["False"]))
+        self.assertEqual(diag.pending_goals(evars), 2)
+        self.assertIn("shelf (1):", diag.show_goals("All the remaining goals are on the shelf.", evars))
+        self.assertEqual(diag.show_goals("No more goals."), "0 focused goal(s)")
+
+    def test_iff_and_hypothesis_hint_helpers(self):
+        d1 = {"message": 'Unable to apply lemma of type "forall n : nat, P n -> (n = 0 <-> n + 0 = 0)" '
+                         'on hypothesis of type "n + 1 = 0".'}
+        diag.annotate_types(d1)
+        self.assertEqual(d1["type_diff"], "1 → 0")
+        self.assertTrue(any("apply ->" in h and "apply <-" in h and "rewrite" in h for h in d1["hints"]))
+
+        for non_iff in ('(A <-> B) -> C', 'A <-> B -> C', 'forall n, n = 0 -> 0 = n'):
+            d = {"message": f'Unable to apply lemma of type "{non_iff}" on hypothesis of type "C".'}
+            diag.annotate_types(d)
+            self.assertNotIn("hints", d)
+            self.assertNotIn("type_diff", d)
+
+        d2 = {"message": "Error: The variable H is already declared."}
+        diag.annotate_context_hints(d2, ["H1 : nat", "A, H : True", "y := H : True"])
+        self.assertEqual(d2["hints"], ["colliding hypothesis: A, H : True (choose a fresh name or clear H)"])
+
+    def test_proof_scanning_and_subsequent_error_filtering(self):
+        src = (
+            "(* 例 *)\n"
+            "Definition bad : True := O.\n"
+            "Lemma l1 : True. Proof. exact O. Qed.\n"
+            "Lemma l2 : True. Proof. Qed.\n"
+            "Lemma l3 : True. Proof I.\n"
+            "Lemma l4 : True. Proof. exact 1. Qed.\n"
+            "Lemma l5 : True. Proof. exact 2. Qed.\n"
+            "Lemma l6 : True. Proof. exact 3. Qed.\n"
+            "Lemma l7 : True. Proof. exact 4. Qed.\n"
+            "Lemma wip : True. Proof.\n"
+        ).encode()
+        self.assertEqual(recovery.count_admitted(src), 0)
+        self.assertEqual(recovery.pending_proof_name(src), "wip")
+
+        def err(line: int, col: int, message: str) -> dict:
+            return {"severity": "error", "start": f"{line}:{col}", "message": message}
+
+        diags = [
+            err(2, 25, "bad def"),
+            err(3, 24, "err in l1"),
+            err(3, 33, "(in proof l1): Attempt to save an incomplete proof"),
+            err(4, 24, "(in proof l2): Attempt to save an incomplete proof"),
+            err(6, 24, "err in l4"),
+            err(6, 33, "(in proof l4): Attempt to save an incomplete proof"),
+            err(7, 24, "err in l5"),
+            err(7, 33, "(in proof l5): Attempt to save an incomplete proof"),
+            err(8, 24, "err in l6"),
+            err(9, 24, "err in l7"),
+        ]
+        more, omitted = recovery.subsequent_errors(src, diags)
+        self.assertEqual([e["message"] for e in more], [
+            "err in l1",
+            "(in proof l2): Attempt to save an incomplete proof",
+            "err in l4",
+            "err in l5",
+        ])
+        self.assertEqual(omitted, 2)
