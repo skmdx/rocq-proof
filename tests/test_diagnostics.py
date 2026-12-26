@@ -235,7 +235,8 @@ class DiagnosticHelperTests(unittest.TestCase):
         src = (
             "(* 例 *)\n"
             "Definition bad : True := O.\n"
-            "Lemma l1 : True. Proof. exact O. Qed.\n"
+            "Definition bad2 : nat := true.\n"
+            "Lemma l1 : True. Proof. intro H. exact O. Qed.\n"
             "Lemma l2 : True. Proof. Qed.\n"
             "Lemma l3 : True. Proof I.\n"
             "Lemma l4 : True. Proof. exact 1. Qed.\n"
@@ -252,21 +253,23 @@ class DiagnosticHelperTests(unittest.TestCase):
 
         diags = [
             err(2, 25, "bad def"),
-            err(3, 24, "err in l1"),
-            err(3, 33, "(in proof l1): Attempt to save an incomplete proof"),
-            err(4, 24, "(in proof l2): Attempt to save an incomplete proof"),
-            err(6, 24, "err in l4"),
-            err(6, 33, "(in proof l4): Attempt to save an incomplete proof"),
-            err(7, 24, "err in l5"),
-            err(7, 33, "(in proof l5): Attempt to save an incomplete proof"),
-            err(8, 24, "err in l6"),
-            err(9, 24, "err in l7"),
+            err(3, 25, "second top-level def error"),
+            err(4, 24, "err in l1"),
+            err(4, 33, "cascading tactic err in l1"),
+            err(4, 42, "(in proof l1): Attempt to save an incomplete proof"),
+            err(5, 24, "(in proof l2): Attempt to save an incomplete proof"),
+            err(7, 24, "err in l4"),
+            err(7, 33, "(in proof l4): Attempt to save an incomplete proof"),
+            err(8, 24, "err in l5"),
+            err(8, 33, "(in proof l5): Attempt to save an incomplete proof"),
+            err(9, 24, "err in l6"),
+            err(10, 24, "err in l7"),
         ]
         more, omitted = recovery.subsequent_errors(src, diags)
         self.assertEqual([e["message"] for e in more], [
+            "second top-level def error",
             "err in l1",
             "(in proof l2): Attempt to save an incomplete proof",
             "err in l4",
-            "err in l5",
         ])
-        self.assertEqual(omitted, 2)
+        self.assertEqual(omitted, 3)

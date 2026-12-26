@@ -195,6 +195,24 @@ class SessionTest(ProofCLI):
         self.assertIn("additional errors:", def_then_empty)
         self.assertIn("(in proof empty): Attempt to save an incomplete proof", def_then_empty)
 
+        dup_lemma = (
+            "Lemma dup_h (H : nat) (a b : bool) : nat -> True.\n"
+            "Proof.\n  intro H.\n  exact I.\nQed.\n"
+        )
+        self.file.write_text(dup_lemma)
+        same_proof_cascade = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("hint: colliding hypothesis: H : nat", same_proof_cascade)
+        self.assertNotIn("additional errors:", same_proof_cascade)
+        self.assertNotIn("nat -> True", same_proof_cascade.split("1 focused goal", 1)[0])
+
+        self.file.write_text(dup_lemma + "Lemma second : nat.\nProof. exact true. Qed.\n")
+        cross_proof = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("hint: colliding hypothesis: H : nat", cross_proof)
+        self.assertIn("additional errors:", cross_proof)
+        self.assertIn("7:13:", cross_proof)
+        self.assertNotIn("4:8:", cross_proof)
+        self.assertNotIn("Attempt to save an incomplete proof", cross_proof)
+
     def test_lsp_ltac_hints_eof_pending_and_admitted_note(self):
         self.file.write_text(
             "From Stdlib Require Import Arith.\n"
@@ -210,6 +228,7 @@ class SessionTest(ProofCLI):
         self.file.write_text("Lemma dup (H : True) : True -> True.\nProof. intro H. exact H. Qed.\n")
         dup_out = self.invoke("check", "Example.v", ok=False)
         self.assertIn("hint: colliding hypothesis: H : True", dup_out)
+        self.assertNotIn("additional errors:", dup_out)
         self.assertNotIn("Attempt to save an incomplete proof", dup_out)
 
         self.file.write_text("Lemma done : True. exact I. Qed.\nLemma wip : True /\\ False.\nProof. split.\n")
