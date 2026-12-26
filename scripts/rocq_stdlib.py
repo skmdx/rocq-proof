@@ -5,6 +5,7 @@ import shutil
 import re
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,25 @@ if TYPE_CHECKING:
 NAME = re.compile(rf"{IDENTIFIER}(?:\.{IDENTIFIER})*")
 ERROR = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 GLOB_DECL = re.compile(r"^(mod|def|prf|ind|constr|scheme) \d+:\d+ <> ([\w']+)$", re.MULTILINE)
+SOFT_SEARCH_ERROR = re.compile(
+    r"not found in the current environment|[Uu]nknown module|No module|Module/Section .* not found"
+)
+
+
+@dataclass
+class SearchQuery:
+    items: list[str]
+    semantic: bool
+    checks: list[str]
+    command: str
+    names: list[dict] = field(default_factory=list)
+    signatures: list[dict] = field(default_factory=list)
+    hits: list[dict] | None = None
+    error: str | None = None
+
+    @property
+    def label(self) -> str:
+        return " ".join(item.strip() for item in self.items)
 
 
 def search_command(queries: list[str], module: str | None) -> tuple[bool, list[str], str]:
@@ -161,16 +181,19 @@ def resolve_libraries(job: "Project", target: Path, hits: list[dict], libraries:
             unresolved.append(hit)
     if not unresolved:
         return
-    names = [hit["name"] for hit in unresolved]
-    qualified_names(names)
-    responses = query(job, target, [f"About {name}." for name in names])
-    for hit, response in zip(unresolved, responses, strict=True):
+    unique_names = list(dict.fromkeys(hit["name"] for hit in unresolved))
+    qualified_names(unique_names)
+    responses = query(job, target, [f"About {name}." for name in unique_names])
+    resolved = {}
+    for name, response in zip(unique_names, responses, strict=True):
         # "Declared in library" can refer to the source of a functor,
         # whereas "Expands to" names the usable instance.
         path = re.search(r"^Expands to: \w+ (\S+)", response, re.MULTILINE)
         if not path:
-            raise ProofError(f"could not resolve {hit['name']} with About")
-        hit["library"] = containing_library(path[1], libraries)
+            raise ProofError(f"could not resolve {name} with About")
+        resolved[name] = containing_library(path[1], libraries)
+    for hit in unresolved:
+        hit["library"] = resolved[hit["name"]]
 
 
 def containing_library(name: str, libraries: set[str]) -> str:
@@ -182,16 +205,22 @@ def containing_library(name: str, libraries: set[str]) -> str:
     return library
 
 
-def source_matches(job: "Project", staged: list[Path]) -> tuple[list[dict], list[dict]]:
-    args = job.args
+def parse_libraries(response: str) -> set[str]:
+    header, _, paths = response.partition("\n")
+    if header.strip() != "Loaded library files:" or not paths:
+        raise ProofError("missing loaded library list")
+    return set(paths.split())
+
+
+def source_matches(items: list[dict], queries: list[str], module: str | None) -> tuple[list[dict], list[dict]]:
     names, signatures = [], []
-    terms = [q.strip().strip('"').casefold() for q in args.query]
+    terms = [q.strip().strip('"').casefold() for q in queries]
     # Source matching is deliberately approximate. Ignore holes and pattern
     # variables but keep identifiers with embedded underscores intact.
     fragments = [re.findall(r"[\w']+|[^\w\s()]+", re.sub(r"\?\w+|\b_\b", " ", q)) for q in terms]
-    for item in candidates(job.tree, [args.file] if args.file else staged, args.maps):
-        module, _, name = item["name"].rpartition(".")
-        if args.module and f".{args.module}." not in f".{module}.":
+    for item in items:
+        item_module, _, name = item["name"].rpartition(".")
+        if module and f".{module}." not in f".{item_module}.":
             continue
         statement = item["statement"].casefold()
         if all(q in name.casefold() for q in terms):
@@ -203,51 +232,115 @@ def source_matches(job: "Project", staged: list[Path]) -> tuple[list[dict], list
     return names, signatures
 
 
-def semantic_search(job: "Project", checks: list[str], command: str) -> list[dict]:
+def semantic_search(job: "Project", entries: list[SearchQuery]) -> None:
+    """Run all semantic Search commands in one Rocq invocation; isolate failures per query."""
+    if not entries:
+        return
     args = job.args
     target = args.file or prelude(job)
-    *_, libraries, output = query(job, target, [*checks, "Print Libraries.", command])
-    hits = []
-    for hit in parse_hits(output):
-        hits.append(hit)
-        if len(hits) > args.limit:
-            break
-    if not args.file:
-        header, _, paths = libraries.partition("\n")
-        if header.strip() != "Loaded library files:" or not paths:
-            raise ProofError("missing loaded library list")
-        resolve_libraries(job, target, hits[:args.limit], set(paths.split()))
-    return hits
+    libraries: set[str] | None = None
 
-
-def search(job: "Project", staged: list[Path]) -> None:
-    args = job.args
-    semantic, checks, command = search_command(args.query, args.module)
-    names, signatures = source_matches(job, staged)
-    results = names + signatures
-    if args.file:
-        if semantic and compiled(job, args.file):
-            results = semantic_search(job, checks, command)
-    elif semantic or not names or args.module:
+    def execute(batch: list[SearchQuery]) -> None:
+        nonlocal libraries
+        want_libs = not args.file and libraries is None
+        commands = ["Print Libraries."] if want_libs else []
+        for entry in batch:
+            commands.extend(entry.checks)
+            commands.append(entry.command)
         try:
-            hits = semantic_search(job, checks, command)
+            responses = query(job, target, commands)
+        except RocqTimeout:
+            raise
         except ProofError as error:
-            if not results or not re.search(r"not found in the current environment|[Uu]nknown module|No module|Module/Section .* not found", str(error)):
-                raise
-        else:
-            results = names + hits + signatures
-    for item in results[:args.limit]:
+            if len(batch) > 1:
+                for entry in batch:
+                    execute([entry])
+                return
+            batch[0].error = str(error)
+            return
+        pos = 0
+        if want_libs:
+            libraries = parse_libraries(responses[0])
+            pos = 1
+        for entry in batch:
+            pos += len(entry.checks)
+            hits = []
+            for hit in parse_hits(responses[pos]):
+                hits.append(hit)
+                if len(hits) > args.limit:
+                    break
+            entry.hits = hits
+            pos += 1
+        assert pos == len(responses)
+
+    execute(entries)
+    if not args.file and libraries is not None:
+        visible = [
+            hit
+            for entry in entries
+            if entry.hits
+            for hit in entry.hits[:max(0, args.limit - len(entry.names))]
+        ]
+        if visible:
+            resolve_libraries(job, target, visible, libraries)
+
+
+def print_results(results: list[dict], limit: int, file: Path | None) -> None:
+    for item in results[:limit]:
         statement = item["statement"]
         if len(statement) > 200:
             statement = statement[:199] + "…"
         if "file" in item:
             print(f"{item['file']}:{item['line']}  {item['name']}  {statement}")
         else:
-            print(f"{item.get('library', args.file)}  {item['name']} : {statement}")
-    if len(results) > args.limit:
-        print(f"… more matches (limit {args.limit}, raise --limit)")
+            print(f"{item.get('library', file)}  {item['name']} : {statement}")
+    if len(results) > limit:
+        print(f"… more matches (limit {limit}, raise --limit)")
     if not results:
         print("No matching declarations")
+
+
+def search(job: "Project", staged: list[Path]) -> None:
+    args = job.args
+    batched = bool(args.queries)
+    groups = args.queries if batched else [args.query]
+    entries = [SearchQuery(group, *search_command(group, args.module)) for group in groups]
+    project_items = list(candidates(job.tree, [args.file] if args.file else staged, args.maps))
+    for entry in entries:
+        entry.names, entry.signatures = source_matches(project_items, entry.items, args.module)
+    if args.file:
+        pending = [e for e in entries if e.semantic]
+        if pending and not compiled(job, args.file):
+            pending = []
+    else:
+        pending = [e for e in entries if e.semantic or not e.names or args.module]
+    semantic_search(job, pending)
+
+    failed = False
+    for index, entry in enumerate(entries):
+        source_results = entry.names + entry.signatures
+        error = entry.error
+        if error is not None and not args.file and source_results and SOFT_SEARCH_ERROR.search(error):
+            error = None
+        if error is not None and not batched:
+            raise ProofError(error)
+        if batched:
+            if index:
+                print()
+            print(f"== {entry.label} ==")
+        if error is not None:
+            print(error if error.startswith("Error:") else f"Error: {error}")
+            failed = True
+            continue
+        if entry.hits is None:
+            results = source_results
+        elif args.file:
+            results = entry.hits
+        else:
+            results = entry.names + entry.hits + entry.signatures
+        print_results(results, args.limit, args.file)
+    if failed:
+        raise SystemExit(1)
 
 
 def locate(target: str) -> str:
