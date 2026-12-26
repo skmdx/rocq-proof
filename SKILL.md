@@ -12,17 +12,17 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 | 目的 | コマンド |
 | --- | --- |
 | 証明本体を省いて公開宣言を一覧する | `rocq-proof outline Syntax.v Typing.v` |
-| 名前・型から補題を探す | `rocq-proof search add_succ`、`rocq-proof search '(_ && _ = _)'` |
+| 名前・型から補題を探す | `rocq-proof search add_succ`、`rocq-proof search '(_ && _ = _)'`、`rocq-proof search -q add_succ -q divide_dec` |
 | 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod` |
 | 使用位置で見える名前を確認する | `rocq-proof about H lemma1 --in File.v:42` |
 
-`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞る。結果は既定 15 件。`--limit N` で増やせる。
+`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞る。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
 
 `about --in` は指定行の直前までを読み、行を省くと末尾まで読む。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
 
 ## 失敗を調べ、候補を比較する
 
-まず `rocq-proof check File.v`。失敗位置と診断、該当する型の差分・名前候補・引数情報、先頭ゴールの仮説と結論、残りの結論を読む。進展がなければ同じ編集を繰り返さず、前提とゴールを照合して候補を試す。
+まず `rocq-proof check File.v`。失敗位置と診断、該当する型の差分・名前候補・引数情報・頻出 Ltac ヒント（`<->` 補題への `apply` や既存仮定名の衝突）、先頭ゴールの仮説と結論、残りの結論に加え、非フォーカス (`stack`)・棚上げ (`shelf` / `Show Existentials.`)・放棄 (`given up`) ゴールも読む。`rocq-lsp` 利用時は別宣言の後続エラーも最大 4 件併記される。末尾の未完了証明のみ残った場合は `pending proof` として通常エラーと区別して現在ゴールを示し、`--closed` なしの `check` 成功時に `Admitted` が残っていれば件数注記を出す。進展がなければ同じ編集を繰り返さず、前提とゴールを照合して候補を試す。
 
 ```sh
 rocq-proof probe File.v

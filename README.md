@@ -6,7 +6,7 @@ Rocq (Coq) の証明開発・調査・並列検証・カーネル監査を隔離
 
 - **隔離コピー＋SHA-256 キャッシュ**: プロジェクトの作業ツリーを汚さず、`_CoqProject` を自動検出して依存関係を並列ビルド・再利用します。
 - **ワークフロー指向の 6 コマンド＋`stop`**: 日常操作に定型フラグ（`--lsp` / `--strict` / `--keep-going` / `--format` 等）を要求しません。
-- **自動 LSP＋統一失敗診断**: Linux で `rocq-lsp` が利用可能な環境では `check` / `probe` がプロジェクト単位の常駐セッションを自動起動・利用します（30 分無操作で自動終了）。証明内で失敗した際は、LSP・バッチ双方でエラー位置・型の最小差分・名前候補・引数情報・先頭ゴールの全仮定と結論・残サブゴール結論を返します。
+- **自動 LSP＋統一失敗診断**: Linux で `rocq-lsp` が利用可能な環境では `check` / `probe` がプロジェクト単位の常駐セッションを自動起動・利用します（30 分無操作で自動終了）。証明内で失敗した際は、LSP・バッチ双方でエラー位置・型の最小差分・名前候補・引数情報・頻出 Ltac ヒント（`<->` 補題や仮定名衝突）・先頭ゴールの全仮定と結論・残サブゴールおよび `stack` / `shelf` / `given up` ゴールを返します（LSP では別宣言の後続エラー要約、末尾未完了証明の `pending proof` 区別、`check` 成功時の残 `Admitted` 注記にも対応）。
 - **ソース汚染なしの閉性・カーネル検証**: `.v` ファイルに手動で `Print Assumptions` を書かずに、`rocq check -silent -o` 全 6 項目（公理・`type-in-type`・危険な再帰・正値性・書換え規則禁止・`Set` 可述性）と定理の仮定閉性を自動検証します。
 
 ## 動作要件
@@ -30,7 +30,7 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 | --- | --- | --- |
 | `outline` | `.v` ファイルの公開宣言一覧（証明本体抜き） | `rocq-proof outline Syntax.v Typing.v` |
 | `about` | シンボルの型・暗黙引数・定義元、演算子記法のスコープ確認 | `rocq-proof about Nat.add_comm '+' mod`<br>`rocq-proof about lem --in File.v:42` |
-| `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索 | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)'` |
+| `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索（`-q` で 1 起動バッチ検索） | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)'`<br>`rocq-proof search -q add_succ -q '(_ && _ = _)' --limit 5` |
 | `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --slow` |
 | `probe` | 指定位置のゴール表示・タクティク候補の独立比較 | `rocq-proof probe File.v:42`<br>`rocq-proof probe File.v:42 --try 'rewrite H' --try 'lia'` |
 | `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify --dependents Common.v`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v`<br>`rocq-proof verify --static --entry Entry.v --json` |
