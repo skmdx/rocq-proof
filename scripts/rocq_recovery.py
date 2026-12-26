@@ -36,7 +36,6 @@ PROOF_OPEN_DECL = re.compile(
     r"Definition|Fixpoint|CoFixpoint|Instance)(?:\s+([\w']+)|\s*:)"
 )
 PROOF_OPEN_ANON = re.compile(r"(?:Goal|(?:Next\s+)?Obligation)\b")
-INCOMPLETE_PROOF_RE = re.compile(r"Attempt to save an incomplete proof")
 EXISTENTIAL_ERROR_RE = re.compile(
     r"proof term is not complete|Attempt to save an incomplete proof|"
     r"existential|shelved|given up|Cannot instantiate metavariable|Unable to find an instance",
@@ -119,8 +118,8 @@ def _enclosing_proof(spans: list[ProofSpan], offset: int) -> int | None:
 def subsequent_errors(data: bytes, diagnostics: list[dict], *, limit: int = 4) -> tuple[list[dict], int]:
     """Return (up to `limit` subsequent independent errors, omitted count).
 
-    Suppresses cascading 'Attempt to save an incomplete proof' inside a proof
-    that already reported an earlier error.
+    Once a proof span has an error, its proof state is corrupted for the rest of
+    that proof, so later errors in the same proof span are suppressed as cascading.
     """
     errors = [issue for issue in diagnostics if issue["severity"] == "error"]
     if len(errors) <= 1:
@@ -133,9 +132,9 @@ def subsequent_errors(data: bytes, diagnostics: list[dict], *, limit: int = 4) -
     independent: list[dict] = []
     for issue in errors[1:]:
         proof_idx = _enclosing_proof(spans, byte_offset(data, issue["start"]))
-        if INCOMPLETE_PROOF_RE.search(issue["message"]) and proof_idx in errored_proofs:
-            continue
         if proof_idx is not None:
+            if proof_idx in errored_proofs:
+                continue
             errored_proofs.add(proof_idx)
         independent.append(issue)
     return independent[:limit], max(0, len(independent) - limit)
