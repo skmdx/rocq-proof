@@ -16,7 +16,7 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 | 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod` |
 | 使用位置で見える名前を確認する | `rocq-proof about H lemma1 --in File.v:42` |
 
-`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞る。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
+`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞り、`--in File.v:42` や `--in File.v:end` で指定位置までの未コンパイル文脈（import 済みライブラリを含む）で検索できる。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し（`--in File.v:LINE` との併用にも対応）、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
 
 `about --in` は指定行の直前までを読み、行を省くと末尾まで読む。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
 
@@ -31,9 +31,9 @@ rocq-proof probe File.v:42:2 --try 'rewrite H' --try 'now rewrite <- H'
 rocq-proof probe File.v:42 -e 'Check @eq_trans.' -e 'Show.'
 ```
 
-`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクにも対応）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
+`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる（未閉じコメント・文字列の途中で切る位置はエラーとする）。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクに対応。列指定なしの `:LINE --try` は先頭の証明 bullet `-`/`+`/`*`/`{` を自動で超えて試行する）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
 
-Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
+Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。タイムアウト時は直前に完了した文と停止した文を表示する。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
 
 ## 検証範囲を選ぶ
 
@@ -47,7 +47,7 @@ rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v Demo.Main.s
 
 全体の `verify` は、まず公理などの仮定・`Admitted`・検査回避を検出する。`--entry FILE.v ...` は指定した入口からの到達性、`--no-section-vars [PREFIX ...]` は全体または指定パス以下のセクション変数も検査する。違反時はビルド前に終了する。規模・証明の重複候補・ファイル分割の警告は見直しの目安にする。
 
-合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べる。公理を許可する場合だけ `--allow-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
+合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べる（ファイル指定時に Theorem・Corollary が無ければ失敗し、トップレベルの `Lemma`・`Proposition`・`Fact`・`Remark` 候補をヒント表示する）。公理を許可する場合だけ `--allow-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
 
 ### CI と計測
 
