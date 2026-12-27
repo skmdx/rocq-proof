@@ -17,10 +17,10 @@ from pathlib import Path
 
 import rocq_proof as proof
 from rocq_diagnostics import (
-    ProofError, Report, admitted_note, annotate_context_hints, annotate_types, bounded, concise_error,
-    diagnostic_hints, format_pending_proof, render_goals, render_selected_goals,
+    ProofError, Report, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
+    concise_error, diagnostic_hints, format_pending_proof, render_goals, render_selected_goals,
 )
-from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors
+from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors, timeout_context
 from rocq_rpc import Document, deadline, open_document
 
 
@@ -40,6 +40,21 @@ def settings() -> str:
 
 def first_error(result: dict) -> dict | None:
     return next((issue for issue in result["diagnostics"] if issue["severity"] == "error"), None)
+
+
+def format_lsp_timeout(target: Path, data: bytes, offset: int | None, message: str) -> str:
+    if offset is None:
+        return message
+    at = proof.location(data, offset)
+    last, command = timeout_context(data, offset)
+    lines = [f"{target}:{at}: {message}"]
+    if last:
+        lines.append(f"last completed: {last}")
+    else:
+        lines[0] += " (before the first completed sentence)"
+    if command:
+        lines.append(f"command: {command}")
+    return "\n".join(lines)
 
 
 class Session:
@@ -91,8 +106,13 @@ class Session:
                 self.identity = identity
                 self.resources = staging.pop_all()
             assert self.document is not None
-            with deadline(args.timeout):
-                result = self.document.inspect(data, offset)
+            try:
+                with deadline(args.timeout):
+                    result = self.document.inspect(data, offset)
+            except RocqTimeout as error:
+                raise RocqTimeout(
+                    format_lsp_timeout(target, data, self.document.progress_offset(data), str(error))
+                ) from error
             issue = first_error(result)
             # rocq-lsp accepts a prefix being edited. A successful check
             # requires the final proof to have been closed as well.

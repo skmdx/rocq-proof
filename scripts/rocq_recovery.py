@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rocq_diagnostics import (
-    IDENTIFIER, Compilation, ProofError, Report, annotate_context_hints, byte_offset, marker_text, parse_show_goals,
+    IDENTIFIER, Compilation, ProofError, Report, Sentence, annotate_context_hints,
+    byte_offset, excerpt, marker_text, parse_show_goals,
 )
 from rocq_source import (
     PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end, strip_comments_and_strings,
@@ -23,7 +24,7 @@ MISSING = re.compile(
     rf"""(?:["']?({NAME})["']?\s+was not found\b|Cannot find\s+"""
     rf"""(?:(?:the\s+)?(?:reference|variable|constant|object|identifier|lemma)\s+)?["']?({NAME}))"""
 )
-APPLICATION = re.compile(r"Illegal application|Not enough arguments|applied to too many|Cannot infer", re.I)
+APPLICATION = re.compile(r"Illegal application|Not enough arguments|applied to too many", re.I)
 HEADS = (
     rf'Cannot infer (?:the )?(?:implicit )?(?:parameter|argument)\s+\S+\s+of\s+"?@?({NAME})',
     rf'Not enough arguments (?:for|to)\s+(?:(?:the )?(?:function|constant|constructor)\s+)?"?@?({NAME})',
@@ -41,6 +42,13 @@ EXISTENTIAL_ERROR_RE = re.compile(
     r"existential|shelved|given up|Cannot instantiate metavariable|Unable to find an instance",
     re.I,
 )
+RESERVED_KEYWORDS = frozenset({
+    "_", "as", "at", "by", "cofix", "else", "end", "exists", "exists2",
+    "fix", "for", "forall", "fun", "if", "in", "let", "match", "return",
+    "then", "using", "where", "with", "Prop", "Set", "SProp", "Type",
+    "Axiom", "CoFixpoint", "Definition", "Fixpoint", "Hypothesis",
+    "Parameter", "Theorem", "Variable",
+})
 
 
 @dataclass(frozen=True)
@@ -190,14 +198,15 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
         if hits:
             diagnostic["suggestions"] = hits
         return None
-    if APPLICATION.search(message):
+    is_app = bool(APPLICATION.search(message))
+    if is_app or re.search(r"Cannot infer", message, re.I):
         # The pretty-printer may hide the head behind notation (e.g. S 0 is 1).
         for pattern in HEADS:
             if match := re.search(pattern, message, re.I):
                 name = match[1]
                 break
         else:
-            if "start" not in diagnostic:
+            if not is_app or "start" not in diagnostic:
                 return None
             start = byte_offset(data, diagnostic["start"])
             match = re.match(rf"[\s(@]*({NAME})", data[start:].decode())
@@ -214,6 +223,8 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
             return None
         name = match[1]
     else:
+        return None
+    if any(part in RESERVED_KEYWORDS for part in name.split(".")):
         return None
     pattern = re.compile("^" + re.escape(name.split(".")[-1]) + "$")
     hits = [item for item in candidates(tree, staged, maps, pattern)
@@ -256,3 +267,32 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
                     annotate_context_hints(diagnostic, parsed[0])
     except (OSError, ProofError, UnicodeError) as error:
         output.explanation_error = str(error)
+
+
+def timeout_context(data: bytes, offset: int) -> tuple[str | None, str | None]:
+    """Return (last_completed_excerpt, hung_command) around completed byte `offset`."""
+    last = None
+    if offset > 0:
+        prefix = data[:offset].decode()
+        masked = strip_comments_and_strings(prefix)
+        trimmed = len(masked.rstrip())
+        if trimmed:
+            prev_end = 0
+            for match in SENTENCE_END.finditer(masked):
+                if match.end() < trimmed:
+                    prev_end = match.end()
+            start = prev_end
+            while start < trimmed and masked[start].isspace():
+                start += 1
+            last = excerpt(data, Sentence(len(prefix[:start].encode()), offset, 0.0))
+    tail = data[offset:].decode()
+    masked_tail = strip_comments_and_strings(tail)
+    start = 0
+    while start < len(masked_tail) and masked_tail[start].isspace():
+        start += 1
+    command = None
+    if start < len(tail):
+        end = SENTENCE_END.search(masked_tail, start)
+        chunk = tail[start:end.end()] if end else tail[start:].split("\n", 1)[0]
+        command = " ".join(chunk.split())[:110]
+    return last, command

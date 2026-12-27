@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
-from rocq_diagnostics import ProofError
+from rocq_diagnostics import ProofError, RocqTimeout, byte_offset
 
 
 def position(data: bytes, offset: int) -> dict:
@@ -17,18 +17,19 @@ def position(data: bytes, offset: int) -> dict:
     return {"line": data.count(b"\n", 0, offset), "character": units}
 
 
+def lsp_location(lines: list[bytes], point: dict) -> str:
+    line = point["line"]
+    units = lines[line].decode().encode("utf-16-le")
+    column = len(units[:2 * point["character"]].decode("utf-16-le").encode())
+    return f"{line + 1}:{column}"
+
+
 def diagnostics(data: bytes, items: list) -> list:
     lines = data.split(b"\n")
-
-    def location(point: dict) -> str:
-        line = point["line"]
-        units = lines[line].decode().encode("utf-16-le")
-        column = len(units[:2 * point["character"]].decode("utf-16-le").encode())
-        return f"{line + 1}:{column}"
-
     severity = {1: "error", 2: "warning", 3: "info", 4: "hint"}
     return [{"severity": severity[item["severity"]], "message": item["message"],
-             "start": location(item["range"]["start"]), "end": location(item["range"]["end"])}
+             "start": lsp_location(lines, item["range"]["start"]),
+             "end": lsp_location(lines, item["range"]["end"])}
             for item in items]
 
 
@@ -41,7 +42,7 @@ def deadline(seconds: float | None):
         return
 
     def expired(signum, frame):
-        raise ProofError(f"rocq-lsp timeout after {seconds:g}s")
+        raise RocqTimeout(f"rocq-lsp timeout after {seconds:g}s")
 
     previous = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
@@ -90,6 +91,7 @@ class Document:
         self.version = self.request_id = 0
         self.source = None
         self.items = None
+        self.progress: dict | None = None
         self.request("initialize", {
             "processId": os.getpid(), "rootUri": tree.as_uri(), "capabilities": {},
             "initializationOptions": {
@@ -138,6 +140,11 @@ class Document:
                 publication = msg["params"]
                 if publication["uri"] == self.uri and publication.get("version") == self.version:
                     self.items = publication["diagnostics"]
+            elif msg.get("method") == "$/coq/fileProgress":
+                progress = msg["params"]
+                if self.version and progress.get("textDocument") == self.identifier:
+                    if items := progress.get("processing"):
+                        self.progress = items[0]["range"]["start"]
             elif "id" in msg:
                 if msg["id"] != self.request_id or not isinstance(msg.get("result"), dict):
                     raise ProofError(f"rocq-lsp {method}: {msg.get('error', 'unexpected response')}")
@@ -151,11 +158,17 @@ class Document:
             "textDocument": self.identifier, "position": position(data, offset),
         })
 
+    def progress_offset(self, data: bytes) -> int | None:
+        if self.progress is None:
+            return None
+        return byte_offset(data, lsp_location(data.split(b"\n"), self.progress))
+
     def inspect(self, data: bytes, offset: int | None) -> dict:
         if self.server.poll() is not None:
             raise ProofError(f"rocq-lsp exited with status {self.server.returncode}")
         if data != self.source:
             self.items = None
+            self.progress = None
             self.version += 1
             self.source = data
             if self.version == 1:
@@ -168,6 +181,7 @@ class Document:
                     "textDocument": self.identifier, "contentChanges": [{"text": data.decode()}],
                 })
             self.eof = self.goals(data, len(data))
+            self.progress = None
         result: dict = {"version": self.version, "lsp_pid": self.server.pid}
         if offset is not None:
             state = self.eof if offset == len(data) else self.goals(data, offset)

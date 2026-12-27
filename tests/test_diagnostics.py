@@ -11,6 +11,7 @@ from proof_cli import ProofCLI, TOOL
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     diag = importlib.import_module("rocq_diagnostics")
     recovery = importlib.import_module("rocq_recovery")
+    rpc = importlib.import_module("rocq_rpc")
     source = importlib.import_module("rocq_source")
 
 
@@ -258,6 +259,14 @@ class DiagnosticTests(ProofCLI):
         self.assertNotIn("Admitted", clean)
         self.assertNotIn("note:", clean)
 
+    def test_keyword_heads_do_not_trigger_about_in_batch(self):
+        self.file.write_text("Definition bad : nat -> nat := fun x => true.\n")
+        out = self.invoke("check", "Example.v", "--slow", ok=False)
+        self.assertIn("type diff: bool → nat", out)
+        self.assertNotIn("explain=", out)
+        self.assertNotIn("explanation unavailable", out)
+        self.assertNotIn("signature unavailable", out)
+
 
 class DiagnosticHelperTests(unittest.TestCase):
     def test_render_goals_and_existential_parsing(self):
@@ -366,3 +375,167 @@ class DiagnosticHelperTests(unittest.TestCase):
         for bad in ("", "   ", ".", "split. . exact I", "(* only comment *)"):
             with self.assertRaises(diag.ProofError):
                 source.split_tactic_sentences(bad)
+
+    def test_source_hints_excludes_reserved_keywords_and_wildcard(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as tmp:
+            tree = Path(tmp)
+            target = Path("Example.v")
+            maps = [("-Q", ".", "")]
+
+            def check_case(text: str, marker: str, message: str | None = None):
+                (tree / target).write_text(text)
+                data = text.encode()
+                offset = data.index(marker.encode())
+                issue = {
+                    "start": diag.location(data, offset),
+                    "message": message or 'The term "true" has type "bool" while it is expected to have type "nat".',
+                }
+                diag.annotate_types(issue)
+                return recovery.source_hints(issue, data, tree, [target], maps), issue
+
+            keyword_cases = [
+                ("Definition bad : nat -> nat := fun x => true.\n", "true"),
+                ("Goal nat -> nat. Proof. exact (fun x => true). Qed.\n", "true"),
+                ("Definition bad : nat := (_ true).\n", "true"),
+                ("Definition bad : nat := let y := 0 in true.\n", "true"),
+                ("Definition bad (n : nat) : nat := match n with O => true | S _ => 0 end.\n", "true"),
+                ("Definition bad (b : bool) : nat := if b then true else 0.\n", "true"),
+                ("Definition bad : Prop := forall x : nat, true.\n", "true"),
+                ("Definition bad : Prop := exists x : nat, true.\n", "true"),
+                ("Definition bad : nat := (fix f (n : nat) := true) 0.\n", "true"),
+                ("Definition bad : nat := (cofix f : nat := true).\n", "true"),
+                ("Definition bad : Type := (Type true).\n", "true"),
+                ("Definition bad : Type := (Prop true).\n", "true"),
+                ("Definition bad : Type := (Set true).\n", "true"),
+                ("Definition bad : Type := (SProp true).\n", "true"),
+            ]
+            for text, marker in keyword_cases:
+                about, issue = check_case(text, marker)
+                self.assertIsNone(about, text)
+                self.assertNotIn("signature", issue, text)
+
+            app_about, app_issue = check_case(
+                "Definition bad := (fun x : nat => x) 0 1.\n",
+                "(fun",
+                'Illegal application: The expression "fun x : nat => x" of type "nat -> nat" cannot be applied.',
+            )
+            self.assertIsNone(app_about)
+            self.assertNotIn("signature", app_issue)
+
+            local_about, local_issue = check_case(
+                "Definition ident (n : nat) := n.\nGoal nat. Proof. exact (ident true). Qed.\n",
+                "true",
+            )
+            self.assertIsNone(local_about)
+            self.assertIn("Example.ident", local_issue.get("signature", ""))
+
+            ext_about, ext_issue = check_case(
+                "Goal nat. Proof. exact (Nat.add true 0). Qed.\n",
+                "true",
+            )
+            self.assertEqual(ext_about, "Nat.add")
+            self.assertNotIn("signature", ext_issue)
+
+    def test_concise_error_strips_leading_environment_preamble(self):
+        env_err = (
+            "In environment\n"
+            "a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17,\n"
+            "a18, a19, a20, α, β : nat\n"
+            "H1 :\n"
+            "  forall a b c : nat,\n"
+            "  a + b = c -> b + a = c\n"
+            "x := fun a b : nat => a + b\n"
+            "  : nat -> nat -> nat\n"
+            "y :=\n"
+            "  1 + 2 + 3 : nat\n"
+            'The term "true" has type "bool" while it is expected to have type\n'
+            ' "nat".'
+        )
+        self.assertEqual(
+            diag.concise_error(env_err),
+            'The term "true" has type "bool" while it is expected to have type "nat".',
+        )
+
+        long_body = 'The term "x" has type "' + ("nat -> " * 30) + 'nat" while it is expected to have type "bool".'
+        bounded_env = diag.concise_error("In environment\na, b, c : nat\n" + long_body)
+        self.assertLessEqual(len(bounded_env), 180)
+        self.assertTrue(bounded_env.startswith('The term "x"'))
+        self.assertIn(" … ", bounded_env)
+        self.assertNotIn("In environment", bounded_env)
+
+        plain = " (in proof empty): Attempt to save an incomplete proof\n(there are remaining open goals)."
+        self.assertEqual(
+            diag.concise_error(plain),
+            "(in proof empty): Attempt to save an incomplete proof (there are remaining open goals).",
+        )
+        rec = "Recursive definition of f is ill-formed.\nIn environment\nf : nat -> nat\nRecursive call to f..."
+        self.assertTrue(diag.concise_error(rec).startswith("Recursive definition of f is ill-formed."))
+        self.assertEqual(diag.concise_error("In environment\nx : nat"), "In environment x : nat")
+
+    def test_timeout_context_and_file_progress_tracking(self):
+        src = b"Goal True.\nProof.\ndo 10000000 idtac.\n"
+        self.assertEqual(
+            recovery.timeout_context(src, diag.byte_offset(src, "2:6")),
+            ("2:0  Proof.", "do 10000000 idtac."),
+        )
+        same_line = b"Goal True. Proof. idtac. spin. Qed.\n"
+        self.assertEqual(
+            recovery.timeout_context(same_line, diag.byte_offset(same_line, "1:24")),
+            ("1:18  idtac.", "spin."),
+        )
+        commented = b"Goal True.\nProof.\n  (* slow step *)\n  spin.\n"
+        self.assertEqual(
+            recovery.timeout_context(commented, diag.byte_offset(commented, "2:6")),
+            ("2:0  Proof.", "spin."),
+        )
+        bulleted = b"Goal True /\\ True.\nProof. split.\n- spin.\n"
+        self.assertEqual(
+            recovery.timeout_context(bulleted, diag.byte_offset(bulleted, "3:1")),
+            ("3:0  -", "spin."),
+        )
+        first = b"Eval vm_compute in (Nat.pow 2 30).\n"
+        self.assertEqual(recovery.timeout_context(first, 0), (None, "Eval vm_compute in (Nat.pow 2 30)."))
+
+        utf8 = "(* 🐬例 *) Goal True.\nProof.\n  spin.\n".encode()
+        doc = rpc.Document.__new__(rpc.Document)
+        doc.uri = "file:///Example.v"
+        doc.version = 2
+        doc.request_id = 0
+        doc.items = None
+        doc.progress = None
+        messages = iter([
+            {"method": "$/coq/fileProgress", "params": {
+                "textDocument": {"uri": doc.uri, "version": 1},
+                "processing": [{"range": {"start": {"line": 0, "character": 0}}}],
+            }},
+            {"method": "$/coq/fileProgress", "params": {
+                "textDocument": {"uri": "file:///Other.v", "version": 2},
+                "processing": [{"range": {"start": {"line": 0, "character": 0}}}],
+            }},
+            {"method": "$/coq/fileProgress", "params": {
+                "textDocument": {"uri": doc.uri, "version": 2},
+                "processing": [{"range": {"start": {"line": 0, "character": 20}}}],
+            }},
+            {"method": "$/coq/fileProgress", "params": {
+                "textDocument": {"uri": doc.uri, "version": 2},
+                "processing": [],
+            }},
+            {"method": "$/coq/fileProgress", "params": {
+                "textDocument": {"uri": doc.uri, "version": 2},
+                "processing": [{"range": {"start": {"line": 1, "character": 6}}}],
+            }},
+            {"method": "textDocument/publishDiagnostics", "params": {
+                "uri": doc.uri, "version": 2, "diagnostics": [],
+            }},
+            {"id": 1, "result": {"textDocument": {"uri": doc.uri, "version": 2}, "goals": None}},
+        ])
+        doc.send = lambda *args, **kwargs: None
+        doc.receive = lambda: next(messages)
+        doc.request("proof/goals", {})
+        offset = doc.progress_offset(utf8)
+        self.assertEqual(offset, diag.byte_offset(utf8, "2:6"))
+        self.assertEqual(recovery.timeout_context(utf8, offset), ("2:0  Proof.", "spin."))

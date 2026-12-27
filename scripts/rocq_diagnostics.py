@@ -14,6 +14,7 @@ UNABLE_TO_APPLY_RE = re.compile(
     r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
 )
 ALREADY_USED_RE = re.compile(rf"(?:The variable\s+)?({IDENTIFIER})\s+is already (?:used|declared)\.")
+ENV_DECL_RE = re.compile(rf"^{IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*(?:\s*,$|\s+:=?(?:\s|$))")
 
 
 class ProofError(Exception):
@@ -230,9 +231,23 @@ def annotate_context_hints(diagnostic: dict, hypotheses: Sequence[str]) -> None:
             )
 
 
+def _strip_environment(message: str) -> str:
+    """Drop Rocq's leading `In environment` context listing, preserving the error body."""
+    lines = message.lstrip("\r\n").splitlines()
+    if not lines or lines[0].strip() != "In environment":
+        return message
+    idx = 1
+    while idx < len(lines) and (
+        lines[idx].startswith((" ", "\t")) or ENV_DECL_RE.match(lines[idx])
+    ):
+        idx += 1
+    body = "\n".join(lines[idx:]).strip()
+    return body or message
+
+
 def concise_error(message: str) -> str:
     """Collapse a diagnostic message to one bounded line for multi-error summaries."""
-    text = " ".join(message.split())
+    text = " ".join(_strip_environment(message).split())
     if len(text) > 180:
         return text[:60] + " … " + text[-115:]
     return text

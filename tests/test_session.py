@@ -269,3 +269,68 @@ class SessionTest(ProofCLI):
 
         self.file.write_text("Lemma done : True. exact I. Qed.\n")
         self.assertIn("no open proof", self.invoke("probe", "Example.v:end", "--goal", "1", ok=False))
+
+    def test_lsp_keyword_hints_and_environment_free_additional_errors(self):
+        for bad_src in (
+            "Definition bad : nat -> nat := fun x => true.\n",
+            "Goal nat -> nat.\nProof. exact (fun x => true). Qed.\n",
+            "Definition bad_wild : nat := (_ true).\n",
+            "Example bad_wild_ex : nat := (_ true).\n",
+        ):
+            self.file.write_text(bad_src)
+            out = self.invoke("check", "Example.v", ok=False)
+            self.assertNotIn("signature unavailable", out, bad_src)
+            if "bad_wild" not in bad_src:
+                self.assertIn("type diff: bool → nat", out, bad_src)
+
+        self.file.write_text(
+            "Definition ident (n : nat) := n.\n"
+            "Goal nat. Proof. exact (ident true). Qed.\n"
+        )
+        sig_out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: Example.ident", sig_out)
+
+        self.file.write_text(
+            "Definition first_err : True := O.\n"
+            "Lemma many_hyps\n"
+            "  (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 : nat)\n"
+            "  (b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 : bool) : nat.\n"
+            "Proof.\n"
+            "  exact b1.\n"
+            "Qed.\n"
+        )
+        multi = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("additional errors:", multi)
+        extra_section = multi.split("additional errors:", 1)[1]
+        self.assertIn('The term "b1" has type "bool" while it is expected to have type "nat".', extra_section)
+        self.assertNotIn("In environment", extra_section)
+
+    def test_lsp_timeout_reports_progress_and_recovers(self):
+        slow_header = "Ltac spin := match goal with _ => idtac; spin end.\nGoal True.\nProof.\n"
+        good_src = slow_header + "  exact I.\nQed.\n"
+        hung_src = slow_header + "  spin.\nQed.\n"
+
+        # Warm session -> timeout on edit -> clean teardown -> recovery.
+        self.file.write_text(good_src)
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+        self.file.write_text(hung_src)
+        self.env["ROCQ_PROOF_TIMEOUT"] = "1"
+        warm_timeout = self.invoke("check", "Example.v", ok=False)
+        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin."):
+            self.assertIn(part, warm_timeout)
+        self.assertEqual(list(self.tmpdir.rglob("*.v")), [])
+        self.env.pop("ROCQ_PROOF_TIMEOUT")
+        self.file.write_text(good_src)
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+        # Cold start timeout -> clean teardown -> recovery.
+        self.invoke("stop")
+        self.file.write_text(hung_src)
+        self.env["ROCQ_PROOF_TIMEOUT"] = "1"
+        cold_timeout = self.invoke("check", "Example.v", ok=False)
+        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin."):
+            self.assertIn(part, cold_timeout)
+        self.assertEqual(list(self.tmpdir.rglob("*.v")), [])
+        self.env.pop("ROCQ_PROOF_TIMEOUT")
+        self.file.write_text(good_src)
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
