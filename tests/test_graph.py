@@ -229,3 +229,83 @@ class SearchTest(ProofCLI):
         self.assertIn("Example.keyword", file_out)
         self.assertIn("== (custom _ = _) ==\nExample.v  abc : custom 1 = 1", file_out)
         self.assertIn("== (1 + true) ==\nError:", file_out)
+
+    def test_prefix_search_live_imports_dependencies_end_and_validation(self):
+        (self.root / "_CoqProject").write_text("-Q . Demo\n")
+        (self.root / "Dep.v").write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Definition dep_val := 42.\n"
+            "Lemma dep_lem (n : nat) : dep_val + n = 42 + n. Proof. reflexivity. Qed.\n"
+        )
+        self.file.write_text(
+            "From Stdlib Require Import Arith.PeanoNat Arith.Factorial.\n"
+            "From Demo Require Import Dep.\n"
+            "Lemma fact_div_self (n : nat) : Nat.divide (fact n) (fact n).\n"
+            "Proof. apply Nat.divide_refl. Qed.\n"
+            '#[deprecated(note="old")] Lemma old_fact : 0 < fact 1. Proof. apply lt_O_fact. Qed.\n'
+            "\n"
+            "(* line 7: prefix boundary *)\n"
+            "Definition after_cut := 1.\n"
+            "Lemma broken (n : nat) : False.\n"
+            "Proof. exact nonexistent. Qed.\n"
+        )
+        # Single positional pattern query and plain name query in live prefix (uncompiled file!).
+        single = self.invoke("search", "(_ <= fact _)", "--in", "Example.v:7")
+        self.assertIn("Stdlib.Arith.Factorial  fact_le : forall n m : nat, n <= m -> fact n <= fact m", single)
+        dep_only = self.invoke("search", "dep_lem", "--in", "Example.v:7")
+        self.assertIn("Demo.Dep  dep_lem : forall n : nat, dep_val + n = 42 + n", dep_only)
+        name_hits = self.invoke("search", "fact", "--in", "Example.v:7")
+        self.assertIn("Example.v  fact_div_self : ", name_hits)
+        self.assertIn("Example.v  old_fact : ", name_hits)
+        self.assertIn("Stdlib.Arith.Factorial  fact_le : ", name_hits)
+        self.assertNotIn("after_cut", self.invoke("search", "after_cut", "--in", "Example.v:7"))
+
+        # Imported PeanoNat.Nat names must attribute to Stdlib.Arith.PeanoNat, not Corelib.Init.Nat.
+        nat_div = self.invoke("search", "(Nat.divide _ _)", "--in", "Example.v:7", "--limit", "3")
+        self.assertIn("Stdlib.Arith.PeanoNat  Nat.divide", nat_div)
+        self.assertNotIn("Corelib.Init.Nat  Nat.divide", nat_div)
+
+        # Batched -q search in prefix context with clean Stdlib + local + dependency attribution.
+        batch = self.invoke(
+            "search", "-q", "(Nat.divide _ (fact _))", "-q", "(_ <= fact _)", "-q", "dep_lem",
+            "--in", "Example.v:7",
+        )
+        sections = batch.strip().split("\n\n")
+        self.assertEqual(len(sections), 3, batch)
+        self.assertIn("== (Nat.divide _ (fact _)) ==\nExample.v  fact_div_self : ", sections[0])
+        self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", sections[1])
+        self.assertIn("== dep_lem ==\nDemo.Dep  dep_lem : ", sections[2])
+
+        # Error isolation for a bad -q query in the same prefix batch.
+        isolated = self.invoke(
+            "search", "-q", "(Nat.divide _ (fact _))", "-q", "(1 + true)", "-q", "(_ <= fact _)",
+            "--in", "Example.v:7", ok=False,
+        )
+        self.assertIn("== (Nat.divide _ (fact _)) ==\nExample.v  fact_div_self : ", isolated)
+        self.assertIn("== (1 + true) ==\nError:", isolated)
+        self.assertIn('expected to have type "nat"', isolated)
+        self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", isolated)
+
+        # Uncompiled --in Example.v (without :LINE) still uses source fallback cleanly.
+        self.assertIn("Example.v:3  Demo.Example.fact_div_self",
+                      self.invoke("search", "(Nat.divide _ (fact _))", "--in", "Example.v"))
+
+        # :end works even on an uncompiled file ending inside an open proof with a bullet and hypothesis.
+        self.file.write_text(
+            "From Stdlib Require Import Arith.Factorial.\n"
+            "Lemma wip (n : nat) (H : n <= fact n) : n <= fact n /\\ True.\n"
+            "Proof.\n"
+            "  split.\n"
+            "  -\n"
+        )
+        end_out = self.invoke("search", "(_ <= fact _)", "--in", "Example.v:end")
+        self.assertIn("Example.v  H : n <= fact n", end_out)
+        self.assertIn("Stdlib.Arith.Factorial  fact_le : ", end_out)
+
+        # Malformed --in :LINE suffixes are rejected before Rocq runs.
+        for bad in ("Example.v:", "Example.v:0", "Example.v:05", "Example.v:-1", "Example.v:abc",
+                    "Example.v:5:0", "Example.v:5. Print All", "Example.v:end.", "Foo:5", "Missing.v:5"):
+            with self.subTest(bad=bad):
+                out = self.invoke("search", "fact", "--in", bad, ok=False)
+                self.assertTrue(out.startswith("rocq-proof: "), out)
+                self.assertNotIn("Error:", out)

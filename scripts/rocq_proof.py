@@ -565,7 +565,7 @@ def arguments() -> argparse.Namespace:
     search.add_argument("query", nargs="*", metavar="QUERY")
     search.add_argument("-q", "--query", dest="queries", action="append", nargs="+", metavar="QUERY",
                         help="query group to execute in a batched search (repeatable)")
-    search.add_argument("--in", dest="context", metavar="FILE.v|MODULE")
+    search.add_argument("--in", dest="context", metavar="FILE.v[:LINE|:end]|MODULE")
     search.add_argument("--limit", type=int, default=15, metavar="N")
 
     check = sub.add_parser("check", help="check a file and explain its first error", allow_abbrev=False)
@@ -695,7 +695,12 @@ def normalize_paths(args: argparse.Namespace) -> None:
         elif args.mode == "search":
             args.file = args.module = None
             if args.context:
-                if args.context.endswith(".v"):
+                filename, colon, at = args.context.partition(":")
+                if colon:
+                    if not filename.endswith(".v") or not (at == "end" or re.fullmatch(r"[1-9][0-9]*", at)):
+                        raise ProofError("expected FILE.v[:LINE|:end] or MODULE")
+                    args.file, args.at = Path(filename), at
+                elif args.context.endswith(".v"):
                     args.file = Path(args.context)
                 else:
                     qualified_names([args.context], "module")
