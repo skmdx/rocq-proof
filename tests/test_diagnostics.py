@@ -11,6 +11,7 @@ from proof_cli import ProofCLI, TOOL
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     diag = importlib.import_module("rocq_diagnostics")
     recovery = importlib.import_module("rocq_recovery")
+    source = importlib.import_module("rocq_source")
 
 
 class DiagnosticTests(ProofCLI):
@@ -120,6 +121,53 @@ class DiagnosticTests(ProofCLI):
         for part in ("0 focused goal(s)", "given up (1):", "⊢ True"):
             self.assertIn(part, admit_out)
         self.assertNotIn("shelf (", admit_out)
+
+    def test_probe_try_dot_chained_tactics_and_sentence_semantics(self):
+        self.file.write_text(
+            "Definition alias_t := True.\n"
+            "Goal alias_t /\\ (0 = 0).\n"
+            "Proof.\n"
+        )
+        out = self.invoke(
+            "probe", "Example.v:end",
+            "--try", "unfold alias_t. split. exact I. reflexivity",
+            "--try", "unfold alias_t. split. exact I.",
+            "--try", "split. 2: reflexivity.",
+            "--try", "idtac. idtac.",
+            "--try", "* exact I",
+            "--try", "split; [> unfold alias_t | .. ]. exact I. reflexivity.",
+        )
+        self.assertEqual(
+            re.findall(r"(?m)^try \d+ (\w+)", out),
+            ["solved", "progress", "progress", "unchanged", "failed", "solved"],
+        )
+        self.assertIn("try 1 solved: unfold alias_t. split. exact I. reflexivity", out)
+        self.assertIn("⊢ 0 = 0", out.split("try 3")[0])
+        self.assertIn("⊢ alias_t", out.split("try 4")[0])
+
+        # Dot-separated sentences commit (no backtracking across `.`), unlike `;`.
+        self.file.write_text("Goal 1 = 0 \\/ 0 = 0.\nProof.\n")
+        out = self.invoke(
+            "probe", "Example.v:end",
+            "--try", "constructor. reflexivity.",
+            "--try", "constructor; reflexivity.",
+        )
+        self.assertEqual(re.findall(r"(?m)^try \d+ (\w+)", out), ["failed", "solved"])
+
+        # Focused-goal isolation: dot-chained trial does not spill into outer sibling goals.
+        self.file.write_text("Goal True /\\ True.\nProof. split.\n")
+        out = self.invoke("probe", "Example.v:end", "--try", "exact I. exact I.", "--try", "exact I")
+        self.assertEqual(re.findall(r"(?m)^try \d+ (\w+)", out), ["failed", "solved"])
+
+        # Shelving inside a dot-chained script still reports progress (not solved).
+        self.file.write_text("Goal exists n : nat, n = 0 /\\ True.\nProof.\n")
+        out = self.invoke("probe", "Example.v:end", "--try", "eexists. split. shelve. exact I.")
+        self.assertIn("try 1 progress:", out)
+        self.assertIn("shelved", out)
+
+        # Empty or empty-sentence --try inputs fail fast.
+        self.invoke("probe", "Example.v:end", "--try", "", ok=False)
+        self.invoke("probe", "Example.v:end", "--try", "split. . exact I", ok=False)
 
         self.file.write_text("Lemma open_goal : True.\nProof. Qed.\n")
         plain_out = self.invoke("check", "Example.v", ok=False)
@@ -273,3 +321,28 @@ class DiagnosticHelperTests(unittest.TestCase):
             "err in l4",
         ])
         self.assertEqual(omitted, 3)
+
+    def test_split_and_compose_trial_tactic(self):
+        script = "unfold foo, bar, baz. simplify_all. cbn. repeat rewrite step_eq. repeat f_equal"
+        self.assertEqual(
+            source.split_tactic_sentences(script),
+            ["unfold foo, bar, baz", "simplify_all", "cbn", "repeat rewrite step_eq", "repeat f_equal"],
+        )
+        self.assertEqual(
+            source.split_tactic_sentences('rewrite Nat.add_comm (* a. (* b. *) *). idtac "x. y". split; [> exact I | .. ]. (* done *)'),
+            ['rewrite Nat.add_comm (* a. (* b. *) *)', 'idtac "x. y"', 'split; [> exact I | .. ]'],
+        )
+        self.assertEqual(source.compose_trial_tactic("split."), "split")
+        self.assertEqual(source.compose_trial_tactic("1: split."), "only 1: ( split )")
+        self.assertEqual(
+            source.compose_trial_tactic("split. 2: reflexivity. exact I."),
+            "( ( once ( split ) ); once ( only 2: ( reflexivity ) ) ); only 1: ( exact I )",
+        )
+        self.assertEqual(
+            source.compose_trial_tactic("split. all: try reflexivity."),
+            "( once ( split ) ); ( try reflexivity )",
+        )
+        self.assertIn("( * exact I )", source.compose_trial_tactic("idtac. * exact I"))
+        for bad in ("", "   ", ".", "split. . exact I", "(* only comment *)"):
+            with self.assertRaises(diag.ProofError):
+                source.split_tactic_sentences(bad)

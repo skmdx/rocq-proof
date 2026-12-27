@@ -30,7 +30,7 @@ rocq-proof probe File.v:42:2 --try 'rewrite H' --try 'now rewrite <- H'
 rocq-proof probe File.v:42 -e 'Check @eq_trans.' -e 'Show.'
 ```
 
-`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
+`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクにも対応）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
 
 Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
 

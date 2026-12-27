@@ -23,10 +23,10 @@ from pathlib import Path
 from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
 from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
-    SENTENCE_START, library_name, selected_sources, strip_comments_and_strings, theorem_names,
+    SENTENCE_START, library_name, parse_trial, selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
-    Compilation, ProofError, Report, RocqTimeout, Step, bounded, byte_offset,
+    Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
     excerpt, failure_offset, location, marker_text, qualified_names, read_trials,
     trace, trial_commands,
 )
@@ -417,7 +417,7 @@ class Project:
               f"({time.monotonic() - start:.2f}s)")
 
     def query(self, target: Path, lines: list[str], marker: str,
-              steps: list[str] | None = None) -> tuple[str, list[Step]]:
+              steps: list[Trial] | None = None) -> tuple[str, list[Step]]:
         """Load the prefix once, separating its output from the query responses."""
         query = self.tree / f"{marker}.v"
         commands = [f"About {marker}.", *lines, *trial_commands(steps or [], marker)]
@@ -664,7 +664,7 @@ def normalize_paths(args: argparse.Namespace) -> None:
             if colon and not at:
                 raise ProofError("expected FILE.v:LINE[:BYTE] or FILE.v:end")
             args.file, args.at = Path(filename), at or None
-            args.tactics = [t.strip().removesuffix(".").rstrip() for t in args.tactics]
+            args.tactics = [parse_trial(t) for t in args.tactics]
         elif args.mode == "about":
             args.file = None
             if args.context:

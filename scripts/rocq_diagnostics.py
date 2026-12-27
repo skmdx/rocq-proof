@@ -258,6 +258,12 @@ def diagnostic_hints(diagnostic: dict):
         yield "signature: " + diagnostic["signature"]
 
 
+@dataclass(frozen=True)
+class Trial:
+    label: str
+    expr: str
+
+
 @dataclass
 class Step:
     tactic: str
@@ -449,7 +455,7 @@ def qualified_names(names: list[str], kind: str = "theorem") -> None:
             raise ProofError(f"expected a qualified {kind} name: {name}")
 
 
-def trial_commands(steps: list[str], marker: str) -> list[str]:
+def trial_commands(steps: Sequence[Trial], marker: str) -> list[str]:
     """Run each tactic once, then undo the sentence including evar assignments."""
     if not steps:
         return []
@@ -457,13 +463,14 @@ def trial_commands(steps: list[str], marker: str) -> list[str]:
     # the existential state too, without counting already-shelved siblings.
     existentials = [f"About {marker}Evars.", "Show Existentials."]
     lines = list(existentials)
-    for tactic in steps:
+    for step in steps:
         # Ltac progress tests the proof state, including context-only changes.
         # idtac messages survive backtracking, distinguishing failure from a
         # successful no-op. numgoals counts only the focused goal's children.
+        # Keep spaces inside parens so a leading `*` never opens a `(*` comment.
         lines += [
             f"About {marker}Step.",
-            f'tryif progress (tryif ({tactic}) then idtac "{marker}OK" else idtac) '
+            f'tryif progress (tryif ( {step.expr} ) then idtac "{marker}OK" else idtac) '
             f'then let n := numgoals in idtac "{marker}Progress" n else idtac.',
             f"About {marker}Goals.",
             "Show.",
@@ -479,7 +486,7 @@ def pending_goals(existentials: str) -> int:
     return len(shelf) + len(given_up)
 
 
-def read_trials(text: str, steps: list[str], marker: str, failed: bool, timeout: bool) -> tuple[str, list[Step]]:
+def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, timeout: bool) -> tuple[str, list[Step]]:
     """Recover complete trials and the interrupted trial, leaving later ones for a new batch."""
     body, end, tail = text.partition(marker_text(marker + "End"))
     prefix, *blocks = body.split(marker_text(marker + "Step"))
@@ -493,7 +500,7 @@ def read_trials(text: str, steps: list[str], marker: str, failed: bool, timeout:
     pending = pending_goals(baseline)
     results = []
     for index, block in enumerate(blocks):
-        tactic = steps[index]
+        tactic = steps[index].label
         if failed and index == len(blocks) - 1:
             results.append(Step(tactic, "timeout" if timeout else "failed", message=block.strip()))
             continue

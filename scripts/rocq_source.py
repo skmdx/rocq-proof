@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from rocq_diagnostics import ProofError
+from rocq_diagnostics import ProofError, Trial
 
 
 SENTENCE_START = r"(?:^\s*|(?<=\.)\s+)"
@@ -149,6 +149,97 @@ def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],
                 "name": qualified,
                 "statement": statement,
             }
+
+
+GOAL_SELECTOR_RE = re.compile(
+    r"^(all|\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*)\s*:(?!=)\s*(.+)$",
+    re.S,
+)
+ONLY_SELECTOR_RE = re.compile(r"^only\b")
+
+
+def split_tactic_sentences(tactic: str) -> list[str]:
+    """Split a dot-chained tactic script at top-level sentence periods.
+
+    Preserves periods inside comments, strings, qualified identifiers (Nat.add),
+    ellipsis (..), and parenthesized/bracketed expressions.
+    """
+    masked = strip_comments_and_strings(tactic)
+    sentences: list[str] = []
+    depth = 0
+    start = 0
+    length = len(masked)
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif (
+            ch == "."
+            and depth == 0
+            and (i == 0 or masked[i - 1] != ".")
+            and (i + 1 == length or (masked[i + 1] != "." and masked[i + 1].isspace()))
+        ):
+            if not masked[start:i].strip():
+                raise ProofError("empty sentence in --try tactic")
+            sentences.append(tactic[start:i].strip())
+            start = i + 1
+    if masked[start:].strip():
+        sentences.append(tactic[start:].strip())
+    if not sentences:
+        raise ProofError("empty --try tactic")
+    return sentences
+
+
+def compose_trial_tactic(tactic: str) -> str:
+    """Compile a single or dot-chained tactic script into one Ltac1 expression.
+
+    Uses `once ( ... )` and left-associated `; only 1: ( ... )` so dot-separated
+    sentences match Rocq's sentence-commit and first-focused-goal semantics
+    inside a single undoable trial.
+    """
+    sentences = split_tactic_sentences(tactic)
+
+    def parse_sentence(sentence: str) -> tuple[str | None, str]:
+        if match := GOAL_SELECTOR_RE.match(sentence):
+            return match[1], match[2].strip()
+        return None, sentence
+
+    def format_first(sentence: str, *, commit: bool) -> str:
+        selector, body = parse_sentence(sentence)
+        if selector == "all":
+            expr = body
+        elif selector is not None:
+            expr = f"only {selector}: ( {body} )"
+        else:
+            expr = body
+        return f"once ( {expr} )" if commit else expr
+
+    if len(sentences) == 1:
+        return format_first(sentences[0], commit=False)
+
+    expr = format_first(sentences[0], commit=True)
+    for idx, sentence in enumerate(sentences[1:], 1):
+        last = idx == len(sentences) - 1
+        selector, body = parse_sentence(sentence)
+        if selector == "all":
+            step = f"( {body} )" if last else f"once ( {body} )"
+            expr = f"( {expr} ); {step}"
+        elif selector is not None:
+            step = f"only {selector}: ( {body} )"
+            expr = f"( {expr} ); {step if last else f'once ( {step} )'}"
+        elif ONLY_SELECTOR_RE.match(body):
+            expr = f"( {expr} ); ( {body} )" if last else f"( {expr} ); once ( {body} )"
+        else:
+            step = f"( {body} )" if last else f"once ( {body} )"
+            expr = f"( {expr} ); only 1: {step}"
+    return expr
+
+
+def parse_trial(raw: str) -> Trial:
+    expr = compose_trial_tactic(raw)
+    label = raw.strip().removesuffix(".").rstrip()
+    return Trial(label, expr)
 
 
 def selected_sources(files: list[Path], staged: list[Path], option: str) -> list[Path]:
