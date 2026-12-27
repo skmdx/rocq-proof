@@ -23,7 +23,8 @@ from pathlib import Path
 from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
 from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
-    SENTENCE_START, library_name, parse_trial, selected_sources, strip_comments_and_strings, theorem_names,
+    SENTENCE_START, lemma_names, library_name, parse_trial, probe_offset,
+    selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
     Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
@@ -332,11 +333,11 @@ class Project:
                              f"{self.built} built, {self.reused} cached")
         return timings
 
-    def prefix(self, target: Path, at: str | None) -> bytes:
+    def prefix(self, target: Path, at: str | None, *, advance_bullet: bool = False) -> bytes:
         path = self.tree / target
         data = path.read_bytes()
-        if at not in (None, "end"):
-            data = data[:byte_offset(data, at)]
+        if at is not None:
+            data = data[:probe_offset(data, at, advance_bullet=advance_bullet)]
         # Only rocq dep needs a terminator after a trailing proof bullet.
         path.write_bytes(data + b"\nShow.\n")
         return data
@@ -377,10 +378,20 @@ class Project:
         for src in self.args.closed_files:
             if src not in graph:
                 raise ProofError(f"--closed {src}: expected a .v file in the verified graph")
-            found = theorem_names((self.tree / src).read_text(encoding="utf-8"),
-                                  library_name(src, self.args.maps))
+            text = (self.tree / src).read_text(encoding="utf-8")
+            lib = library_name(src, self.args.maps)
+            found = theorem_names(text, lib)
             if not found:
-                raise ProofError(f"--closed {src}: no top-level Theorem or Corollary declarations")
+                message = f"--closed {src}: no top-level Theorem or Corollary declarations"
+                if others := lemma_names(text, lib):
+                    shown = ", ".join(others[:5])
+                    if len(others) > 5:
+                        shown += f", … {len(others) - 5} more"
+                    message += (
+                        f"\nhint: found top-level Lemma/Proposition/Fact/Remark: {shown} "
+                        "(promote to Theorem/Corollary or pass explicit names to --closed)"
+                    )
+                raise ProofError(message)
             names.extend(found)
             imports.append(src)
         names = list(dict.fromkeys(names))
@@ -725,7 +736,8 @@ def run_file(job: Project, staged: list[Path]) -> None:
     if args.mode == "check" and args.slow:
         output.profile = {}
     try:
-        data = job.prefix(target, args.at) if args.mode == "probe" else path.read_bytes()
+        data = (job.prefix(target, args.at, advance_bullet=bool(args.tactics))
+                if args.mode == "probe" else path.read_bytes())
         with output.phase("dependencies"):
             job.prepare(target)
         if args.mode == "check":

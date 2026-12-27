@@ -22,6 +22,7 @@ from rocq_diagnostics import (
 )
 from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors, timeout_context
 from rocq_rpc import Document, deadline, open_document
+from rocq_source import probe_offset
 
 
 IDLE_TIMEOUT = 1800
@@ -87,9 +88,7 @@ class Session:
                 raise ProofError("source outside the load paths in _CoqProject")
             data = (tree / target).read_bytes()
             at = request["at"]
-            offset = None
-            if at is not None:
-                offset = len(data) if at == "end" else proof.byte_offset(data, at)
+            offset = None if at is None else probe_offset(data, at)
             project = proof.Project(tree, self.cache, args)
             # As in probe, terminate a trailing proof bullet for rocq dep only.
             (tree / target).write_bytes(data + b"\nShow.\n")

@@ -334,3 +334,54 @@ class SessionTest(ProofCLI):
         self.env.pop("ROCQ_PROOF_TIMEOUT")
         self.file.write_text(good_src)
         self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+    def test_lsp_probe_unclosed_prefix_and_bullet_try(self):
+        self.file.write_text(
+            "Goal True.\n"
+            "Proof.\n"
+            "(* multi-line\n"
+            "   comment body\n"
+            "*)\n"
+            "  exact I.\n"
+            "Qed.\n"
+        )
+        err = self.invoke("probe", "Example.v:4", ok=False)
+        self.assertIn("position 4 lands inside an unclosed comment or string", err)
+        self.assertIn("⊢ True", self.invoke("probe", "Example.v:6"))
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+        self.file.write_text(
+            "From Stdlib Require Import String.\n"
+            "Open Scope string_scope.\n"
+            'Definition s := "line1\n'
+            'line2".\n'
+        )
+        str_err = self.invoke("probe", "Example.v:4", ok=False)
+        self.assertIn("position 4 lands inside an unclosed comment or string", str_err)
+
+        self.file.write_text(
+            "Goal True /\\ (0 = 0).\n"
+            "Proof. split.\n"
+            "  - exact I.\n"
+            "  - exact I.\n"
+            "Qed.\n"
+        )
+        lsp_before = self.invoke("probe", "Example.v:4")
+        self.assertIn("Example.v:4:0", lsp_before)
+        self.assertIn("0 focused goal(s)", lsp_before)
+        self.assertIn("stack (1):", lsp_before)
+        self.assertIn("⊢ 0 = 0", lsp_before)
+
+        lsp_after = self.invoke("probe", "Example.v:4:4")
+        self.assertIn("Example.v:4:4", lsp_after)
+        self.assertIn("1 focused goal(s)", lsp_after)
+        self.assertIn("⊢ 0 = 0", lsp_after)
+
+        batch_try = self.invoke("probe", "Example.v:4", "--try", "reflexivity")
+        self.assertIn("Example.v:4:4", batch_try)
+        self.assertIn("1 focused goal(s)", batch_try)
+        self.assertIn("try 1 solved: reflexivity", batch_try)
+
+        batch_explicit = self.invoke("probe", "Example.v:4:0", "--try", "reflexivity")
+        self.assertIn("Example.v:4:0", batch_explicit)
+        self.assertNotIn("try 1 solved", batch_explicit)

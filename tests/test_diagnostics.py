@@ -267,6 +267,80 @@ class DiagnosticTests(ProofCLI):
         self.assertNotIn("explanation unavailable", out)
         self.assertNotIn("signature unavailable", out)
 
+    def test_probe_unclosed_prefix_and_bullet_line_try(self):
+        self.file.write_text(
+            "Goal True.\n"
+            "Proof.\n"
+            "(* multi-line\n"
+            "   comment body\n"
+            "*)\n"
+            "  exact I.\n"
+            "Qed.\n"
+        )
+        for extra in ((), ("--try", "exact I")):
+            err = self.invoke("probe", "Example.v:4", *extra, ok=False)
+            self.assertIn("position 4 lands inside an unclosed comment or string", err)
+            self.assertNotIn("Unterminated comment", err)
+        self.assertIn("⊢ True", self.invoke("probe", "Example.v:6"))
+
+        self.file.write_text(
+            "From Stdlib Require Import String.\n"
+            "Open Scope string_scope.\n"
+            'Definition s := "line1\n'
+            'line2".\n'
+        )
+        str_err = self.invoke("probe", "Example.v:4", ok=False)
+        self.assertIn("position 4 lands inside an unclosed comment or string", str_err)
+        self.assertNotIn("Unterminated", str_err)
+
+        self.file.write_text(
+            "Goal True /\\ (0 = 0).\n"
+            "Proof. split.\n"
+            "  - exact I.\n"
+            "  - exact I.\n"
+            "Qed.\n"
+        )
+        before_bullet = self.invoke("probe", "Example.v:4")
+        self.assertIn("Example.v:4:0", before_bullet)
+        self.assertNotIn("⊢ 0 = 0", before_bullet)
+
+        try_bullet = self.invoke("probe", "Example.v:4", "--try", "reflexivity")
+        self.assertIn("Example.v:4:4", try_bullet)
+        self.assertIn("⊢ 0 = 0", try_bullet)
+        self.assertIn("try 1 solved: reflexivity", try_bullet)
+
+        explicit_zero = self.invoke("probe", "Example.v:4:0", "--try", "reflexivity")
+        self.assertIn("Example.v:4:0", explicit_zero)
+        self.assertNotIn("try 1 solved", explicit_zero)
+
+        self.file.write_text(
+            "Goal (True /\\ 1 = 1) /\\ (2 = 2 /\\ True).\n"
+            "Proof. split.\n"
+            "- split.\n"
+            "  + exact I.\n"
+            "  + reflexivity.\n"
+            "- split.\n"
+            "  {\n"
+            "    reflexivity.\n"
+            "  }\n"
+            "  * exact O.\n"
+            "Qed.\n"
+        )
+        plus_try = self.invoke("probe", "Example.v:5", "--try", "reflexivity")
+        self.assertIn("Example.v:5:4", plus_try)
+        self.assertIn("⊢ 1 = 1", plus_try)
+        self.assertIn("try 1 solved: reflexivity", plus_try)
+
+        brace_try = self.invoke("probe", "Example.v:7", "--try", "reflexivity")
+        self.assertIn("Example.v:7:3", brace_try)
+        self.assertIn("⊢ 2 = 2", brace_try)
+        self.assertIn("try 1 solved: reflexivity", brace_try)
+
+        star_try = self.invoke("probe", "Example.v:10", "--try", "exact I")
+        self.assertIn("Example.v:10:4", star_try)
+        self.assertIn("⊢ True", star_try)
+        self.assertIn("try 1 solved: exact I", star_try)
+
 
 class DiagnosticHelperTests(unittest.TestCase):
     def test_render_goals_and_existential_parsing(self):
@@ -539,3 +613,84 @@ class DiagnosticHelperTests(unittest.TestCase):
         offset = doc.progress_offset(utf8)
         self.assertEqual(offset, diag.byte_offset(utf8, "2:6"))
         self.assertEqual(recovery.timeout_context(utf8, offset), ("2:0  Proof.", "spin."))
+
+    def test_probe_offset_unclosed_prefix_and_bullet_advancement(self):
+        comment_src = (
+            b"Goal True.\n"
+            b"Proof.\n"
+            b"(* outer\n"
+            b"  (* inner *)\n"
+            b"  - fake bullet\n"
+            b"*)\n"
+            b"  exact I.\n"
+        )
+        for at in ("4", "5", "6", "3:2"):
+            with self.subTest(at=at), self.assertRaises(diag.ProofError) as ctx:
+                source.probe_offset(comment_src, at, advance_bullet=True)
+            self.assertIn(f"position {at} lands inside an unclosed comment or string", str(ctx.exception))
+        self.assertEqual(source.probe_offset(comment_src, "7"), diag.byte_offset(comment_src, "7"))
+
+        str_src = b'Definition a := "(* not a comment".\nDefinition b := "multi\nline".\n'
+        self.assertEqual(source.probe_offset(str_src, "2"), diag.byte_offset(str_src, "2"))
+        with self.assertRaises(diag.ProofError) as ctx:
+            source.probe_offset(str_src, "3")
+        self.assertIn("position 3 lands inside an unclosed comment or string", str(ctx.exception))
+
+        unclosed_eof = b"Goal True. (* oops"
+        with self.assertRaises(diag.ProofError) as ctx:
+            source.probe_offset(unclosed_eof, "end")
+        self.assertIn("position end lands inside an unclosed comment or string", str(ctx.exception))
+
+        utf8_comment = "(* 🐬 *) Goal True.\n".encode()
+        with self.assertRaises(diag.ProofError) as ctx:
+            source.probe_offset(utf8_comment, "1:4")
+        self.assertIn("UTF-8", str(ctx.exception))
+        with self.assertRaises(diag.ProofError) as ctx:
+            source.probe_offset(utf8_comment, "1:3")
+        self.assertIn("unclosed comment or string", str(ctx.exception))
+
+        bullets = (
+            b"Goal True.\n"
+            b"  - exact I.\n"
+            b"\t++\texact I.\n"
+            b"  *** exact I.\n"
+            b"  { exact I.\n"
+            b"  -\n"
+            b"  {\r\n"
+            b"  - (* note *) exact I.\n"
+            b"  -exact I.\n"
+            b"  {x : nat | x = 0}.\n"
+            b"  } exact I.\n"
+            b"  exact I.\n"
+        )
+        expected_cols = {
+            "2": 4, "3": 4, "4": 6, "5": 4, "6": 3, "7": 3, "8": 4,
+            "9": 0, "10": 0, "11": 0, "12": 0,
+        }
+        for line_no, col in expected_cols.items():
+            base = diag.byte_offset(bullets, line_no)
+            self.assertEqual(source.probe_offset(bullets, line_no, advance_bullet=False), base, line_no)
+            self.assertEqual(source.probe_offset(bullets, f"{line_no}:0", advance_bullet=True), base, line_no)
+            self.assertEqual(source.probe_offset(bullets, line_no, advance_bullet=True), base + col, line_no)
+
+    def test_lemma_names_filters_top_level_proof_declarations(self):
+        text = (
+            "Definition helper := 1.\n"
+            "Section S. Lemma in_section : True. exact I. Qed. End S.\n"
+            "Module Type Sig. Proposition in_sig : True. exact I. Qed. End Sig.\n"
+            "(* Lemma commented : True. exact I. Qed. *)\n"
+            "Lemma l1 : True. exact I. Qed.\n"
+            "Time Proposition p1 : True. exact I. Qed.\n"
+            "Module Inner.\n"
+            "  #[local] Fact f1 : True. exact I. Qed.\n"
+            "  Remark r1 : True. exact I. Qed.\n"
+            "End Inner.\n"
+            "Example ex : True. exact I. Qed.\n"
+            "Theorem thm : True. exact I. Qed.\n"
+            "Corollary cor : True. exact I. Qed.\n"
+        )
+        self.assertEqual(source.theorem_names(text, "Demo.Mod"), ["Demo.Mod.thm", "Demo.Mod.cor"])
+        self.assertEqual(
+            source.lemma_names(text, "Demo.Mod"),
+            ["Demo.Mod.l1", "Demo.Mod.p1", "Demo.Mod.Inner.f1", "Demo.Mod.Inner.r1"],
+        )

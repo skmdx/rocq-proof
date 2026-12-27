@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from rocq_diagnostics import ProofError, Trial
+from rocq_diagnostics import ProofError, Trial, byte_offset
 
 
 SENTENCE_START = r"(?:^\s*|(?<=\.)\s+)"
@@ -36,6 +36,29 @@ def strip_comments_and_strings(text: str, *, strict: bool = False) -> str:
     if strict and (in_str or depth):
         raise ProofError("unclosed string or comment in search query")
     return "".join(out)
+
+
+BULLET_LINE_RE = re.compile(rb"[ \t]*(?:[-+]+|\*+|\{)(?:[ \t]+|(?=\r?$))")
+
+
+def require_closed_prefix(data: bytes, offset: int, at: str) -> None:
+    """Reject a prefix cut inside an unclosed Rocq comment or string literal."""
+    try:
+        strip_comments_and_strings(data[:offset].decode("utf-8"), strict=True)
+    except ProofError as error:
+        raise ProofError(f"position {at} lands inside an unclosed comment or string") from error
+
+
+def probe_offset(data: bytes, at: str, *, advance_bullet: bool = False) -> int:
+    """Resolve a probe position, rejecting unclosed comments/strings and optionally stepping past a leading bullet."""
+    offset = len(data) if at == "end" else byte_offset(data, at)
+    require_closed_prefix(data, offset, at)
+    if advance_bullet and at.isascii() and at.isdigit():
+        line_end = data.find(b"\n", offset)
+        line = data[offset:] if line_end == -1 else data[offset:line_end]
+        if match := BULLET_LINE_RE.match(line):
+            offset += match.end()
+    return offset
 
 
 DECLARATION_RE = re.compile(
@@ -129,9 +152,21 @@ def declarations(source: str, library: str, name: re.Pattern | None = None, *, p
         yield kind, qualified, top_level, start, " ".join(statement.split())
 
 
-def theorem_names(text: str, library: str) -> list[str]:
+THEOREM_KINDS = frozenset(("Theorem", "Corollary"))
+LEMMA_KINDS = frozenset(("Lemma", "Proposition", "Fact", "Remark"))
+
+
+def _top_level_names(text: str, library: str, kinds: frozenset[str]) -> list[str]:
     return [name for kind, name, top_level, _, _ in declarations(text, library)
-            if top_level and kind in ("Theorem", "Corollary")]
+            if top_level and kind in kinds]
+
+
+def theorem_names(text: str, library: str) -> list[str]:
+    return _top_level_names(text, library, THEOREM_KINDS)
+
+
+def lemma_names(text: str, library: str) -> list[str]:
+    return _top_level_names(text, library, LEMMA_KINDS)
 
 
 def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],

@@ -286,6 +286,53 @@ class RocqProofTest(ProofCLI):
         self.assertIn("qualified", self.invoke(*args, "--closed", "only. Check I", ok=False))
         self.assertIn("qualified", self.invoke(*args, "--allow-axiom", "x. Check I", ok=False))
 
+    def test_closed_file_lemma_only_hint(self):
+        (self.root / "_CoqProject").write_text("-Q src Demo\n")
+        lib = self.root / "src"
+        lib.mkdir()
+
+        # Top-level Lemma/Proposition/Fact/Remark (including nested Module) produce a concise hint.
+        hints_file = lib / "Hints.v"
+        hints_file.write_text(
+            "Section S. Lemma hidden_in_section : True. exact I. Qed. End S.\n"
+            "Lemma l1 : True. exact I. Qed.\n"
+            "Proposition p1 : True. exact I. Qed.\n"
+            "Fact f1 : True. exact I. Qed.\n"
+            "Module Sub. Remark r1 : True. exact I. Qed. End Sub.\n"
+        )
+        out = self.invoke("verify", "src/Hints.v", "--closed", "src/Hints.v", ok=False)
+        self.assertIn("--closed src/Hints.v: no top-level Theorem or Corollary declarations", out)
+        for part in ("hint:", "Demo.Hints.l1", "Demo.Hints.p1", "Demo.Hints.f1", "Demo.Hints.Sub.r1",
+                     "Theorem/Corollary", "--closed"):
+            self.assertIn(part, out)
+        self.assertNotIn("hidden_in_section", out)
+        # Explicit name still succeeds.
+        self.assertIn(
+            "closed assumptions verified: 1 theorem",
+            self.invoke("verify", "src/Hints.v", "--closed", "Demo.Hints.l1"),
+        )
+
+        # More than 5 lemmas truncate to 5 plus an omission count.
+        many_file = lib / "Many.v"
+        many_file.write_text("".join(f"Lemma m{i} : True. exact I. Qed.\n" for i in range(1, 8)))
+        many_out = self.invoke("verify", "src/Many.v", "--closed", "src/Many.v", ok=False)
+        self.assertIn("--closed src/Many.v: no top-level Theorem or Corollary declarations", many_out)
+        for i in range(1, 6):
+            self.assertIn(f"Demo.Many.m{i}", many_out)
+        self.assertNotIn("Demo.Many.m6", many_out)
+        self.assertNotIn("Demo.Many.m7", many_out)
+        self.assertIn("… 2 more", many_out)
+
+        # Files with no top-level Lemma/Proposition/Fact/Remark omit the hint.
+        defs_file = lib / "DefsOnly.v"
+        defs_file.write_text(
+            "Definition answer := 42.\n"
+            "Section S. Lemma local_only : True. exact I. Qed. End S.\n"
+        )
+        defs_out = self.invoke("verify", "src/DefsOnly.v", "--closed", "src/DefsOnly.v", ok=False)
+        self.assertIn("--closed src/DefsOnly.v: no top-level Theorem or Corollary declarations", defs_out)
+        self.assertNotIn("hint:", defs_out)
+
     def test_parallel_verify_and_assumption_audit(self):
         (self.root / "Base.v").write_text("Definition base := 1.\n")
         (self.root / "Left.v").write_text(
