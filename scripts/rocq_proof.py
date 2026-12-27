@@ -27,8 +27,8 @@ from rocq_source import (
 )
 from rocq_diagnostics import (
     Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
-    excerpt, failure_offset, location, marker_text, qualified_names, read_trials,
-    trace, trial_commands,
+    excerpt, failure_offset, location, marker_text, parse_show_goals, qualified_names,
+    read_trials, render_selected_goals, trace, trial_commands,
 )
 
 
@@ -516,6 +516,18 @@ class Project:
                 offset = failure_offset(data, result, output)
                 (self.tree / target).write_bytes(data[:offset])
         output.at = location(data, offset)
+        if self.args.goals:
+            answers = self.query_each(target, ["Show.", *(f"Show {n}." for n in self.args.goals)])
+            parsed_all = parse_show_goals(answers[0])
+            total = len(parsed_all[1]) if parsed_all else 0
+            items = []
+            for index, response in zip(self.args.goals, answers[1:], strict=True):
+                parsed = parse_show_goals(response)
+                if parsed is None:
+                    raise ProofError(f"goal {index} out of range (only {total} focused goal(s))")
+                items.append((index, parsed[0], parsed[1][0]))
+            output.goals = render_selected_goals(total, items)
+            return
         marker = new_marker()
         lines = self.args.commands or ["Show."]
         # A syntax error or timeout aborts rocq repl. Resume only untried
@@ -561,6 +573,8 @@ def arguments() -> argparse.Namespace:
     check.add_argument("--slow", action="store_const", const=5, help="profile phases and the five slowest sentences")
     probe = sub.add_parser("probe", help="inspect a goal or try tactics at a prefix", allow_abbrev=False)
     probe.add_argument("position", metavar="FILE.v[:LINE[:BYTE]|:end]")
+    probe.add_argument("--goal", dest="goals", action="append", type=int, default=[], metavar="N",
+                       help="inspect full hypotheses of focused subgoal N (repeatable)")
     probe.add_argument("--try", dest="tactics", action="append", default=[], metavar="TACTIC")
     probe.add_argument("-e", dest="commands", action="append", default=[], metavar="VERNAC")
 
@@ -590,6 +604,12 @@ def arguments() -> argparse.Namespace:
     args = parser.parse_args()
     if args.mode == "outline":
         return args
+    if args.mode == "probe" and args.goals:
+        if any(n < 1 for n in args.goals):
+            parser.error("--goal must be positive")
+        if args.commands or args.tactics:
+            parser.error("--goal cannot be combined with -e or --try")
+        args.goals = list(dict.fromkeys(args.goals))
     if args.mode == "search":
         if args.limit < 1:
             parser.error("--limit must be positive")

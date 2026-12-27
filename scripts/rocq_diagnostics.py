@@ -42,7 +42,7 @@ def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
     for index, goal in enumerate(conclusions[1:10], 2):
         lines.append(f"subgoal {index}: ⊢ {bounded(goal)}")
     if len(conclusions) > 10:
-        lines.append(f"… {len(conclusions)-10} more (probe with -e 'Show N.')")
+        lines.append(f"… {len(conclusions)-10} more (probe with --goal N)")
     for label, items in (("stack", stack), ("shelf", shelf), ("given up", given_up)):
         if items:
             lines.append(f"{label} ({len(items)}):")
@@ -50,6 +50,16 @@ def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
                 lines.append(f"  ⊢ {bounded(' '.join(item.split()))}")
             if len(items) > 5:
                 lines.append(f"  … {len(items) - 5} more")
+    return "\n".join(lines)
+
+
+def render_selected_goals(total: int, items: Sequence[tuple[int, Sequence[str], str]]) -> str:
+    """Render full hypotheses and conclusions for explicitly selected 1-based subgoals."""
+    lines = [f"{total} focused goal(s)"]
+    for index, hypotheses, conclusion in items:
+        lines.append(f"goal {index}:")
+        lines.extend(f"  {hyp}" for hyp in hypotheses)
+        lines.append(f"  ⊢ {conclusion}")
     return "\n".join(lines)
 
 

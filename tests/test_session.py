@@ -252,3 +252,20 @@ class SessionTest(ProofCLI):
         self.assertIn("checked Example.v (rocq-lsp)", clean)
         self.assertNotIn("Admitted", clean)
         self.assertNotIn("note:", clean)
+
+    def test_lsp_probe_selected_subgoals(self):
+        self.file.write_text(
+            "Lemma branches (n : nat) : (forall x : nat, x = x) /\\ (forall b : bool, b = b) /\\ (forall p : Prop, p -> p).\n"
+            "Proof.\n"
+            "  split; [intro x | split; [intro b | intros p Hp]].\n"
+        )
+        out = self.invoke("probe", "Example.v:end", "--goal", "2", "--goal", "3", "--goal", "2")
+        for part in ("3 focused goal(s)", "goal 2:", "b : bool", "⊢ b = b",
+                     "goal 3:", "p : Prop", "Hp : p", "⊢ p"):
+            self.assertIn(part, out)
+        self.assertNotIn("x : nat", out)
+        self.assertEqual(out.count("goal 2:"), 1)
+        self.assertIn("out of range", self.invoke("probe", "Example.v:end", "--goal", "4", ok=False))
+
+        self.file.write_text("Lemma done : True. exact I. Qed.\n")
+        self.assertIn("no open proof", self.invoke("probe", "Example.v:end", "--goal", "1", ok=False))

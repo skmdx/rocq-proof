@@ -169,6 +169,26 @@ class DiagnosticTests(ProofCLI):
         self.invoke("probe", "Example.v:end", "--try", "", ok=False)
         self.invoke("probe", "Example.v:end", "--try", "split. . exact I", ok=False)
 
+    def test_batch_probe_selected_subgoals_and_validation(self):
+        self.file.write_text(
+            "Lemma branches (n : nat) : (forall x : nat, x = x) /\\ (forall b : bool, b = b) /\\ (forall p : Prop, p -> p).\n"
+            "Proof.\n"
+            "  split; [intro x | split; [intro b | intros p Hp]].\n"
+        )
+        out = self.invoke("probe", "Example.v:end", "--goal", "2", "--goal", "3", "--goal", "2")
+        for part in ("3 focused goal(s)", "goal 2:", "b : bool", "⊢ b = b",
+                     "goal 3:", "p : Prop", "Hp : p", "⊢ p"):
+            self.assertIn(part, out)
+        self.assertNotIn("x : nat", out)
+        self.assertEqual(out.count("goal 2:"), 1)
+        self.invoke("probe", "Example.v:end", "--goal", "4", ok=False)
+        self.invoke("probe", "Example.v:end", "--goal", "0", ok=False)
+        self.invoke("probe", "Example.v:end", "--goal", "2", "--try", "reflexivity", ok=False)
+        self.invoke("probe", "Example.v:end", "--goal", "2", "-e", "Show.", ok=False)
+
+        self.file.write_text("Lemma done : True. exact I. Qed.\n")
+        self.invoke("probe", "Example.v:end", "--goal", "1", ok=False)
+
         self.file.write_text("Lemma open_goal : True.\nProof. Qed.\n")
         plain_out = self.invoke("check", "Example.v", ok=False)
         self.assertIn("1 focused goal(s)", plain_out)

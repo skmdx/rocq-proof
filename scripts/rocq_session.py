@@ -11,13 +11,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 
 import rocq_proof as proof
 from rocq_diagnostics import (
     ProofError, Report, admitted_note, annotate_context_hints, annotate_types, bounded, concise_error,
-    diagnostic_hints, format_pending_proof, render_goals,
+    diagnostic_hints, format_pending_proof, render_goals, render_selected_goals,
 )
 from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors
 from rocq_rpc import Document, deadline, open_document
@@ -234,14 +235,18 @@ def transact(root: Path, request: dict) -> dict:
     return result
 
 
-def lsp_hypotheses(goals: dict | None) -> list[str]:
-    if not goals or not goals["goals"]:
-        return []
+def _goal_hypotheses(goal: dict) -> list[str]:
     hypotheses = []
-    for hyp in goals["goals"][0]["hyps"]:
+    for hyp in goal["hyps"]:
         body = f" := {' '.join(hyp['def'].split())}" if hyp["def"] is not None else ""
         hypotheses.append(f"{', '.join(hyp['names'])}{body} : {' '.join(hyp['ty'].split())}")
     return hypotheses
+
+
+def lsp_hypotheses(goals: dict | None) -> list[str]:
+    if not goals or not goals["goals"]:
+        return []
+    return _goal_hypotheses(goals["goals"][0])
 
 
 def _goal_label(goal: dict) -> str:
@@ -252,7 +257,20 @@ def _goal_label(goal: dict) -> str:
     return ty
 
 
-def focused_goals(goals: dict | None) -> str:
+def focused_goals(goals: dict | None, selected: Sequence[int] = ()) -> str:
+    if selected:
+        if goals is None:
+            raise ProofError("no open proof")
+        focused = goals["goals"]
+        total = len(focused)
+        for index in selected:
+            if index > total:
+                raise ProofError(f"goal {index} out of range (only {total} focused goal(s))")
+        items = [
+            (index, _goal_hypotheses(focused[index - 1]), " ".join(focused[index - 1]["ty"].split()))
+            for index in selected
+        ]
+        return render_selected_goals(total, items)
     if goals is None:
         return "no open proof"
     focused = goals["goals"]
@@ -272,7 +290,7 @@ def run(args: argparse.Namespace) -> None:
                                   "timeout": args.timeout, "jobs": args.jobs,
                                   "settings": settings(), "at": args.at})
     if args.mode == "probe":
-        print(f"{args.file}:{result['at']}: {focused_goals(result['goals'])}")
+        print(f"{args.file}:{result['at']}: {focused_goals(result['goals'], args.goals)}")
         return
     if pending := result["pending_proof"]:
         print(format_pending_proof(str(args.file), pending["at"], pending["name"]), file=sys.stderr)
