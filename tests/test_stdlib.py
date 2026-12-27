@@ -41,9 +41,10 @@ class SearchParsingTest(unittest.TestCase):
 
 class BatchSearchUnitTest(unittest.TestCase):
     def _make_job(self, root: Path, queries: list[list[str]], *, limit: int = 15,
-                  file: Path | None = None, module: str | None = None):
+                  file: Path | None = None, module: str | None = None,
+                  at: str | None = None, maps: list[tuple[str, str, str]] | None = None):
         args = types.SimpleNamespace(
-            root=root, maps=[], file=file, module=module, limit=limit,
+            root=root, maps=maps or [], file=file, module=module, at=at, limit=limit,
             query=[], queries=queries, timeout=30.0, jobs=1, rebuild=False,
         )
         return types.SimpleNamespace(tree=root, coqlib=root / "no-coqlib", args=args)
@@ -177,6 +178,149 @@ class BatchSearchUnitTest(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[1], ["About ssrbool.orbK."])
             self.assertEqual(buf.getvalue().count("Corelib.ssr.ssrbool  ssrbool.orbK"), 2)
+
+    def test_prefix_batch_preparation_single_invocation_and_library_attribution(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            sub = root / "theories" / "Core"
+            sub.mkdir(parents=True)
+            rel = Path("theories/Core/Sub.v")
+            (root / rel).write_text("(* line 1 *)\n(* line 2 *)\nBroken.\n")
+            job = self._make_job(
+                root,
+                [["fact"], ["(Nat.divide _ (fact _))"], ["(_ <= fact _)"]],
+                file=rel, at="3", maps=[("-Q", "theories", "Demo")],
+            )
+            events = []
+            calls = []
+
+            def fake_prefix(target, at):
+                events.append(("prefix", target, at))
+                (root / target).write_bytes(b"(* sliced *)\nShow.\n")
+                return b"(* sliced *)\n"
+
+            def fake_prepare(target):
+                events.append(("prepare", target, (root / target).read_bytes()))
+
+            def fake_query_each(target, commands):
+                events.append(("query", target, (root / target).read_bytes()))
+                calls.append(list(commands))
+                if commands[0] == 'Set Warnings "-all".':
+                    return [
+                        "",
+                        "Expands to: Constant Demo.Core.Sub.local_fact",
+                        "Expands to: Constant Stdlib.Arith.PeanoNat.Nat.divide_refl",
+                        "Expands to: Variable sv",
+                        "H:(n <= fact n)\n\nHypothesis of the goal context.",
+                        "Expands to: Constant Stdlib.Arith.Factorial.fact_le",
+                    ]
+                return [
+                    "",
+                    "Loaded library files:\nCorelib.Init.Nat Stdlib.Arith.PeanoNat Stdlib.Arith.Factorial Demo.Core",
+                    "local_fact: nat -> nat",
+                    "(Nat.divide _ (fact _)) : Prop",
+                    "Nat.divide_refl: forall n, Nat.divide n n\nsv: nat",
+                    "(_ <= fact _) : Prop",
+                    "H: n <= fact n\nfact_le: forall n m, n <= m -> fact n <= fact m",
+                ]
+
+            job.prefix = fake_prefix
+            job.prepare = fake_prepare
+            job.query_each = fake_query_each
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.search(job, [rel])
+
+            # Prefix slices before prepare (with Show.) and restores exact prefix bytes before querying.
+            self.assertEqual(events[0], ("prefix", rel, "3"))
+            self.assertEqual(events[1], ("prepare", rel, b"(* sliced *)\nShow.\n"))
+            self.assertEqual(events[2], ("query", rel, b"(* sliced *)\n"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], [
+                'Set Warnings "-all". Set Printing Width 100000.',
+                "Print Libraries.",
+                'Search "fact".',
+                "Check (Nat.divide _ (fact _)).",
+                "Search (Nat.divide _ (fact _)).",
+                "Check (_ <= fact _).",
+                "Search (_ <= fact _).",
+            ])
+            self.assertEqual(calls[1], [
+                'Set Warnings "-all".',
+                "About local_fact.",
+                "About Nat.divide_refl.",
+                "About sv.",
+                "About H.",
+                "About fact_le.",
+            ])
+            out = buf.getvalue()
+            # Demo.Core.Sub.local_fact attributes to local file even when Demo.Core is loaded.
+            self.assertIn("theories/Core/Sub.v  local_fact : nat -> nat", out)
+            self.assertIn("Stdlib.Arith.PeanoNat  Nat.divide_refl : ", out)
+            self.assertIn("theories/Core/Sub.v  sv : nat", out)
+            self.assertIn("theories/Core/Sub.v  H : n <= fact n", out)
+            self.assertIn("Stdlib.Arith.Factorial  fact_le : ", out)
+
+    def test_prefix_injection_rejected_before_prepare(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            rel = Path("Main.v")
+            (root / rel).write_text("Definition x := 1.\n")
+            job = self._make_job(root, [["fact"], ["nat. Print All"]], file=rel, at="2")
+            called = []
+            job.prefix = lambda *a: called.append("prefix")
+            job.prepare = lambda *a: called.append("prepare")
+            job.query_each = lambda *a: called.append("query")
+            with self.assertRaises(diagnostics.ProofError):
+                stdlib.search(job, [rel])
+            self.assertEqual(called, [])
+
+    def test_prefix_error_isolation_reuses_libraries_and_setup(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            rel = Path("File.v")
+            (root / rel).write_text("From Stdlib Require Import Arith.Factorial.\n")
+            job = self._make_job(root, [["(_ <= fact _)"], ["(1 + true)"], ["fact"]], file=rel, at="2")
+            calls = []
+            job.prefix = lambda target, at: b"From Stdlib Require Import Arith.Factorial.\n"
+            job.prepare = lambda target: None
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                if "Check (1 + true)." in commands:
+                    raise diagnostics.ProofError('Error: The term "true" has type "bool" while it is expected to have type "nat".')
+                if commands[0] == 'Set Warnings "-all".':
+                    return ["", "Expands to: Constant Stdlib.Arith.Factorial.fact_le"]
+                out = []
+                for cmd in commands:
+                    if cmd.startswith("Set Warnings"):
+                        out.append("")
+                    elif cmd == "Print Libraries.":
+                        out.append("Loaded library files:\nStdlib.Arith.Factorial")
+                    elif cmd.startswith("Check "):
+                        out.append("Prop")
+                    else:
+                        out.append("fact_le: forall n m : nat, n <= m -> fact n <= fact m")
+                return out
+
+            job.query_each = fake_query_each
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    stdlib.search(job, [rel])
+            self.assertEqual(ctx.exception.code, 1)
+            # 1 failed batch + 3 isolated retries + 1 deduplicated About call.
+            self.assertEqual(len(calls), 5)
+            # Second succeeding isolated query reuses libraries but still sends setup.
+            self.assertEqual(calls[3], [
+                'Set Warnings "-all". Set Printing Width 100000.',
+                'Search "fact".',
+            ])
+            self.assertEqual(calls[4], ['Set Warnings "-all".', "About fact_le."])
+            out = buf.getvalue()
+            self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", out)
+            self.assertIn('== (1 + true) ==\nError: The term "true" has type "bool"', out)
+            self.assertIn("== fact ==\nStdlib.Arith.Factorial  fact_le : ", out)
 
 
 class StdlibTest(ProofCLI):
@@ -338,6 +482,53 @@ class StdlibTest(ProofCLI):
         self.assertIn("== (1 + true) ==\nError:", isolated)
         self.assertIn('expected to have type "nat"', isolated)
         self.assertIn("== divide_dec ==\nStdlib.ZArith.Znumtheory  Znumtheory.Zdivide_dec", isolated)
+
+    def test_prefix_batch_search_single_rocq_invocation(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            rel = Path("File.v")
+            (tree / rel).write_text(
+                "From Stdlib Require Import Arith.PeanoNat Arith.Factorial.\n"
+                "Lemma fact_div_self (n : nat) : Nat.divide (fact n) (fact n).\n"
+                "Proof. apply Nat.divide_refl. Qed.\n"
+                "\n"
+                "(* line 5 *)\n"
+                "Lemma broken : False.\n"
+                "Proof.\n"
+                "  exact missing.\n"
+                "Qed.\n"
+            )
+            args = types.SimpleNamespace(
+                mode="search", root=tree, maps=[], file=rel, module=None, at="5", limit=5,
+                query=[], queries=[["(Nat.divide _ (fact _))"], ["(_ <= fact _)"]],
+                timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, proof.cache_dir(), args)
+            calls = []
+            orig_query = job.query_each
+
+            def spy_query(target, commands):
+                calls.append(list(commands))
+                return orig_query(target, commands)
+
+            job.query_each = spy_query
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.search(job, [rel])
+            self.assertEqual(calls[0], [
+                'Set Warnings "-all". Set Printing Width 100000.',
+                "Print Libraries.",
+                "Check (Nat.divide _ (fact _)).",
+                "Search (Nat.divide _ (fact _)).",
+                "Check (_ <= fact _).",
+                "Search (_ <= fact _).",
+            ])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][0], 'Set Warnings "-all".')
+            self.assertTrue(all(c.startswith("About ") for c in calls[1][1:]))
+            out = buf.getvalue()
+            self.assertIn("== (Nat.divide _ (fact _)) ==\nFile.v  fact_div_self : ", out)
+            self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", out)
 
 
 class AboutTest(ProofCLI):
