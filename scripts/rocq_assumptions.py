@@ -71,12 +71,69 @@ def assumptions_allowed(response: str, allowed: set[str]) -> bool:
     return names is not None and all(name in allowed for name in names)
 
 
+def normalize_search_name(name: str, lib: str) -> str:
+    """Normalize a Rocq Search result name inside `lib` to `<lib>.<subpath>`."""
+    parts = lib.split(".")
+    for i in range(len(parts)):
+        prefix = ".".join(parts[i:]) + "."
+        if name.startswith(prefix):
+            return f"{lib}.{name[len(prefix):]}"
+    return f"{lib}.{name}"
+
+
+def parse_search_names(section: str, lib: str) -> list[str]:
+    """Extract normalized fully qualified declaration names from `Search _ inside <lib>.`."""
+    names: list[str] = []
+    for block in re.split(r"\n(?=\S)", section.strip()):
+        if not block or block.startswith(('(use "About"', "Warning:", "File ")):
+            continue
+        raw_name, colon, _ = block.partition(":")
+        if not colon:
+            continue
+        raw_name = raw_name.strip()
+        if not raw_name or any(ch.isspace() for ch in raw_name):
+            continue
+        full = normalize_search_name(raw_name, lib)
+        qualified_names([full], "declaration")
+        names.append(full)
+    return list(dict.fromkeys(names))
+
+
+@dataclass(frozen=True)
+class ModuleDeclarationQueries:
+    marker: str
+    modules: tuple[str, ...]
+
+    def commands(self) -> str:
+        qualified_names(list(self.modules), "module")
+        lines = [
+            f"Require {' '.join(self.modules)}.",
+            "Set Printing Width 100000.",
+            'Remove Search Blacklist "Private_" "_subproof" "_subterm".',
+            f"About {self.marker}.",
+        ]
+        for lib in self.modules:
+            lines.extend([f"About {self.marker}Next.", f"Search _ inside {lib}."])
+        return "\n".join(lines) + "\n"
+
+    def parse(self, log: str) -> dict[str, list[str]]:
+        _, sep, after = log.partition(marker_text(self.marker))
+        _, *sections = after.split(marker_text(self.marker + "Next"))
+        if not sep or len(sections) != len(self.modules):
+            raise ProofError("unexpected Search response count for " + ", ".join(self.modules))
+        return {
+            lib: parse_search_names(section, lib)
+            for lib, section in zip(self.modules, sections, strict=True)
+        }
+
+
 @dataclass
 class AssumptionQueries:
     marker: str
     names: list[str]
     allowed: list[str]
     modules: tuple[str, ...] = ()
+    import_modules: bool = True
     used_axioms: list[str] = field(default_factory=list, init=False)
 
     def commands(self, *, locate: Iterable[str] = ()) -> str:
@@ -84,7 +141,9 @@ class AssumptionQueries:
         lines = []
         if self.modules:
             qualified_names(list(self.modules), "module")
-            lines.append(f"Require Import {' '.join(self.modules)}.")
+            req = "Require Import" if self.import_modules else "Require"
+            lines.append(f"{req} {' '.join(self.modules)}.")
+            lines.append("Set Printing Width 100000.")
         lines.append(f"About {self.marker}.")
         # Locate relates kernel names to the spelling used after imports. It
         # also exposes same-named constants shadowed by later target modules.
@@ -106,7 +165,7 @@ class AssumptionQueries:
         canonical: dict[str, str] = {name: name for name in self.allowed}
         candidates: dict[str, set[str]] = {}
         for full, short in re.findall(
-            r"(?m)^Constant (\S+)(?:\s+\(shorter name to refer to it in current context is (\S+)\))?$",
+            r"(?m)^Constant (\S+)(?:\s+\(shorter name to refer to it in current context is\s+(\S+)\))?$",
             locations,
         ):
             if full in self.allowed and short:

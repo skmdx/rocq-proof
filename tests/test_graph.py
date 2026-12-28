@@ -191,6 +191,152 @@ class GraphTest(ProofCLI):
         changed_flags = self.invoke("verify", "--root", str(proj), "--arg", "-w", "--arg", "-all")
         self.assertIn("2 built, 0 cached", changed_flags)
 
+    def test_verify_closed_all_file_dir_constructs_and_cache_hits(self):
+        import importlib
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from proof_cli import TOOL
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+
+        (self.root / "_CoqProject").write_text("-Q theories Demo\n")
+        core = self.root / "theories" / "Core"
+        extra = self.root / "theories" / "Extra"
+        empty = self.root / "theories" / "Empty"
+        for folder in (core, extra, empty):
+            folder.mkdir(parents=True)
+        (core / "Rich.v").write_text(
+            "Definition pub_def := 1.\n"
+            "Local Definition loc_def := 2.\n"
+            "Lemma pub_lem : pub_def = 1. reflexivity. Qed.\n"
+            "Local Lemma loc_lem : loc_def = 2. reflexivity. Qed.\n"
+            "Theorem pub_thm : True. exact I. Qed.\n"
+            "Inductive MyInd : Set := C1 : MyInd | C2 : nat -> MyInd.\n"
+            "Record MyRec := { f1 : nat; f2 : bool }.\n"
+            "Class MyClass (A : Type) := { op : A -> A }.\n"
+            "#[local] Instance loc_inst : MyClass nat := { op := fun x => x }.\n"
+            "Notation \"x +++ y\" := (x + y) (at level 50).\n"
+            "Notation my_abbr := pub_def.\n"
+            "Ltac my_tac := reflexivity.\n"
+            "Definition Private_helper := 3.\n"
+            "Section Sec.\n"
+            "  Variable x : nat.\n"
+            "  Let y := x + 1.\n"
+            "  Local Lemma sec_loc_lem : y = x + 1. reflexivity. Qed.\n"
+            "End Sec.\n"
+            "Module Inner.\n"
+            "  Definition in_def := 4.\n"
+            "  Local Lemma in_loc_lem : in_def = 4. reflexivity. Qed.\n"
+            "End Inner.\n"
+            "Module Type Sig.\n"
+            "  Definition spec : nat := 0.\n"
+            "End Sig.\n"
+        )
+        (core / "Helper.v").write_text(
+            "From Demo.Core Require Import Rich.\n"
+            "Definition helper_val := pub_def + Inner.in_def.\n"
+            "Local Lemma helper_lem : helper_val = 5. reflexivity. Qed.\n"
+        )
+        # Same-basename module in another subdir also checks Search prefix disambiguation.
+        (extra / "Helper.v").write_text(
+            "Definition helper_val := 99.\n"
+            "Theorem other_thm : helper_val = 99. reflexivity. Qed.\n"
+        )
+
+        # Verify --closed-all FILE.v builds and checks all declarations on first run.
+        first = self.invoke("verify", "--closed-all", "theories/Core/Rich.v")
+        self.assertIn("rocq check succeeded (axioms: <none>)", first)
+        self.assertIn("3 built, 0 cached", first)
+        self.assertIn("closed assumptions verified:", first)
+        self.assertIn("declarations (axioms: <none>)", first)
+        first_line = next(line for line in first.splitlines() if "closed assumptions verified:" in line)
+
+        # Cache hit run (0 built, 3 cached, no .glob files) verifies the exact same declaration count.
+        cached_file = self.invoke("verify", "--closed-all", "theories/Core/Rich.v")
+        self.assertIn("0 built, 3 cached", cached_file)
+        self.assertIn(first_line, cached_file)
+
+        # Directly confirm all expected declaration kinds were collected on a cache-hit workspace.
+        args = proof.arguments(["verify", "--root", str(self.root), "--closed-all", "theories/Core/Rich.v"])
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        with tempfile.TemporaryDirectory(dir=self.tmpdir) as ws:
+            tree = Path(ws)
+            staged = proof.stage(args.root, tree, args.maps)
+            job = proof.Project(tree, cache, args)
+            graph = job.dependencies(staged)
+            job.build_graph(graph, audit_assumptions=True)
+            self.assertEqual((job.built, job.reused), (0, 3))
+            self.assertEqual(list(tree.rglob("*.glob")), [])
+            collected = job.all_declarations([Path("theories/Core/Rich.v")])[Path("theories/Core/Rich.v")]
+            for expected in (
+                "Demo.Core.Rich.pub_def",
+                "Demo.Core.Rich.loc_def",
+                "Demo.Core.Rich.pub_lem",
+                "Demo.Core.Rich.loc_lem",
+                "Demo.Core.Rich.pub_thm",
+                "Demo.Core.Rich.MyInd",
+                "Demo.Core.Rich.C1",
+                "Demo.Core.Rich.C2",
+                "Demo.Core.Rich.MyInd_rect",
+                "Demo.Core.Rich.MyRec",
+                "Demo.Core.Rich.Build_MyRec",
+                "Demo.Core.Rich.f1",
+                "Demo.Core.Rich.f2",
+                "Demo.Core.Rich.loc_inst",
+                "Demo.Core.Rich.Private_helper",
+                "Demo.Core.Rich.sec_loc_lem",
+                "Demo.Core.Rich.Inner.in_def",
+                "Demo.Core.Rich.Inner.in_loc_lem",
+            ):
+                self.assertIn(expected, collected)
+            for excluded in ("my_abbr", "my_tac", "Sig.spec"):
+                self.assertFalse(any(excluded in name for name in collected), collected)
+
+        # Verify --closed-all DIR resolves to all verified files under that directory on cache hit.
+        dir_out = self.invoke("verify", "--closed-all", "theories/Core")
+        self.assertIn("0 built, 3 cached", dir_out)
+        self.assertIn("declarations (axioms: <none>)", dir_out)
+        rich_count = int(first_line.split(":")[1].split()[0])
+        dir_line = next(line for line in dir_out.splitlines() if "closed assumptions verified:" in line)
+        dir_count = int(dir_line.split(":")[1].split()[0])
+        self.assertEqual(dir_count, rich_count + 2)
+
+        # Whole-directory --closed-all theories handles same-basename modules (Core/Helper.v and Extra/Helper.v).
+        all_dir = self.invoke("verify", "--closed-all", "theories")
+        self.assertIn("0 built, 3 cached", all_dir)
+        self.assertIn(f"closed assumptions verified: {dir_count + 2} declarations (axioms: <none>)", all_dir)
+
+        # Combining --closed-all DIR with --closed FILE.v verifies both together.
+        combined = self.invoke(
+            "verify", "--closed-all", "theories/Core", "--closed", "theories/Extra/Helper.v",
+        )
+        self.assertIn(f"closed assumptions verified: {dir_count + 1} declarations (axioms: <none>)", combined)
+
+        # Empty directory and out-of-graph targets fail cleanly.
+        self.assertIn(
+            "--closed-all theories/Empty: no .v files in the verified graph",
+            self.invoke("verify", "--closed-all", "theories/Empty", ok=False),
+        )
+        self.assertIn(
+            "--closed-all theories/Extra: no .v files in the verified graph",
+            self.invoke("verify", "theories/Core/Helper.v", "--closed-all", "theories/Extra", ok=False),
+        )
+        self.assertIn(
+            "--closed-all theories/Extra/Helper.v: expected a .v file in the verified graph",
+            self.invoke("verify", "theories/Core/Helper.v", "--closed-all", "theories/Extra/Helper.v", ok=False),
+        )
+
+        # Notation-only file with 0 kernel declarations fails with the expected error.
+        (extra / "NotationsOnly.v").write_text('Notation "x ### y" := (x + y) (at level 50).\n')
+        self.assertIn(
+            "--closed-all theories/Extra/NotationsOnly.v: no declarations found",
+            self.invoke("verify", "theories/Extra/NotationsOnly.v", "--closed-all", "theories/Extra/NotationsOnly.v", ok=False),
+        )
+
 
 class SearchTest(ProofCLI):
     def test_public_api_and_normalized_type_filters(self):

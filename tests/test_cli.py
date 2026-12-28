@@ -78,6 +78,94 @@ class KernelContextTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(q_clean.used_axioms, [])
 
+    def test_module_declaration_queries_normalization_and_source_filtering(self):
+        self.assertEqual(
+            assumptions.normalize_search_name("Mod.pub_def", "Demo.Sub.Mod"),
+            "Demo.Sub.Mod.pub_def",
+        )
+        self.assertEqual(
+            assumptions.normalize_search_name("Sub.Mod.same", "Demo.Sub.Mod"),
+            "Demo.Sub.Mod.same",
+        )
+        self.assertEqual(
+            assumptions.normalize_search_name("Demo.Sub.Mod.full", "Demo.Sub.Mod"),
+            "Demo.Sub.Mod.full",
+        )
+        self.assertEqual(
+            assumptions.normalize_search_name("bare", "Demo.Sub.Mod"),
+            "Demo.Sub.Mod.bare",
+        )
+        self.assertEqual(
+            assumptions.normalize_search_name("Mod.Mod.inner", "Demo.Sub.Mod"),
+            "Demo.Sub.Mod.Mod.inner",
+        )
+        self.assertEqual(assumptions.normalize_search_name("Top.x", "Top"), "Top.x")
+        self.assertEqual(assumptions.normalize_search_name("x", "Top"), "Top.x")
+
+        marker = "RocqProofDeclsMarker"
+        q = assumptions.ModuleDeclarationQueries(marker, ("Demo.A.Mod", "Demo.B.Mod"))
+        log = (
+            "Warning: noisy require warning\n"
+            f"{diagnostics.marker_text(marker)}\n"
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+            "A.Mod.same: nat\n"
+            "Mod.MyInd_rect:\n"
+            "  forall P : Mod.MyInd -> Type, P Mod.C1\n"
+            'File "./Q.v", line 3, characters 0-10:\n'
+            "Warning: ignored warning\n"
+            '(use "About" to see implicit arguments)\n'
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+        )
+        parsed = q.parse(log)
+        self.assertEqual(parsed, {
+            "Demo.A.Mod": ["Demo.A.Mod.same", "Demo.A.Mod.MyInd_rect"],
+            "Demo.B.Mod": [],
+        })
+        with self.assertRaises(assumptions.ProofError):
+            q.parse(f"{diagnostics.marker_text(marker)}\n")
+
+        src_text = (
+            "Local Definition loc_def := 1.\n"
+            "#[local] Lemma loc_lem : True. exact I. Qed.\n"
+            "#[local] Instance loc_inst : C nat := {}.\n"
+            "Notation \"x +++ y\" := (x + y) (at level 50).\n"
+            "Notation abbr := loc_def.\n"
+            "Infix \"@@\" := plus (at level 50).\n"
+            "Ltac my_tac := idtac.\n"
+            "Module Type Sig. Parameter p : nat. Definition d := 1. End Sig.\n"
+            "Module Fun (X : Sig). Definition fd := X.p. End Fun.\n"
+            "Module Sealed : Sig. Local Definition hidden := 1. Definition p := hidden. End Sealed.\n"
+            "Module Inner. Local Definition in_loc := 2. End Inner.\n"
+            "Section S. Variable n : nat. Local Lemma sec_loc : n = n. reflexivity. Qed. End S.\n"
+        )
+        self.assertEqual(
+            source.kernel_declaration_names(src_text, "Demo.Mod"),
+            [
+                "Demo.Mod.loc_def",
+                "Demo.Mod.loc_lem",
+                "Demo.Mod.loc_inst",
+                "Demo.Mod.Inner.in_loc",
+                "Demo.Mod.sec_loc",
+            ],
+        )
+
+        # check --closed-all and --allow-kernel-axiom both force batch mode in use_lsp().
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(proof.shutil, "which", return_value="/usr/bin/rocq-lsp"),
+        ):
+            os.environ.pop("ROCQ_PROOF_NO_LSP", None)
+            base = types.SimpleNamespace(
+                mode="check", closed=[], closed_all=False,
+                allow_axiom=[], allow_kernel_axiom=[], slow=None, rebuild=False,
+            )
+            self.assertTrue(proof.use_lsp(base))
+            self.assertFalse(proof.use_lsp(types.SimpleNamespace(**{**vars(base), "closed_all": True})))
+            self.assertFalse(
+                proof.use_lsp(types.SimpleNamespace(**{**vars(base), "allow_kernel_axiom": ["Dep.ax"]}))
+            )
+
 
 class ProbeCommandsUnitTest(unittest.TestCase):
     def _make_job(self, root: Path, commands: list[str], tactics: list[str] | None = None):
@@ -748,6 +836,114 @@ class RocqProofTest(ProofCLI):
         self.assertIn("no top-level", self.invoke(*args, "--closed", str(self.file), ok=False))
         self.assertIn("qualified", self.invoke(*args, "--closed", "only. Check I", ok=False))
         self.assertIn("qualified", self.invoke(*args, "--allow-axiom", "x. Check I", ok=False))
+        self.assertIn("qualified", self.invoke(*args, "--allow-kernel-axiom", "x. Check I", ok=False))
+
+    def test_check_closed_all_and_allow_kernel_axiom_separation(self):
+        (self.root / "Dep.v").write_text(
+            "Axiom ax_used : True.\n"
+            "Axiom ax_unused : True.\n"
+        )
+        self.file.write_text(
+            "Require Dep.\n"
+            "Definition d_ok : True := Dep.ax_used.\n"
+            "Local Definition loc_d : nat := 1.\n"
+            "Lemma lem_ok : loc_d = 1. reflexivity. Qed.\n"
+            "Local Lemma loc_lem : True. exact Dep.ax_used. Qed.\n"
+            "Inductive Tag := T1 | T2 : nat -> Tag.\n"
+            "Record Box := { bval : nat }.\n"
+            "Notation box_abbr := Box.\n"
+            "Module Sub. Local Definition sub_d := 2. End Sub.\n"
+        )
+        allow = ("--allow-axiom", "Dep.ax_used", "--allow-kernel-axiom", "Dep.ax_unused")
+
+        # check --allow-kernel-axiom alone runs kernel check in batch mode and accepts kernel-only axioms.
+        kernel_only = self.invoke("check", "Example.v", *allow)
+        self.assertIn("rocq check succeeded", kernel_only)
+        self.assertIn("checked Example.v", kernel_only)
+
+        # check --closed-all verifies all declarations (including Local Lemma and Definition)
+        # while allowing Dep.ax_unused only in rocq check.
+        ok_out = self.invoke("check", "Example.v", "--closed-all", *allow)
+        self.assertIn("closed assumptions verified:", ok_out)
+        self.assertIn("declarations (axioms: Dep.ax_used)", ok_out)
+        self.assertNotIn("Dep.ax_unused", ok_out)
+        self.assertIn("rocq check succeeded", ok_out)
+        self.assertIn("checked Example.v", ok_out)
+
+        # Using a kernel-only axiom in a Local Lemma fails check --closed-all.
+        self.file.write_text(
+            "Require Dep.\n"
+            "Definition d_ok : True := Dep.ax_used.\n"
+            "Local Lemma loc_bad : True. exact Dep.ax_unused. Qed.\n"
+        )
+        bad_local = self.invoke("check", "Example.v", "--closed-all", *allow, ok=False)
+        self.assertIn("Example.loc_bad", bad_local)
+        self.assertIn("ax_unused", bad_local)
+        self.assertIn("assumption check failed", bad_local)
+
+        # Using a kernel-only axiom in a Definition also fails check --closed-all.
+        self.file.write_text(
+            "Require Dep.\n"
+            "Definition def_bad : True := Dep.ax_unused.\n"
+        )
+        bad_def = self.invoke("check", "Example.v", "--closed-all", *allow, ok=False)
+        self.assertIn("Example.def_bad", bad_def)
+        self.assertIn("ax_unused", bad_def)
+        self.assertIn("assumption check failed", bad_def)
+
+        # Notation-only / empty file fails check --closed-all clearly.
+        (self.root / "Empty.v").write_text('Notation "x +++ y" := (x + y) (at level 50).\n')
+        empty_err = self.invoke("check", "Empty.v", "--closed-all", ok=False)
+        self.assertIn("--closed-all Empty.v: no declarations found", empty_err)
+
+    def test_verify_allow_kernel_axiom_separation_and_audit_enforcement(self):
+        (self.root / "Dep.v").write_text(
+            "Axiom ax_used : True.\n"
+            "Axiom ax_unused : True.\n"
+        )
+        target = self.root / "Target.v"
+        target.write_text(
+            "Require Dep.\n"
+            "Definition d_used : True := Dep.ax_used.\n"
+            "Local Lemma loc_ok : True. exact Dep.ax_used. Qed.\n"
+            "Theorem main_thm : True. exact d_used. Qed.\n"
+        )
+        allow = ("--allow-axiom", "Dep.ax_used", "--allow-kernel-axiom", "Dep.ax_unused")
+
+        # Scoped verify --closed-all passes when Target uses only ax_used.
+        out = self.invoke("verify", "Target.v", "--closed-all", "Target.v", *allow)
+        kernel_line = next(line for line in out.splitlines() if line.startswith("rocq check succeeded"))
+        self.assertIn("Dep.ax_used", kernel_line)
+        self.assertIn("Dep.ax_unused", kernel_line)
+        self.assertIn("closed assumptions verified: 3 declarations (axioms: Dep.ax_used)", out)
+
+        # Full-project verify STILL rejects local axioms in Dep.v during static audit()
+        # even when listed in --allow-kernel-axiom.
+        audit_err = self.invoke("verify", "--closed-all", "Target.v", *allow, ok=False)
+        self.assertIn("POSTULATE", audit_err)
+        self.assertIn("static audit failed", audit_err)
+
+        # As soon as any declaration in Target.v uses ax_unused, verify --closed-all fails.
+        target.write_text(
+            "Require Dep.\n"
+            "Definition d_used : True := Dep.ax_used.\n"
+            "Local Lemma leaks_kernel_ax : True. exact Dep.ax_unused. Qed.\n"
+            "Theorem main_thm : True. exact d_used. Qed.\n"
+        )
+        fail_all = self.invoke("verify", "Target.v", "--closed-all", "Target.v", *allow, ok=False)
+        self.assertIn("Target.leaks_kernel_ax", fail_all)
+        self.assertIn("ax_unused", fail_all)
+        self.assertIn("assumption check failed", fail_all)
+
+        # Explicit --closed on a theorem using ax_unused also fails (never exempted by --allow-kernel-axiom).
+        target.write_text(
+            "Require Dep.\n"
+            "Theorem bad_thm : True. exact Dep.ax_unused. Qed.\n"
+        )
+        fail_closed = self.invoke("verify", "Target.v", "--closed", "Target.v", *allow, ok=False)
+        self.assertIn("Target.bad_thm", fail_closed)
+        self.assertIn("ax_unused", fail_closed)
+        self.assertIn("assumption check failed", fail_closed)
 
     def test_closed_file_lemma_only_hint(self):
         (self.root / "_CoqProject").write_text("-Q src Demo\n")
@@ -1327,6 +1523,68 @@ class CoqProjectExternalLibCLITest(ProofCLI):
             job.check_kernel([Path("Bad.v")])
         self.assertIn("rocq check rejected unsafe context", str(ctx.exception))
         self.assertIn("Bad.bad", str(ctx.exception))
+
+    def test_closed_all_and_allow_kernel_axiom_under_noinit_indices_matter_external_lib(self):
+        ext = self.root / "ext"
+        _build_noinit_extlib(
+            ext,
+            extra_mod="Axiom ext_used : Unit.\nAxiom ext_unused : Unit.\n",
+        )
+        proj = self.root / "proj"
+        src = proj / "src"
+        src.mkdir(parents=True)
+        (proj / "_CoqProject").write_text(
+            "-Q src Demo\n"
+            "-Q ../ext ExtLib\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+        )
+        target = src / "Target.v"
+        target.write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "Definition d_used : Unit := ext_used.\n"
+            "Local Lemma loc_ok : paths d_used ext_used. exact (idpath ext_used). Qed.\n"
+            "Inductive Box : Type := mkBox : forall _ : Unit, Box.\n"
+            "Record Pair : Type := mkPair { fst_u : Unit; snd_u : Unit }.\n"
+            "Notation my_u := d_used.\n"
+        )
+        allow = (
+            "--allow-axiom", "ExtLib.ExtMod.ext_used",
+            "--allow-kernel-axiom", "ExtLib.ExtMod.ext_unused",
+        )
+
+        # Full-project verify passes audit() (no local axioms), kernel check, and --closed-all under -noinit.
+        first = self.invoke("verify", "--root", str(proj), "--closed-all", "src/Target.v", *allow)
+        kernel_line = next(line for line in first.splitlines() if line.startswith("rocq check succeeded"))
+        self.assertIn("ExtLib.ExtMod.ext_used", kernel_line)
+        self.assertIn("ExtLib.ExtMod.ext_unused", kernel_line)
+        self.assertIn("closed assumptions verified:", first)
+        self.assertIn("declarations (axioms: ExtLib.ExtMod.ext_used)", first)
+        self.assertIn("1 built, 0 cached", first)
+
+        # Cache hit run with directory target under -noinit also succeeds.
+        cached = self.invoke("verify", "--root", str(proj), "--closed-all", "src", *allow)
+        self.assertIn("0 built, 1 cached", cached)
+        self.assertIn("declarations (axioms: ExtLib.ExtMod.ext_used)", cached)
+
+        # check --closed-all also works under -noinit -indices-matter with external axioms split.
+        chk = self.invoke("check", str(target), "--closed-all", *allow)
+        self.assertIn("declarations (axioms: ExtLib.ExtMod.ext_used)", chk)
+        self.assertIn("rocq check succeeded", chk)
+        self.assertIn("checked src/Target.v", chk)
+
+        # Referencing ext_unused fails both verify --closed-all and check --closed-all.
+        target.write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "Definition d_used : Unit := ext_used.\n"
+            "Local Definition leak : Unit := ext_unused.\n"
+        )
+        v_fail = self.invoke("verify", "--root", str(proj), "--closed-all", "src", *allow, ok=False)
+        self.assertIn("Demo.Target.leak", v_fail)
+        self.assertIn("ext_unused", v_fail)
+        c_fail = self.invoke("check", str(target), "--closed-all", *allow, ok=False)
+        self.assertIn("Demo.Target.leak", c_fail)
+        self.assertIn("ext_unused", c_fail)
 
 
 if __name__ == "__main__":
