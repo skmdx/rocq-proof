@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 
 IDENTIFIER = r"[^\W\d][\w']*"
-TYPE_TOKEN_RE = re.compile(r"[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
+TYPE_TOKEN_RE = re.compile(r"\?[\w']+|[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
 UNABLE_TO_APPLY_RE = re.compile(
     r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
 )
@@ -32,6 +32,10 @@ _ALPHA_TOKEN_RE = re.compile(
 )
 _BARE_IDENT_RE = re.compile(rf"^{IDENTIFIER}$")
 _BINDER_TERMINATORS = {"forall": ",", "exists": ",", "fun": "=>"}
+_HEADER_TERMINATORS = {**_BINDER_TERMINATORS, "let": ":=", "fix": ":=", "cofix": ":="}
+_TOP_LEVEL_SCAN_RE = re.compile(
+    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|:{{2,}}=?|:=|:>|<:|=>|[,;:()\[\]{{}}]'
+)
 _CLOSE_FOR = {"(": ")", "[": "]", "{": "}"}
 _NON_BINDER_KEYWORDS = frozenset({
     "forall", "fun", "exists", "let", "in", "match", "with", "end",
@@ -56,11 +60,32 @@ def bounded(text: str) -> str:
     return text
 
 
+def _compact_span(text: str, limit: int, head: int, tail: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:head].rstrip()} … {text[-tail:].lstrip()}"
+
+
+def _compact_hypothesis(hyp: str) -> str:
+    """Keep focused-goal hypotheses bounded without dropping names or types."""
+    match = ENV_BINDING_RE.match(hyp)
+    if match and match[2] == ":=" and (parts := _split_let_rhs(match[3])) is not None:
+        body, typ = parts
+        if len(body) <= 200 and len(typ) <= 400:
+            return hyp
+        return (
+            f"{hyp[:match.end(1)]} := "
+            f"{_compact_span(body, 200, 80, 40)} : "
+            f"{_compact_span(typ, 400, 160, 160)}"
+        )
+    return _compact_span(hyp, 600, 260, 260)
+
+
 def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
                  shelf: Sequence[str] = (), stack: Sequence[str] = (), given_up: Sequence[str] = ()) -> str:
     lines = [f"{len(conclusions)} focused goal(s)"]
     if conclusions:
-        lines.extend(f"  {hyp}" for hyp in hypotheses)
+        lines.extend(f"  {_compact_hypothesis(hyp)}" for hyp in hypotheses)
         lines.append(f"  ⊢ {conclusions[0]}")
     for index, goal in enumerate(conclusions[1:10], 2):
         lines.append(f"subgoal {index}: ⊢ {bounded(goal)}")
@@ -222,20 +247,54 @@ def _top_level_index(text: str, target: str, start: int = 0) -> int | None:
     return None
 
 
+def _top_level_scan(text: str) -> tuple[bool, int | None, bool]:
+    """Scan `text` at ()[]{} depth 0 for balance, last `:` outside binder headers, and pair `,`/`;`."""
+    stack: list[str] = []
+    balanced = True
+    header_stops: list[str] = []
+    last_colon: int | None = None
+    has_pair_sep = False
+    for match in _TOP_LEVEL_SCAN_RE.finditer(text):
+        tok = match[0]
+        if tok in _CLOSE_FOR:
+            stack.append(_CLOSE_FOR[tok])
+        elif tok in (")", "]", "}"):
+            if stack and stack[-1] == tok:
+                stack.pop()
+            else:
+                balanced = False
+        elif not stack:
+            if header_stops and tok == header_stops[-1]:
+                header_stops.pop()
+            elif tok in _HEADER_TERMINATORS:
+                stop = _HEADER_TERMINATORS[tok]
+                if not (tok in ("fix", "cofix") and header_stops and header_stops[-1] == ":="):
+                    header_stops.append(stop)
+            elif not header_stops:
+                if tok == ":":
+                    last_colon = match.start()
+                elif tok in (",", ";"):
+                    has_pair_sep = True
+    return balanced and not stack, last_colon, has_pair_sep
+
+
+def _split_let_rhs(rhs: str) -> tuple[str, str] | None:
+    """Split a `:=` binding RHS `<body> : <type>` at the last top-level `:`."""
+    _, colon, _ = _top_level_scan(rhs)
+    if colon is None:
+        return None
+    body, typ = rhs[:colon].strip(), rhs[colon + 1:].strip()
+    return (body, typ) if body and typ else None
+
+
 def _strip_outer_parens(text: str) -> str:
     text = text.strip()
     while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        for i, ch in enumerate(text):
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-                if depth == 0 and i < len(text) - 1:
-                    return text
-        if depth != 0:
+        inner = text[1:-1]
+        balanced, _, has_pair_sep = _top_level_scan(inner)
+        if not balanced or has_pair_sep or not inner.strip():
             return text
-        text = text[1:-1].strip()
+        text = inner.strip()
     return text
 
 
@@ -519,11 +578,18 @@ def _parse_binding(text: str) -> _Binding | None:
     match = ENV_BINDING_RE.match(text)
     if not match:
         return None
-    rhs_norm = _alpha_canonicalize(match[3])
+    op, rhs = match[2], match[3]
+    if op == ":=" and (parts := _split_let_rhs(rhs)) is not None:
+        val, typ = parts
+        val_norm = _alpha_canonicalize(_strip_outer_parens(val))
+        typ_norm = _alpha_canonicalize(typ)
+        rhs_norm = f"{val_norm} : {typ_norm}" if val_norm and typ_norm else ""
+    else:
+        rhs_norm = _alpha_canonicalize(rhs)
     if not rhs_norm:
         return None
     names = [part.strip() for part in match[1].split(",")]
-    return _Binding(names, match[2], match[3], f"{match[2]} {rhs_norm}")
+    return _Binding(names, op, rhs, f"{op} {rhs_norm}")
 
 
 def _parse_env_block(
@@ -780,7 +846,8 @@ class Report:
         try:
             yield
         except RocqTimeout:
-            self.timeout_phase = name
+            if self.timeout_phase is None:
+                self.timeout_phase = name
             raise
         finally:
             if self.profile is not None:
@@ -991,7 +1058,10 @@ def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, ti
     body, end, tail = text.partition(marker_text(marker + "End"))
     prefix, *blocks = body.split(marker_text(marker + "Step"))
     if not blocks or (end and failed):
-        raise ProofError((tail or text).strip() or "trial batch failed before the first tactic")
+        raw = (tail or text).strip()
+        raise ProofError(
+            clean_command_error(raw, marker) if raw else "trial batch failed before the first tactic"
+        )
     if not failed and (not end or len(blocks) != len(steps)):
         raise ProofError("incomplete trial output")
     output, sep, baseline = prefix.partition(marker_text(marker + "Evars"))

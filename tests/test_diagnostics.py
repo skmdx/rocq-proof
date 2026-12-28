@@ -1320,3 +1320,184 @@ class DiagnosticHelperTests(unittest.TestCase):
         d_nested = {"message": 'Unable to unify "F (nat -> bool)" with "F (list bool)".'}
         diag.annotate_types(d_nested)
         self.assertEqual(d_nested.get("type_diff"), "nat -> bool ↔ list bool")
+
+    def test_report_phase_preserves_first_timeout_phase(self):
+        report = diag.Report(mode="check", file="A.v", profile={})
+        with self.assertRaises(diag.RocqTimeout):
+            with report.phase("compile"):
+                raise diag.RocqTimeout("compile timed out")
+        self.assertEqual(report.timeout_phase, "compile")
+
+        with self.assertRaises(diag.RocqTimeout):
+            with report.phase("explain"):
+                raise diag.RocqTimeout("explain timed out")
+        self.assertEqual(report.timeout_phase, "compile")
+        self.assertIn("compile", report.profile)
+        self.assertIn("explain", report.profile)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            report.emit()
+        self.assertIn("timeout during compile", stderr.getvalue())
+        self.assertNotIn("timeout during explain", stderr.getvalue())
+
+        fresh = diag.Report(mode="probe", file="A.v")
+        with self.assertRaises(diag.RocqTimeout):
+            with fresh.phase("explain"):
+                raise diag.RocqTimeout("explain timed out")
+        self.assertEqual(fresh.timeout_phase, "explain")
+
+    def test_render_goals_compacts_oversized_hypotheses_only(self):
+        big_body = "{| " + "; ".join(f"f{i} := {i}" for i in range(150)) + " |}"
+        self.assertGreater(len(big_body), 200)
+        let_hyp = f"r := {big_body} : MyRec"
+        big_concl = "P " + "x " * 400 + "= true"
+        rendered = diag.render_goals([let_hyp], [big_concl])
+        expected_body = f"{big_body[:80].rstrip()} … {big_body[-40:].lstrip()}"
+        self.assertEqual(
+            rendered,
+            f"1 focused goal(s)\n  r := {expected_body} : MyRec\n  ⊢ {big_concl}",
+        )
+
+        # `forall` binder `:` inside the type does not hijack the `val : typ` split.
+        forall_let = f"f := {big_body} : forall x : nat, P x"
+        self.assertEqual(
+            diag.render_goals([forall_let], ["True"]),
+            f"1 focused goal(s)\n  f := {expected_body} : forall x : nat, P x\n  ⊢ True",
+        )
+
+        # Oversized type on a `:=` hypothesis is compacted while short body stays verbatim.
+        big_type = " -> ".join(f"T{i}" for i in range(100))
+        self.assertGreater(len(big_type), 400)
+        big_type_hyp = f"g := short_val : {big_type}"
+        rendered_big_type = diag.render_goals([big_type_hyp], ["True"])
+        self.assertIn("  g := short_val : ", rendered_big_type)
+        self.assertIn(" … ", rendered_big_type)
+        self.assertLess(len(rendered_big_type), len(big_type_hyp))
+
+        # Non-`:=` hypotheses exceeding 600 chars compact to head 260 + ` … ` + tail 260.
+        big_plain = "H : " + " -> ".join(f"P{i}" for i in range(150))
+        self.assertGreater(len(big_plain), 600)
+        self.assertEqual(
+            diag.render_goals([big_plain], ["True"]),
+            f"1 focused goal(s)\n  {big_plain[:260].rstrip()} … {big_plain[-260:].lstrip()}\n  ⊢ True",
+        )
+
+        # Ordinary hypotheses (including boundary lengths and `:=` inside a `:` type) stay verbatim.
+        boundary_let = f"b := {'a' * 200} : {'T' * 400}"
+        boundary_plain = "H : " + "b" * 596
+        let_in_type = "Hlet : let r := {| a := " + "x" * 250 + " |} in r = r"
+        self.assertEqual(len(boundary_plain), 600)
+        self.assertEqual(
+            diag.render_goals([boundary_let, boundary_plain, let_in_type], ["True"]),
+            f"1 focused goal(s)\n  {boundary_let}\n  {boundary_plain}\n  {let_in_type}\n  ⊢ True",
+        )
+
+        # Explicit `render_selected_goals` keeps unabridged bodies.
+        selected = diag.render_selected_goals(1, [(1, [let_hyp, big_plain], "True")])
+        self.assertIn(f"  {let_hyp}\n", selected)
+        self.assertIn(f"  {big_plain}\n", selected)
+
+        # Report.emit dedups raw hypotheses before compacting them for goal rendering.
+        show_out = f"1 goal\n\n  {let_hyp}\n============================\n  True"
+        report = diag.Report(
+            mode="check",
+            file="A.v",
+            diagnostics=[{"severity": "error", "message": f"In environment\n{let_hyp}\nError body."}],
+            goals=show_out,
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            report.emit()
+        self.assertEqual(stderr.getvalue().strip(), "Error body.")
+        self.assertIn(f"  r := {expected_body} : MyRec", stdout.getvalue())
+        self.assertNotIn(big_body, stdout.getvalue())
+
+    def test_type_difference_treats_evars_as_single_token(self):
+        self.assertEqual(
+            diag.type_difference(
+                "run ?q (run f s) = run ?q (run f s)",
+                "run ?q (run f s) = run ?p s",
+            ),
+            "?q (run f s) → ?p s",
+        )
+        self.assertEqual(diag.type_difference("f ?x", "f ?y"), "?x → ?y")
+        self.assertEqual(diag.type_difference("f ?x' 0", "f ?y' 0"), "?x' → ?y'")
+        self.assertEqual(diag.type_difference("g (?x0 + 1)", "g (?x1 + 1)"), "?x0 → ?x1")
+        d = {"message": 'Unable to unify "run ?q (run f s)" with "run ?p s".'}
+        diag.annotate_types(d)
+        self.assertEqual(d.get("type_diff"), "?q (run f s) ↔ ?p s")
+
+    def test_dedup_environment_normalizes_let_value_outer_parens(self):
+        goal_hyp = "h := (a.1; leq_pred' (leq_trans p b.2)) : Ord n : Ord n"
+        err_paren = "h := ((a.1; leq_pred' (leq_trans p b.2)) : Ord n) : Ord n"
+        self.assertEqual(
+            diag.dedup_environment(f"In environment\n{err_paren}\nError body.", [goal_hyp]),
+            "Error body.",
+        )
+        self.assertEqual(
+            diag.dedup_environment(f"In environment\n{goal_hyp}\nError body.", [err_paren]),
+            "Error body.",
+        )
+        self.assertEqual(
+            diag.dedup_environment(
+                "In environment\nk := ((x + 1)) : nat\nError body.",
+                ["k := x + 1 : nat"],
+            ),
+            "Error body.",
+        )
+        self.assertEqual(
+            diag.dedup_environment(
+                "In environment\nHfun := (fun (x0 : nat) => f x0) : forall y : nat, P x y\nError body.",
+                ["Hfun := fun (x : nat) => f x : forall z : nat, P x z"],
+            ),
+            "Error body.",
+        )
+
+        # Distinct values, distinct types, non-`:=` bindings, and binder/free pairs stay distinct.
+        non_matches = [
+            ("h := ((a.1; leq_pred' (leq_trans q b.2)) : Ord n) : Ord n", [goal_hyp]),
+            ("h := ((a.1; leq_pred' (leq_trans p b.2)) : Ord n) : Ord m", [goal_hyp]),
+            ("H : (x = y)", ["H : x = y"]),
+            (
+                "Hpair := (fun y : nat => y, y) : (nat -> nat) * nat",
+                ["Hpair := (fun x : nat => x, x) : (nat -> nat) * nat"],
+            ),
+        ]
+        for binding, hyps in non_matches:
+            with self.subTest(binding=binding):
+                msg = f"In environment\n{binding}\nError body."
+                self.assertEqual(diag.dedup_environment(msg, hyps), msg)
+
+    def test_read_trials_cleans_pre_trial_and_post_end_failures(self):
+        marker = "RocqProofDeadBeef0123"
+        steps = [diag.Trial("reflexivity", "reflexivity")]
+        pre_trial_err = (
+            f"{diag.marker_text(marker + 'Evars')}\n"
+            f'File "./{marker}.v", line 5, characters 0-18:\n'
+            "Error: This command requires an open proof.\n"
+        )
+        with self.assertRaises(diag.ProofError) as ctx:
+            diag.read_trials(pre_trial_err, steps, marker, failed=True, timeout=False)
+        self.assertEqual(str(ctx.exception), "Error: This command requires an open proof.")
+        self.assertIn("This command requires an open proof", str(ctx.exception))
+        self.assertNotIn(marker, str(ctx.exception))
+        self.assertNotIn('File "./', str(ctx.exception))
+
+        post_end_err = (
+            f"{diag.marker_text(marker + 'Evars')}\nNo existential variables.\n"
+            f"{diag.marker_text(marker + 'Step')}\n"
+            f"{diag.marker_text(marker + 'Goals')}\nNo more goals.\n"
+            f"{diag.marker_text(marker + 'Evars')}\nNo existential variables.\n"
+            f"{diag.marker_text(marker + 'End')}\n"
+            f'File "./{marker}.v", line 19, characters 0-5:\n'
+            "Error: Unexpected trailing command failure.\n"
+        )
+        with self.assertRaises(diag.ProofError) as ctx:
+            diag.read_trials(post_end_err, steps, marker, failed=True, timeout=False)
+        self.assertEqual(str(ctx.exception), "Error: Unexpected trailing command failure.")
+        self.assertNotIn(marker, str(ctx.exception))
+
+        with self.assertRaises(diag.ProofError) as ctx:
+            diag.read_trials("   ", steps, marker, failed=True, timeout=False)
+        self.assertEqual(str(ctx.exception), "trial batch failed before the first tactic")
