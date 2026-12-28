@@ -21,10 +21,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
+from rocq_assumptions import (
+    AssumptionQueries, ModuleDeclarationQueries, parse_kernel_context, require_safe_context,
+)
 from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
-    lemma_names, library_name, parse_trial, probe_offset,
+    kernel_declaration_names, lemma_names, library_name, parse_trial, probe_offset,
     selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
@@ -227,6 +229,13 @@ def cache_dir() -> Path:
 def object_digest(obj: Path) -> bytes:
     with obj.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _closure_summary(count: int, used_axioms: list[str], *, all_declarations: bool) -> str:
+    noun = "declaration" if all_declarations else "theorem"
+    plural = "" if count == 1 else "s"
+    axioms = ", ".join(used_axioms) or "<none>"
+    return f"closed assumptions verified: {count} {noun}{plural} (axioms: {axioms})"
 
 
 def new_marker() -> str:
@@ -530,11 +539,49 @@ class Project:
         vos = [str(p.with_suffix(".vo")) for p in sources]
         result = self.run("check", "-silent", "-o", *self.kernel_flags, *vos)
         context = parse_kernel_context(result.stdout)
-        require_safe_context(context, self.args.allow_axiom)
+        allowed = [*self.args.allow_axiom, *getattr(self.args, "allow_kernel_axiom", ())]
+        require_safe_context(context, allowed)
         if output is not None:
             output.kernel = True
         else:
             print(f"rocq check succeeded (axioms: {', '.join(context['axioms']) or '<none>'})")
+
+    def all_declarations(self, sources: list[Path]) -> dict[Path, list[str]]:
+        """Collect all kernel declarations for compiled `.v` files without `.glob`."""
+        ordered = list(dict.fromkeys(sources))
+        libs = [library_name(src, self.args.maps) for src in ordered]
+        query_spec = ModuleDeclarationQueries(new_marker(), tuple(libs))
+        query = Path(f"{query_spec.marker}Decls.v")
+        (self.tree / query).write_text(query_spec.commands(), encoding="utf-8")
+        result = self.run("c", "-q", *self.compile_flags, str(query), label="declaration queries")
+        searched = query_spec.parse(result.stdout)
+        collected: dict[Path, list[str]] = {}
+        for src, lib in zip(ordered, libs, strict=True):
+            text = (self.tree / src).read_text(encoding="utf-8")
+            merged = list(dict.fromkeys([*searched[lib], *kernel_declaration_names(text, lib)]))
+            if not merged:
+                raise ProofError(f"--closed-all {src}: no declarations found")
+            collected[src] = merged
+        return collected
+
+    def _run_assumption_queries(
+        self,
+        names: list[str],
+        modules: tuple[str, ...],
+        *,
+        locate: Iterable[str] = (),
+        import_modules: bool = True,
+    ) -> tuple[list[str], list[str]]:
+        """Run Print Assumptions against compiled `.vo` modules using only `--allow-axiom`."""
+        queries = AssumptionQueries(
+            new_marker(), names, self.args.allow_axiom, modules, import_modules=import_modules,
+        )
+        query = Path(f"{queries.marker}Queries.v")
+        (self.tree / query).write_text(queries.commands(locate=locate), encoding="utf-8")
+        result = self.run("c", "-q", *self.compile_flags, str(query),
+                          allow_failure=True, label="assumption queries")
+        _, failures = queries.parse(result.stdout, failed=bool(result.returncode))
+        return queries.used_axioms, failures
 
     def verify_closed(self, targets: list[Path], graph: dict[Path, list[Path]]) -> None:
         names = self.args.closed.copy()
@@ -558,24 +605,41 @@ class Project:
                 raise ProofError(message)
             names.extend(found)
             imports.append(src)
+        closed_all_sources: list[Path] = []
+        for src in self.args.closed_all_files:
+            if src not in graph:
+                raise ProofError(f"--closed-all {src}: expected a .v file in the verified graph")
+            closed_all_sources.append(src)
+        for directory in self.args.closed_all_dirs:
+            matched = [src for src in graph if src.is_relative_to(directory)]
+            if not matched:
+                raise ProofError(f"--closed-all {directory}: no .v files in the verified graph")
+            closed_all_sources.extend(matched)
+        closed_all_sources = list(dict.fromkeys(closed_all_sources))
+        if closed_all_sources:
+            per_file = self.all_declarations(closed_all_sources)
+            for src in closed_all_sources:
+                names.extend(per_file[src])
+            imports.extend(closed_all_sources)
         names = list(dict.fromkeys(names))
         modules = tuple(library_name(src, self.args.maps) for src in dict.fromkeys(imports))
-        queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom, modules)
-        query = Path(f"{queries.marker}Queries.v")
-        (self.tree / query).write_text(queries.commands(locate=self.args.closed), encoding="utf-8")
-        result = self.run("c", "-q", *self.compile_flags, str(query),
-                          allow_failure=True, label="assumption queries")
-        _, failures = queries.parse(result.stdout, failed=bool(result.returncode))
+        used_axioms, failures = self._run_assumption_queries(
+            names, modules, locate=self.args.closed, import_modules=bool(self.args.closed),
+        )
         if failures:
             raise ProofError("assumption check failed\n" + "\n".join(failures))
-        axioms = ", ".join(queries.used_axioms) or "<none>"
-        print(f"closed assumptions verified: {len(names)} theorem{'s' if len(names) != 1 else ''} (axioms: {axioms})")
+        print(_closure_summary(len(names), used_axioms, all_declarations=bool(closed_all_sources)))
 
     def verify(self, targets: list[Path], *, full: bool) -> None:
         start = time.monotonic()
         graph = self.dependencies(targets)
         timings = self.build_graph(graph, audit_assumptions=True)
-        closure = self.args.closed or self.args.closed_files
+        closure = (
+            self.args.closed
+            or self.args.closed_files
+            or self.args.closed_all_files
+            or self.args.closed_all_dirs
+        )
         if full or closure:
             self.check_kernel(graph)
         if closure:
@@ -638,7 +702,8 @@ class Project:
         return [response.strip() for response in responses]
 
     def check(self, target: Path, data: bytes, staged: list[Path], output: Report) -> None:
-        names = self.args.closed
+        closed_all = bool(getattr(self.args, "closed_all", False))
+        names = [] if closed_all else self.args.closed
         queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom)
         if names:
             # Only the throwaway copy receives these commands. Keep their output
@@ -688,10 +753,27 @@ class Project:
             output.closed = names
         if "Warning:" in log or "Axioms:" in log:
             output.diagnostics.append(dict(severity="warning" if "Warning:" in log else "info", message=log))
-        if names or self.args.allow_axiom:
+        kernel_axioms = getattr(self.args, "allow_kernel_axiom", ())
+        if self.args.closed or closed_all or self.args.allow_axiom or kernel_axioms:
             with output.phase("kernel"):
                 self.check_kernel([target], output)
-        if not names:
+        if closed_all:
+            with output.phase("assumptions"):
+                all_names = list(dict.fromkeys([
+                    *self.args.closed,
+                    *self.all_declarations([target])[target],
+                ]))
+                lib = library_name(target, self.args.maps)
+                used_axioms, failures = self._run_assumption_queries(
+                    all_names, (lib,), locate=self.args.closed, import_modules=bool(self.args.closed),
+                )
+            if failures:
+                output.diagnostics.append(dict(severity="error", message="\n".join(failures)))
+                raise ProofError("assumption check failed")
+            if self.args.closed:
+                output.closed = self.args.closed
+            output.output = _closure_summary(len(all_names), used_axioms, all_declarations=True)
+        if not (self.args.closed or closed_all):
             output.admitted = count_admitted(data)
 
     def _probe_commands(self, target: Path, output: Report) -> None:
@@ -910,6 +992,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
     check = sub.add_parser("check", help="check a file and explain its first error", allow_abbrev=False)
     check.add_argument("file", type=Path, metavar="FILE.v")
+    check.add_argument("--closed-all", action="store_true",
+                       help="check kernel safety and assumptions of all declarations in the file")
     check.add_argument("--slow", action="store_const", const=5, help="profile phases and the five slowest sentences")
     probe = sub.add_parser("probe", help="inspect a goal or try tactics at a prefix", allow_abbrev=False)
     probe.add_argument("position", metavar="FILE.v[:LINE[:BYTE]|:end]")
@@ -920,6 +1004,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
     verify = sub.add_parser("verify", help="audit and verify a project or build selected modules", allow_abbrev=False)
     verify.add_argument("files", type=Path, nargs="*", metavar="DIR|FILE.v")
+    verify.add_argument("--closed-all", action="extend", nargs="+", default=[], type=Path,
+                        metavar="FILE.v|DIR",
+                        help="check kernel safety and assumptions of all declarations in files or directories")
     verify.add_argument("--dependents", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",
                         help="build these files and their transitive consumers")
     verify.add_argument("--entry", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",
@@ -936,6 +1023,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                          help="check kernel safety and assumptions")
         cmd.add_argument("--allow-axiom", action="extend", nargs="+", default=[], metavar="NAME",
                          help="allow these fully qualified axioms")
+        cmd.add_argument("--allow-kernel-axiom", action="extend", nargs="+", default=[], metavar="NAME",
+                         help="allow these fully qualified axioms in rocq check only")
         cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
     for cmd in (outline, about, search, check, probe, verify):
@@ -975,6 +1064,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     if args.mode in ("check", "verify"):
         qualified_names(args.closed)
         qualified_names(args.allow_axiom, "axiom")
+        qualified_names(args.allow_kernel_axiom, "axiom")
     if args.mode == "stop":
         args.root = project_root(args.root)
         return args
@@ -1015,6 +1105,18 @@ def source_path(file: Path, root: Path) -> Path:
     return project_path(path.relative_to(root))
 
 
+def closed_all_path(target: Path, root: Path) -> tuple[bool, Path]:
+    path = target.resolve()
+    if not path.is_relative_to(root):
+        raise ProofError(f"expected an existing .v file or directory under {root}: {target}")
+    if path.is_dir():
+        rel = path.relative_to(root)
+        return True, Path(".") if rel == Path(".") else project_path(rel)
+    if path.is_file() and path.suffix == ".v":
+        return False, project_path(path.relative_to(root))
+    raise ProofError(f"expected an existing .v file or directory under {root}: {target}")
+
+
 def normalize_paths(args: argparse.Namespace) -> None:
     override = getattr(args, "root", None)
     cli_maps = getattr(args, "cli_maps", ())
@@ -1024,12 +1126,20 @@ def normalize_paths(args: argparse.Namespace) -> None:
         directory = None
         if len(args.files) == 1 and args.files[0].is_dir():
             directory = args.files.pop()
-        paths = args.files + args.dependents + args.entry + args.closed_files
-        anchor = directory or (paths[0].resolve().parent if paths else None)
+        paths = args.files + args.dependents + args.entry + args.closed_files + args.closed_all
+        anchor = directory or (
+            (paths[0].resolve() if paths[0].is_dir() else paths[0].resolve().parent)
+            if paths else None
+        )
         args.root = project_root(override, anchor, cli_maps)
         base = args.root if override else directory or Path.cwd()
         for group in (args.files, args.dependents, args.entry, args.closed_files):
             group[:] = [source_path(base / f, args.root) for f in group]
+        args.closed_all_files = []
+        args.closed_all_dirs = []
+        for item in args.closed_all:
+            is_dir, rel = closed_all_path(base / item, args.root)
+            (args.closed_all_dirs if is_dir else args.closed_all_files).append(rel)
         if (args.files or args.dependents) and (args.static or args.entry or args.no_section_vars is not None):
             raise ProofError("--static, --entry and --no-section-vars require full-project verification")
     else:
@@ -1071,7 +1181,14 @@ def normalize_paths(args: argparse.Namespace) -> None:
 
 def use_lsp(args: argparse.Namespace) -> bool:
     if args.mode == "check":
-        batch = args.closed or args.allow_axiom or args.slow or args.rebuild
+        batch = (
+            args.closed
+            or args.closed_all
+            or args.allow_axiom
+            or args.allow_kernel_axiom
+            or args.slow
+            or args.rebuild
+        )
     elif args.mode == "probe":
         batch = args.commands or args.tactics
     else:

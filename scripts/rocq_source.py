@@ -73,7 +73,9 @@ SENTENCE_END = re.compile(r"\.(?=\s|$)")
 PROOF_START = re.compile(r"\s*Proof(?:\s+(?:using|with)\b|\s*\.)")
 PROOF_END = re.compile(r"\s*(?:Qed|Defined|Admitted|Abort|Save)\b")
 LOCAL = re.compile(r"\bLocal\b|#\[[^\]]*\blocal\b")
+SEALED_MODULE_RE = re.compile(r"(?<!<):(?!=)")
 INTERFACES = {"Notation", "Infix", "Inductive", "CoInductive", "Variant", "Record", "Structure", "Class"}
+NON_KERNEL_KINDS = frozenset(("Notation", "Infix", "Ltac", "Module", "Module Type"))
 
 
 def library_name(src: Path, maps: list[tuple[str, str, str]]) -> str:
@@ -101,7 +103,19 @@ def signature_end(statement: str) -> int:
     return len(statement)
 
 
-def declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
+def _module_scope(kind: str, tail: str, local: bool) -> str:
+    if local:
+        return "Local"
+    if kind != "Module":
+        return kind
+    if "(" in tail:
+        return "Functor"
+    if SEALED_MODULE_RE.search(tail):
+        return "Sealed"
+    return "Module"
+
+
+def _scan_declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
     """Match on masked text, restoring quoted notation only after finding boundaries."""
     text = strip_comments_and_strings(source)
     scopes: list[tuple[str, str]] = []
@@ -129,14 +143,16 @@ def declarations(source: str, library: str, name: re.Pattern | None = None, *, p
             continue
         start = match.start("kind")
         statement = text[start:end.start()]
-        local = public and LOCAL.search(text, match.start(), start)
+        local = bool(public and LOCAL.search(text, match.start(), start))
         if kind.startswith("Module"):
             if ":=" not in statement:
-                scopes.append(("Local" if local else kind, identifier))
+                tail = text[match.end("name"):end.start()]
+                scopes.append((_module_scope(kind, tail, local), identifier))
             continue
-        top_level = all(scope == "Module" for scope, _ in scopes)
+        top_level = all(scope in ("Module", "Sealed") for scope, _ in scopes)
         if public and (not top_level or local):
             continue
+        kernel_accessible = all(scope in ("Module", "Section") for scope, _ in scopes)
         if identifier.startswith('"'):
             identifier = source[match.start("name"):match.end("name")].strip('"')
         if name and not name.search(identifier):
@@ -149,7 +165,15 @@ def declarations(source: str, library: str, name: re.Pattern | None = None, *, p
             statement = statement[:signature_end(statement)]
         if '"' in statement:
             statement = re.sub(r'"[^"]*"', lambda m: source[start + m.start():start + m.end()], statement)
-        yield kind, qualified, top_level, start, " ".join(statement.split())
+        yield kind, qualified, top_level, kernel_accessible, start, " ".join(statement.split())
+
+
+def declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
+    """Match on masked text, restoring quoted notation only after finding boundaries."""
+    for kind, qualified, top_level, _, start, statement in _scan_declarations(
+        source, library, name, public=public,
+    ):
+        yield kind, qualified, top_level, start, statement
 
 
 THEOREM_KINDS = frozenset(("Theorem", "Corollary"))
@@ -167,6 +191,15 @@ def theorem_names(text: str, library: str) -> list[str]:
 
 def lemma_names(text: str, library: str) -> list[str]:
     return _top_level_names(text, library, LEMMA_KINDS)
+
+
+def kernel_declaration_names(text: str, library: str) -> list[str]:
+    """Return source-declared kernel names, including Local declarations hidden from Search."""
+    return [
+        qualified
+        for kind, qualified, _, kernel_accessible, _, _ in _scan_declarations(text, library)
+        if kernel_accessible and kind not in NON_KERNEL_KINDS
+    ]
 
 
 def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],
