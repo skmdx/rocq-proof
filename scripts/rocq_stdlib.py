@@ -268,11 +268,11 @@ def source_matches(items: list[dict], queries: list[str], module: str | None) ->
     # variables but keep identifiers with embedded underscores intact.
     fragments = [re.findall(r"[\w']+|[^\w\s()]+", re.sub(r"\?\w+|\b_\b", " ", q)) for q in terms]
     for item in items:
-        item_module, _, name = item["name"].rpartition(".")
-        if module and f".{module}." not in f".{item_module}.":
+        if module and f".{module}." not in f".{item['module']}.":
             continue
+        name = "" if item["name"] == "-" else item["name"].rpartition(".")[2]
         statement = item["statement"].casefold()
-        if all(q in name.casefold() for q in terms):
+        if name and all(q in name.casefold() for q in terms):
             names.append(item)
         elif all(q in statement or (parts and all(p in statement for p in parts))
                  for q, parts in zip(terms, fragments)):
@@ -410,12 +410,6 @@ def locate(target: str) -> str:
     return f'Locate "{notation}".'
 
 
-def _is_quoted_notation(item: dict) -> bool:
-    return item["kind"] == "Infix" or (
-        item["kind"] == "Notation" and item["statement"].startswith('Notation "')
-    )
-
-
 def describe(job: "Project", context: Path, targets: list[str], *,
              standard: bool = False, universes: bool = False):
     """Load one prefix per batch. Isolate a failing name if Rocq aborts the query."""
@@ -495,7 +489,7 @@ def about(job: "Project", staged: list[Path]) -> None:
     local_notation = set()
     for target in args.targets:
         ident = NAME.fullmatch(target)
-        hits = [item for item in items if ident and not _is_quoted_notation(item)
+        hits = [item for item in items if ident and item["name"] != "-"
                 and ("." + item["name"]).endswith("." + target)]
         if hits:
             for hit in hits:
@@ -503,7 +497,7 @@ def about(job: "Project", staged: list[Path]) -> None:
             continue
         symbol = target.strip('"').strip("_ ")
         for item in items:
-            if _is_quoted_notation(item):
+            if item["name"] == "-":
                 pattern = item["statement"].partition('"')[2].partition('"')[0]
                 if symbol in pattern.split():
                     print(f"{item['file']}:{item['line']}  {item['statement']}")

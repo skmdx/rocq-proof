@@ -74,7 +74,9 @@ class SessionTest(ProofCLI):
         prefix = "(* 🐬例 *) intro n. "
         source = f"Lemma example : forall n : nat, n = n.\nProof.\n{prefix}exact missing.\nQed.\n"
         self.file.write_text(source)
-        self.assertIn("session stopped", self.invoke("stop"))
+        stopped_idle = self.invoke("stop")
+        self.assertIn("no running session", stopped_idle)
+        self.assertNotIn("session stopped", stopped_idle)
         bad = self.invoke("check", "Example.v", ok=False)
         self.assertIn(f"3:{len((prefix + 'exact ').encode())}", bad)
         goal = self.invoke("probe", f"Example.v:3:{len(prefix.encode())}")
@@ -88,8 +90,9 @@ class SessionTest(ProofCLI):
         self.assertIn("UTF-8", self.invoke("probe", "Example.v:3:4", ok=False))
         self.assertIn("rocq-lsp", self.invoke("check", "Example.v"))
         self.assertTrue(list(self.tmpdir.rglob("*.v")))
-        self.invoke("stop", "--root", str(self.root))
+        self.assertIn("session stopped", self.invoke("stop", "--root", str(self.root)))
         self.assertEqual(list(self.tmpdir.rglob("*.v")), [])
+        self.assertIn("no running session", self.invoke("stop", "--root", str(self.root)))
 
     def test_subtree_and_dependency_edits(self):
         (self.root / "_CoqProject").write_text("-Q . Outer\n")
@@ -610,3 +613,24 @@ class SessionTest(ProofCLI):
         self.assertIn("a : nat", outside)
         self.assertIn("b : nat", outside)
         self.assertIn("type diff: bool → nat", outside)
+
+
+class StopMessageUnitTest(unittest.TestCase):
+    def test_stop_reports_running_vs_idle_session(self):
+        import importlib
+        import io
+        import types
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unittest.mock import patch
+        from proof_cli import TOOL
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            session = importlib.import_module("rocq_session")
+
+        args = types.SimpleNamespace(mode="stop", root=Path("nonexistent"))
+        for response, expected in (({"stopped": True}, "session stopped"), ({"stopped": False}, "no running session")):
+            buf = io.StringIO()
+            with patch.object(session, "transact", return_value=response), redirect_stdout(buf):
+                session.run(args)
+            self.assertEqual(buf.getvalue().strip(), expected)

@@ -337,30 +337,164 @@ class GraphTest(ProofCLI):
             self.invoke("verify", "theories/Extra/NotationsOnly.v", "--closed-all", "theories/Extra/NotationsOnly.v", ok=False),
         )
 
+    def test_verify_closed_and_outline_include_section_declarations(self):
+        # All theorems/corollaries inside a Section.
+        sec_only = self.root / "SecOnly.v"
+        sec_only.write_text(
+            "Section S.\n"
+            "  Variable n : nat.\n"
+            "  Let sec_let := n.\n"
+            "  Local Definition sec_local := n.\n"
+            "  #[local] Lemma sec_hidden : n = n. reflexivity. Qed.\n"
+            "  Theorem sec_thm : n = n. reflexivity. Qed.\n"
+            "  Corollary sec_cor : n + 0 = n. induction n; simpl; auto. Qed.\n"
+            "End S.\n"
+        )
+        sec_out = self.invoke("verify", "SecOnly.v", "--closed", "SecOnly.v")
+        self.assertIn("closed assumptions verified: 2 theorems (axioms: <none>)", sec_out)
+        sec_outline = self.invoke("outline", "SecOnly.v")
+        for part in ("SecOnly.sec_thm", "SecOnly.sec_cor"):
+            self.assertIn(part, sec_outline)
+        for hidden in ("sec_let", "sec_local", "sec_hidden"):
+            self.assertNotIn(hidden, sec_outline)
+
+        # Mixed file with top-level, Section-scoped, and nested Module+Section declarations.
+        mixed = self.root / "Mixed.v"
+        mixed.write_text(
+            "Theorem top_thm : True. exact I. Qed.\n"
+            "Section S.\n"
+            "  Variable n : nat.\n"
+            "  Theorem in_sec : n = n. reflexivity. Qed.\n"
+            "End S.\n"
+            "Module M.\n"
+            "  Section Inner.\n"
+            "    Variable b : bool.\n"
+            "    Corollary nested_cor : b = b. reflexivity. Qed.\n"
+            "  End Inner.\n"
+            "End M.\n"
+        )
+        mixed_out = self.invoke("verify", "Mixed.v", "--closed", "Mixed.v")
+        self.assertIn("closed assumptions verified: 3 theorems (axioms: <none>)", mixed_out)
+        mixed_outline = self.invoke("outline", "Mixed.v")
+        for part in ("Mixed.top_thm", "Mixed.in_sec", "Mixed.M.nested_cor"):
+            self.assertIn(part, mixed_outline)
+
+        # Ensure a Section-scoped Theorem depending on an unallowed axiom is actually checked.
+        mixed.write_text(
+            "Axiom ax : True.\n"
+            "Theorem top_thm : True. exact I. Qed.\n"
+            "Section S.\n"
+            "  Theorem in_sec : True. exact ax. Qed.\n"
+            "End S.\n"
+        )
+        leaky = self.invoke(
+            "verify", "Mixed.v", "--closed", "Mixed.v", "--allow-kernel-axiom", "Mixed.ax", ok=False,
+        )
+        self.assertIn("Mixed.in_sec", leaky)
+        self.assertIn("assumption check failed", leaky)
+
+        # File with only a Section-scoped Lemma reports the lemma hint.
+        sec_lem = self.root / "SecLem.v"
+        sec_lem.write_text(
+            "Section S. Variable n : nat. Lemma only_lem : n = n. reflexivity. Qed. End S.\n"
+        )
+        lem_err = self.invoke("verify", "SecLem.v", "--closed", "SecLem.v", ok=False)
+        self.assertIn("--closed SecLem.v: no top-level Theorem or Corollary declarations", lem_err)
+        self.assertIn("SecLem.only_lem", lem_err)
+
+    def test_kernel_axiom_rejection_hint(self):
+        import importlib
+        import sys
+        from unittest.mock import patch
+        from proof_cli import TOOL
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            assumptions = importlib.import_module("rocq_assumptions")
+            diagnostics = importlib.import_module("rocq_diagnostics")
+
+        clean = {
+            "theory": ["Set is predicative", "Rewrite rules are not allowed"],
+            "axioms": ["Demo.ax1", "Demo.ax2"],
+            "type_in_type": [],
+            "unsafe_fixpoints": [],
+            "assumed_positivity": [],
+        }
+        with self.assertRaises(diagnostics.ProofError) as ctx:
+            assumptions.require_safe_context(clean, [])
+        msg = str(ctx.exception)
+        self.assertIn("rocq check rejected unsafe context", msg)
+        self.assertIn("Axioms: Demo.ax1, Demo.ax2", msg)
+        self.assertIn(
+            "hint: pass --allow-kernel-axiom NAME ... for unused dependency axioms, "
+            "or --allow-axiom NAME ... if verified declarations depend on them",
+            msg,
+        )
+
+        # Non-axiom kernel rejections omit the axiom allowlist hint.
+        bad_theory = {**clean, "theory": ["Set is impredicative"], "axioms": []}
+        with self.assertRaises(diagnostics.ProofError) as theory_ctx:
+            assumptions.require_safe_context(bad_theory, [])
+        self.assertIn("rocq check rejected unsafe context", str(theory_ctx.exception))
+        self.assertNotIn("--allow-kernel-axiom", str(theory_ctx.exception))
+
+        # End-to-end CLI verification prints the hint when an unused dependency axiom fails rocq check.
+        (self.root / "Dep.v").write_text("Axiom unused_ax : True.\n")
+        self.file.write_text("Require Dep.\nTheorem ok : True. exact I. Qed.\n")
+        cli_err = self.invoke("verify", "Example.v", "--closed", "Example.v", ok=False)
+        self.assertIn("rocq check rejected unsafe context", cli_err)
+        self.assertIn("Axioms: Dep.unused_ax", cli_err)
+        self.assertIn("hint: pass --allow-kernel-axiom", cli_err)
+
 
 class SearchTest(ProofCLI):
     def test_public_api_and_normalized_type_filters(self):
         self.file.write_text(
             'Local Definition private := 0.\n#[local] Lemma hidden : True. exact I. Qed.\n'
-            'Section S. Variable a : nat. Definition inner := a. End S.\n'
+            'Section S. Variable a : nat. Let sec_let := a. Local Definition sec_local := a.\n'
+            '#[local] Lemma sec_hidden : True. exact I. Qed.\n'
+            'Definition inner := a. Theorem sec_thm : a = a. reflexivity. Qed. End S.\n'
             'Module Type Sig. Parameter required : nat. End Sig.\n'
+            'Module Fun (X : Sig). Definition fun_def := X.required. End Fun.\n'
+            'Local Module HiddenMod. Definition hidden_mod_def := 0. End HiddenMod.\n'
             'Module Export M. Definition double (n : nat) : nat := n + n.\n'
             'Inductive color := Red | Blue. Record box := { contents : color }.\n'
             'Notation "x ++ y" := (x + y) (at level 50).\n'
+            'Infix "@@" := plus (at level 50).\n'
+            'Notation MyDouble := double.\n'
             'Lemma red : forall c : color,\n  c = c. Proof. reflexivity. Qed.\n'
             'End M. Theorem top : True. Proof. exact I. Qed.\n')
         (self.root / "Other.v").write_text("Corollary outside : True. exact I. Qed.\n")
         out = self.invoke("outline", str(self.file))
-        for part in ("Example.M.double", "Example.M.color", "Example.M.box", "Example.M.x ++ y",
-                     "Example.M.red", "Example.top", "contents : color", '"x ++ y"',
-                     "Lemma red : forall c : color, c = c"):
+        for part in ("Example.inner", "Example.sec_thm", "Example.M.double", "Example.M.color",
+                     "Example.M.box", "Example.M.MyDouble", "Example.M.red", "Example.top",
+                     '  -  Notation "x ++ y" := (x + y) (at level 50)',
+                     '  -  Infix "@@" := plus (at level 50)',
+                     "contents : color", "Lemma red : forall c : color, c = c"):
             self.assertIn(part, out)
-        for part in ("private", "hidden", "inner", "required", "outside", "n + n", "reflexivity"):
+        for part in ("private", "hidden", "sec_let", "sec_local", "sec_hidden", "required",
+                     "fun_def", "hidden_mod_def", "outside", "n + n", "reflexivity",
+                     "Example.M.x ++ y", "Example.M.@@"):
             self.assertNotIn(part, out)
+        for line in out.splitlines():
+            cols = line.split("  ", 2)
+            self.assertEqual(len(cols), 3, line)
+            self.assertFalse(any(ch.isspace() for ch in cols[1]), line)
         self.assertIn("Other.outside", self.invoke("outline", "Example.v", "Other.v"))
         (self.root / "Bad.txt").write_text("Not a proof")
         for path in ("Bad.txt", "Missing.v"):
             self.assertIn(path, self.invoke("outline", path, ok=False))
+
+        # Quoted notations are excluded from missing-identifier recovery suggestions.
+        (self.root / "Notations.v").write_text(
+            'Notation "x missing_ref y" := (x + y) (at level 50).\n'
+            'Infix "missing_ref" := plus (at level 50).\n'
+            'Definition missing_ref_ok := 1.\n'
+        )
+        self.file.write_text("Goal True. Proof. exact missing_ref.\n")
+        err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("Notations.missing_ref_ok", err)
+        self.assertNotIn("Notations.v:1", err)
+        self.assertNotIn("Notations.v:2", err)
 
     def test_outline_directory_exclusions_and_kind_filter(self):
         proj = self.root / "proj"

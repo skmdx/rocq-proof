@@ -228,7 +228,7 @@ def serve(root: Path, listener: socket.socket) -> None:
                     if action == "stop":
                         session.close()
                         listener.close()
-                        send(client, {"running": False})
+                        send(client, {"stopped": True})
                         return
                     result = session.inspect(request)
                 except (OSError, ProofError, ValueError) as error:
@@ -259,7 +259,7 @@ def transact(root: Path, request: dict) -> dict:
             client.connect(address)
         except ConnectionRefusedError:
             if request["action"] == "stop":
-                return {"running": False}
+                return {"stopped": False}
             with socket.socket(socket.AF_UNIX) as listener:
                 listener.bind(address)
                 listener.listen()
@@ -325,8 +325,8 @@ def focused_goals(goals: dict | None, selected: Sequence[int] = ()) -> str:
 
 def run(args: argparse.Namespace) -> None:
     if args.mode == "stop":
-        transact(args.root, {"action": "stop"})
-        print("session stopped")
+        result = transact(args.root, {"action": "stop"})
+        print("session stopped" if result["stopped"] else "no running session")
         return
     result = transact(args.root, {
         "action": args.mode,

@@ -36,6 +36,7 @@ def parse_kernel_context(log: str) -> dict[str, list[str]]:
 
 def require_safe_context(context: dict[str, list[str]], allowed: list[str]) -> None:
     errors = []
+    disallowed_axioms = False
     if sorted(context["theory"]) != SAFE_THEORY:
         errors.append("expected " + " and ".join(SAFE_THEORY) +
                       ", got " + (", ".join(context["theory"]) or "<missing>"))
@@ -43,9 +44,15 @@ def require_safe_context(context: dict[str, list[str]], allowed: list[str]) -> N
         names = context[key]
         if key == "axioms":
             names = [name for name in names if name not in allowed]
+            disallowed_axioms = bool(names)
         if names:
             errors.append(f"{label}: {', '.join(names)}")
     if errors:
+        if disallowed_axioms:
+            errors.append(
+                "hint: pass --allow-kernel-axiom NAME ... for unused dependency axioms, "
+                "or --allow-axiom NAME ... if verified declarations depend on them"
+            )
         raise ProofError("rocq check rejected unsafe context\n" + "\n".join(errors))
 
 

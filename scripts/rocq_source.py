@@ -149,28 +149,28 @@ def _scan_declarations(source: str, library: str, name: re.Pattern | None = None
                 tail = text[match.end("name"):end.start()]
                 scopes.append((_module_scope(kind, tail, local), identifier))
             continue
-        top_level = all(scope in ("Module", "Sealed") for scope, _ in scopes)
+        top_level = all(scope in ("Module", "Sealed", "Section") for scope, _ in scopes)
         if public and (not top_level or local):
             continue
         kernel_accessible = all(scope in ("Module", "Section") for scope, _ in scopes)
-        if identifier.startswith('"'):
-            identifier = source[match.start("name"):match.end("name")].strip('"')
-        if name and not name.search(identifier):
+        quoted = identifier.startswith('"')
+        if name and (quoted or not name.search(identifier)):
             continue
         path = [module for _, module in scopes if module]
-        qualified = ".".join([library, *path, identifier])
+        module = ".".join([library, *path])
+        qualified = "-" if quoted else f"{module}.{identifier}"
         # Preserve public constructors, fields and notation expansions. Strip
         # definition bodies before restoring strings so quoted := is inert.
         if kind not in INTERFACES:
             statement = statement[:signature_end(statement)]
         if '"' in statement:
             statement = re.sub(r'"[^"]*"', lambda m: source[start + m.start():start + m.end()], statement)
-        yield kind, qualified, top_level, kernel_accessible, start, " ".join(statement.split())
+        yield kind, module, qualified, top_level, kernel_accessible, start, " ".join(statement.split())
 
 
 def declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
     """Match on masked text, restoring quoted notation only after finding boundaries."""
-    for kind, qualified, top_level, _, start, statement in _scan_declarations(
+    for kind, _, qualified, top_level, _, start, statement in _scan_declarations(
         source, library, name, public=public,
     ):
         yield kind, qualified, top_level, start, statement
@@ -197,7 +197,7 @@ def kernel_declaration_names(text: str, library: str) -> list[str]:
     """Return source-declared kernel names, including Local declarations hidden from Search."""
     return [
         qualified
-        for kind, qualified, _, kernel_accessible, _, _ in _scan_declarations(text, library)
+        for kind, _, qualified, _, kernel_accessible, _, _ in _scan_declarations(text, library)
         if kernel_accessible and kind not in NON_KERNEL_KINDS
     ]
 
@@ -207,13 +207,16 @@ def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],
     for src in staged:
         text = (tree / src).read_text(encoding="utf-8")
         previous, line = 0, 1
-        for kind, qualified, _, start, statement in declarations(text, library_name(src, maps), name, public=public):
+        for kind, module, qualified, _, _, start, statement in _scan_declarations(
+            text, library_name(src, maps), name, public=public,
+        ):
             line += text.count("\n", previous, start)
             previous = start
             yield {
                 "kind": kind,
                 "file": str(src),
                 "line": line,
+                "module": module,
                 "name": qualified,
                 "statement": statement,
             }
