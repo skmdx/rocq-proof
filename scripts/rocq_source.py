@@ -103,6 +103,34 @@ def signature_end(statement: str) -> int:
     return len(statement)
 
 
+MODULE_BODY_TOKEN_RE = re.compile(r"[()\[\]{}]|:=|\blet\b|\bwith\s+(?:Definition|Module)\b")
+
+
+def _has_module_body(tail: str) -> bool:
+    """Return True if a Module/Module Type header tail has a top-level `:=` definition."""
+    depth = lets = 0
+    with_clause = False
+    for token in MODULE_BODY_TOKEN_RE.finditer(tail):
+        tok = token[0]
+        if tok in "([{":
+            depth += 1
+        elif tok in ")]}":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            if tok == "let":
+                lets += 1
+            elif tok.startswith("with"):
+                with_clause = True
+            elif with_clause:
+                with_clause = False
+            elif lets:
+                lets -= 1
+            else:
+                return True
+    return False
+
+
 def _module_scope(kind: str, tail: str, local: bool) -> str:
     if local:
         return "Local"
@@ -115,10 +143,48 @@ def _module_scope(kind: str, tail: str, local: bool) -> str:
     return "Module"
 
 
+def _step_scope(
+    scopes: list[tuple[str, str, str]],
+    text: str,
+    match: re.Match[str],
+    end_pos: int,
+    *,
+    local: bool = False,
+) -> bool:
+    """Update `scopes` with `(scope_kind, name, access_kind)` for Section/Module/End sentences."""
+    kind = " ".join(match.group("kind").split())
+    identifier = match.group("name")
+    if kind == "End":
+        if scopes:
+            scopes.pop()
+        return True
+    if kind == "Section":
+        scopes.append(("section", identifier, "Section"))
+        return True
+    if kind.startswith("Module"):
+        tail = text[match.end("name"):end_pos]
+        if not _has_module_body(tail):
+            scopes.append((kind.lower(), identifier, _module_scope(kind, tail, local)))
+        return True
+    return False
+
+
+def unclosed_scopes(source: str) -> list[tuple[str, str]]:
+    """Return remaining open `(kind, name)` scopes (`section`, `module`, `module type`) at EOF."""
+    text = strip_comments_and_strings(source)
+    scopes: list[tuple[str, str, str]] = []
+    previous = 0
+    for end in SENTENCE_END.finditer(text):
+        begin, previous = previous, end.end()
+        if match := DECLARATION_RE.match(text, begin, end.start()):
+            _step_scope(scopes, text, match, end.start())
+    return [(scope_kind, scope_name) for scope_kind, scope_name, _ in scopes]
+
+
 def _scan_declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
     """Match on masked text, restoring quoted notation only after finding boundaries."""
     text = strip_comments_and_strings(source)
-    scopes: list[tuple[str, str]] = []
+    scopes: list[tuple[str, str, str]] = []
     previous = 0
     proof = False
     for end in SENTENCE_END.finditer(text):
@@ -133,30 +199,20 @@ def _scan_declarations(source: str, library: str, name: re.Pattern | None = None
         match = DECLARATION_RE.match(text, begin, end.start())
         if not match:
             continue
-        kind, identifier = match.groups()
-        if kind == "End":
-            if scopes:
-                scopes.pop()
-            continue
-        if kind == "Section":
-            scopes.append((kind, ""))
-            continue
         start = match.start("kind")
-        statement = text[start:end.start()]
         local = bool(public and LOCAL.search(text, match.start(), start))
-        if kind.startswith("Module"):
-            if ":=" not in statement:
-                tail = text[match.end("name"):end.start()]
-                scopes.append((_module_scope(kind, tail, local), identifier))
+        if _step_scope(scopes, text, match, end.start(), local=local):
             continue
-        top_level = all(scope in ("Module", "Sealed", "Section") for scope, _ in scopes)
+        kind, identifier = match.groups()
+        statement = text[start:end.start()]
+        top_level = all(access in ("Module", "Sealed", "Section") for _, _, access in scopes)
         if public and (not top_level or local):
             continue
-        kernel_accessible = all(scope in ("Module", "Section") for scope, _ in scopes)
+        kernel_accessible = all(access in ("Module", "Section") for _, _, access in scopes)
         quoted = identifier.startswith('"')
         if name and (quoted or not name.search(identifier)):
             continue
-        path = [module for _, module in scopes if module]
+        path = [scope_name for scope_kind, scope_name, _ in scopes if scope_kind != "section"]
         module = ".".join([library, *path])
         qualified = "-" if quoted else f"{module}.{identifier}"
         # Preserve public constructors, fields and notation expansions. Strip

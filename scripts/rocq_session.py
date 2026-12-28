@@ -22,11 +22,11 @@ from rocq_diagnostics import (
     render_selected_goals,
 )
 from rocq_recovery import (
-    count_admitted, pending_proof_name, should_attach_signature, source_hints, subsequent_errors,
-    timeout_context,
+    compact_signature, count_admitted, pending_proof_name, should_attach_signature, source_hints,
+    subsequent_errors, timeout_context,
 )
 from rocq_rpc import Document, deadline, open_document
-from rocq_source import probe_offset
+from rocq_source import probe_offset, unclosed_scopes
 
 
 IDLE_TIMEOUT = 1800
@@ -136,7 +136,7 @@ class Session:
                 ) from error
             issue = first_error(result)
             # rocq-lsp accepts a prefix being edited. A successful check
-            # requires the final proof to have been closed as well.
+            # requires the final proof and any open scopes to have been closed.
             result["pending_proof"] = None
             result["more_errors"] = []
             result["omitted_errors"] = 0
@@ -174,7 +174,7 @@ class Session:
                             info, = project.query_each(target, [f"About {name}."])
                             showing_goals = bool(result["goals"] and result["goals"]["goals"])
                             if should_attach_signature(name, info, showing_goals=showing_goals):
-                                issue["signature"] = info
+                                issue["signature"] = compact_signature(info)
                         except ProofError as error:
                             result["signature_error"] = str(error)
                         finally:
@@ -183,7 +183,19 @@ class Session:
                     result["more_errors"] = more
                     result["omitted_errors"] = omitted
                 elif result["pending_proof"] is None:
-                    result["admitted"] = count_admitted(data)
+                    if open_scopes := unclosed_scopes(data.decode("utf-8")):
+                        scope_kind, scope_name = open_scopes[-1]
+                        eof = proof.location(data, len(data))
+                        result["diagnostics"].append({
+                            "severity": "error",
+                            "start": eof,
+                            "end": eof,
+                            "message": f"The {scope_kind} {scope_name} needs to be closed.",
+                        })
+                        result["at"] = eof
+                        result["goals"] = None
+                    else:
+                        result["admitted"] = count_admitted(data)
         result["file"] = str(target)
         return result
 

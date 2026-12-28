@@ -1,6 +1,14 @@
 """Project-wide dependency scheduling, cache provenance and source search."""
 
-from proof_cli import ProofCLI
+import importlib
+import sys
+import unittest
+from unittest.mock import patch
+
+from proof_cli import ProofCLI, TOOL
+
+with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+    source = importlib.import_module("rocq_source")
 
 
 class GraphTest(ProofCLI):
@@ -719,3 +727,77 @@ class SearchTest(ProofCLI):
                 out = self.invoke("search", "fact", "--in", bad, ok=False)
                 self.assertTrue(out.startswith("rocq-proof: "), out)
                 self.assertNotIn("Error:", out)
+
+
+class UnclosedScopesTest(unittest.TestCase):
+    def test_unclosed_scopes_handles_sections_modules_aliases_functors_and_masking(self):
+        cases = [
+            ("closed_all",
+             "Module Type T. Parameter x : nat. End T.\n"
+             "Module M : T. Section S. Definition x := 0. End S. End M.\n",
+             []),
+            ("unclosed_section",
+             "Section S.\nDefinition x := 1.\n",
+             [("section", "S")]),
+            ("unclosed_module",
+             "Module M.\nDefinition x := 1.\n",
+             [("module", "M")]),
+            ("unclosed_module_type_multiline",
+             "Module\n  Type T.\nParameter x : nat.\n",
+             [("module type", "T")]),
+            ("nested_module_and_section",
+             "Module Outer.\n  Module Inner.\n  End Inner.\n  Section S.\n  Definition x := 1.\n",
+             [("module", "Outer"), ("section", "S")]),
+            ("module_modifiers_without_body",
+             "Local Module L.\nModule Import I.\nModule Export E.\n",
+             [("module", "L"), ("module", "I"), ("module", "E")]),
+            ("aliases_and_sealed_definitions_are_closed",
+             "Module Alias := Target.\n"
+             "Module Import ImpAlias := Target.\n"
+             "Module Export ExpAlias := Target.\n"
+             "Module Type TA := BaseT.\n"
+             "Module SealedDef : Sig := Impl.\n"
+             "Module SubDef <: Sig := Impl.\n"
+             "Module FunAlias (X : Sig) := X.\n"
+             "Module Type FunTypeAlias (X : Sig) := BaseT.\n",
+             []),
+            ("sealed_and_subtyped_without_body",
+             "Module Sealed : Sig.\nModule Sub <: Sig.\n",
+             [("module", "Sealed"), ("module", "Sub")]),
+            ("with_clauses_open_vs_alias",
+             "Module OpenWith : T with Definition x := 0.\n"
+             "Module OpenWithLet : T with Definition x := let y := 0 in y.\n"
+             "Module OpenWithMod : T with Module N := Impl.\n"
+             "Module ClosedWith : T with Definition x := 0 := Impl.\n"
+             "Module ClosedWithLet : T with Definition x := let y := 0 in y := Impl.\n",
+             [("module", "OpenWith"), ("module", "OpenWithLet"), ("module", "OpenWithMod")]),
+            ("functors_open_vs_alias",
+             "Module F (X : T).\n"
+             "Module G (X : T with Definition x := 0).\n"
+             "Module Type FT (X : T).\n"
+             "Module H (X : T with Definition x := 0) := X.\n",
+             [("module", "F"), ("module", "G"), ("module type", "FT")]),
+            ("comments_strings_and_match_end_ignored",
+             '(* Section Fake. Module FakeMod. End Real. *)\n'
+             'Definition s := "Section InString. Module InStringMod. End Real.".\n'
+             'Section Real.\n'
+             'Definition f (n : nat) := match n with 0 => 0 | S k => k end.\n'
+             'Module (* := NotAlias *) Inner.\n',
+             [("section", "Real"), ("module", "Inner")]),
+        ]
+        for label, text, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(source.unclosed_scopes(text), expected)
+
+        # Shared scope tracking keeps declarations inside `with Definition :=` modules qualified.
+        with_mod = (
+            "Module Type T. Parameter x : nat. End T.\n"
+            "Module M : T with Definition x := 0.\n"
+            "  Definition x := 0.\n"
+            "End M.\n"
+        )
+        self.assertEqual(source.unclosed_scopes(with_mod), [])
+        self.assertEqual(
+            [qualified for _, qualified, top_level, _, _ in source.declarations(with_mod, "Demo") if top_level],
+            ["Demo.M.x"],
+        )

@@ -614,6 +614,62 @@ class SessionTest(ProofCLI):
         self.assertIn("b : nat", outside)
         self.assertIn("type diff: bool → nat", outside)
 
+    def test_lsp_unclosed_scopes_rejected_by_check_but_allowed_by_probe(self):
+        # Unclosed Section: check rejects at EOF while probe still works inside it.
+        self.file.write_text("Section S.\nDefinition x := 1.\n")
+        sec_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("error: The section S needs to be closed.", sec_err)
+        self.assertIn("no open proof", sec_err)
+        self.assertNotIn("checked Example.v", sec_err)
+        self.assertIn("no open proof", self.invoke("probe", "Example.v:end"))
+
+        self.file.write_text("Section S.\nLemma wip : True.\nProof.\n")
+        self.assertIn("⊢ True", self.invoke("probe", "Example.v:end"))
+
+        # Unclosed Module and Module Type are rejected by check; probe remains usable.
+        self.file.write_text("Module M.\nDefinition x := 1.\n")
+        mod_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("error: The module M needs to be closed.", mod_err)
+        self.assertNotIn("checked Example.v", mod_err)
+        self.assertIn("no open proof", self.invoke("probe", "Example.v:end"))
+
+        self.file.write_text("Module Type T.\nParameter x : nat.\n")
+        mt_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("error: The module type T needs to be closed.", mt_err)
+        self.assertNotIn("checked Example.v", mt_err)
+        self.assertIn("no open proof", self.invoke("probe", "Example.v:end"))
+
+        # Nested open scopes report the innermost unclosed scope.
+        self.file.write_text("Module M.\nSection S.\nDefinition x := 1.\n")
+        nested_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("error: The section S needs to be closed.", nested_err)
+
+        # Closing all scopes and adding module aliases passes cleanly via rocq-lsp.
+        self.file.write_text(
+            "Module Type T.\n  Parameter x : nat.\nEnd T.\n"
+            "Module M : T.\n  Section S.\n    Definition x := 0.\n  End S.\nEnd M.\n"
+            "Module Alias := M.\n"
+        )
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+    def test_lsp_signature_hint_compacts_long_universes(self):
+        # Two modules make `big` ambiguous to source lookup so LSP runs `About big.`.
+        self.file.write_text(
+            "Module A.\n"
+            "  Polymorphic Definition big (T0 T1 T2 T3 T4 : Type) (x : T0) : T0 := x.\n"
+            "End A.\n"
+            "Module B.\n"
+            "  Polymorphic Definition big (T0 T1 T2 T3 T4 : Type) (x : T0) : T0 := x.\n"
+            "End B.\n"
+            "Import A.\n"
+            "Definition bad := big nat nat nat nat nat true.\n"
+        )
+        out = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature:", out)
+        self.assertIn("big@{...} :", out)
+        self.assertNotIn("u0 u1 u2 u3", out)
+        self.assertIn("forall T0 : Type", out)
+
 
 class StopMessageUnitTest(unittest.TestCase):
     def test_stop_reports_running_vs_idle_session(self):
