@@ -411,70 +411,102 @@ def locate(target: str) -> str:
 
 
 def describe(job: "Project", context: Path, targets: list[str], *,
-             standard: bool = False, universes: bool = False):
-    """Load one prefix per batch. Isolate a failing name if Rocq aborts the query."""
-    def run(body: list[str]) -> tuple[list[str], set[str]]:
+             standard: bool = False, universes: bool = False) -> list[tuple[str, str | None]]:
+    """Inspect targets in one batch per context; isolate keyword syntax errors and batch redirects."""
+    if not targets:
+        return []
+
+    libraries: set[str] | None = None
+    results: list[tuple[str, str | None]] = [(name, None) for name in targets]
+    redirects: list[tuple[int, str]] = []
+
+    def format_info(info: str, *, with_require: bool = False) -> str:
+        if not universes:
+            info = compact_signature(info)
+        if with_require and standard and libraries is not None:
+            if match := re.search(r"^Expands to: \w+ (\S+)", info, re.M):
+                if library := _find_library(match[1], libraries):
+                    info += f"\nRequire Import {library}."
+        return info
+
+    def run(body: list[str], *, need_libs: bool) -> list[str]:
+        nonlocal libraries
         commands = ["Set Printing Universes.", *body] if universes else list(body)
-        if standard:
+        if need_libs:
             commands.append("Print Libraries.")
         answers = query(job, context, commands)
         if universes:
             answers = answers[1:]
-        libraries = parse_libraries(answers.pop()) if standard else set()
-        if not universes:
-            answers = [compact_signature(answer) for answer in answers]
-        return answers, libraries
+        if need_libs:
+            libraries = parse_libraries(answers.pop())
+        return answers
 
-    commands = [f"Check @{name}. About {name}." if NAME.fullmatch(name) else locate(name)
-                for name in targets]
-    try:
-        answers, libraries = run(commands)
-    except RocqTimeout:
-        raise
-    except ProofError as error:
-        if len(targets) > 1:
-            for name in targets:
-                yield from describe(job, context, [name], standard=standard, universes=universes)
-            return
-        name = targets[0]
-        if not NAME.fullmatch(name):
-            raise
-        # Parameterized abbreviations fail `Check @name.` ("not applied enough")
-        # but succeed with `About name.` alone.
+    def resolve(indices: list[int]) -> None:
+        items = [(idx, targets[idx], bool(NAME.fullmatch(targets[idx]))) for idx in indices]
+        has_name = any(is_name for _, _, is_name in items)
+        commands: list[str] = []
+        for _, name, is_name in items:
+            if is_name:
+                commands.append(f"About {name}.")
+                commands.append(locate(name))
+                if standard:
+                    commands.append(f"Locate {name}.")
+            else:
+                commands.append(locate(name))
         try:
-            (info,), libraries = run([f"About {name}."])
+            answers = run(commands, need_libs=standard and libraries is None and has_name)
         except RocqTimeout:
             raise
         except ProofError:
-            info, libraries = "", set()
-        if info and "not a defined object" not in info:
-            if standard and (match := re.search(r"^Expands to: \w+ (\S+)", info, re.M)):
-                if library := _find_library(match[1], libraries):
-                    info += f"\nRequire Import {library}."
-            yield name, info
-            return
-        # Alphanumeric notation (mod) can be a syntax error after @.
-        notation, = query(job, context, [locate(name)])
-        if "Unknown notation" not in notation:
-            yield name, notation
-            return
-        if standard and "not found" in str(error):
-            # The library may be loaded without importing its short names.
-            locations, = query(job, context, [f"Locate {name}."])
-            full = re.search(r"^(?:Constant|Inductive|Constructor) (\S+)", locations, re.M)
-            if full and full[1] != name and NAME.fullmatch(full[1]):
-                yield from describe(job, context, [full[1]], standard=True, universes=universes)
+            if len(indices) > 1 and has_name:
+                mid = len(indices) // 2
+                resolve(indices[:mid])
+                resolve(indices[mid:])
                 return
-        yield name, None
-        return
-    for name, info in zip(targets, answers, strict=True):
-        if "Unknown notation" in info:
-            yield name, None
-            continue
-        if standard and (match := re.search(r"^Expands to: \w+ (\S+)", info, re.M)):
-            library = containing_library(match[1], libraries)
-            info += f"\nRequire Import {library}."
-        yield name, info
+            if len(indices) == 1 and has_name:
+                idx, name, _ = items[0]
+                (notation,) = query(job, context, [locate(name)])
+                if notation and "Unknown notation" not in notation:
+                    results[idx] = (name, format_info(notation))
+                return
+            raise
+
+        pos = 0
+        for idx, name, is_name in items:
+            if not is_name:
+                notation = answers[pos]
+                pos += 1
+                if notation and "Unknown notation" not in notation:
+                    results[idx] = (name, format_info(notation))
+                continue
+            info = answers[pos]
+            notation = answers[pos + 1]
+            pos += 2
+            locations = answers[pos] if standard else ""
+            if standard:
+                pos += 1
+            if info and "not a defined object" not in info:
+                results[idx] = (name, format_info(info, with_require=True))
+            elif notation and "Unknown notation" not in notation:
+                results[idx] = (name, format_info(notation))
+            elif standard:
+                full = re.search(r"^(?:Constant|Inductive|Constructor) (\S+)", locations, re.M)
+                if full and full[1] != name and NAME.fullmatch(full[1]):
+                    redirects.append((idx, full[1]))
+        assert pos == len(answers)
+
+    resolve(list(range(len(targets))))
+    if redirects:
+        assert libraries is not None
+        unique_full = list(dict.fromkeys(full for _, full in redirects))
+        answers = run([f"About {full}." for full in unique_full], need_libs=False)
+        resolved = {
+            full: format_info(info, with_require=True) if info and "not a defined object" not in info else None
+            for full, info in zip(unique_full, answers, strict=True)
+        }
+        for idx, full in redirects:
+            results[idx] = (full, resolved[full])
+    return results
 
 
 def about(job: "Project", staged: list[Path]) -> None:

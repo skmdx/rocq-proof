@@ -630,7 +630,7 @@ class AboutUnitTest(unittest.TestCase):
         args = types.SimpleNamespace(root=root, maps=[], timeout=30.0, jobs=1, rebuild=False)
         return types.SimpleNamespace(tree=root, coqlib=root / "no-coqlib", args=args)
 
-    def test_describe_universes_prepends_flag_and_isolates_failure(self):
+    def test_describe_single_batch_mixed_targets_and_universes(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
             root = Path(ws)
             job = self._make_job(root)
@@ -638,128 +638,219 @@ class AboutUnitTest(unittest.TestCase):
 
             def fake_query_each(target, commands):
                 calls.append(list(commands))
-                if any("missing" in c for c in commands):
-                    if commands == ['Locate "missing".']:
-                        return ["Unknown notation"]
-                    if commands == ["Locate missing."]:
-                        return ["No object of basename missing"]
-                    raise diagnostics.ProofError("Error: The reference missing was not found.")
-                return [
-                    "",
-                    ("@eq : forall A : Type@{eq.u0}, A -> A -> Prop\n"
-                     "Expands to: Inductive Corelib.Init.Logic.eq"),
-                    "Loaded library files:\nCorelib.Init.Logic",
-                ]
+                out = []
+                for cmd in commands:
+                    if cmd == "Set Printing Universes.":
+                        out.append("")
+                    elif cmd == "Print Libraries.":
+                        out.append("Loaded library files:\nCorelib.Init.Logic Stdlib.Demo")
+                    elif cmd == "About eq.":
+                        out.append(
+                            "eq : forall {A : Type@{eq.u0}}, A -> A -> Prop\n"
+                            "Expands to: Inductive Corelib.Init.Logic.eq"
+                        )
+                    elif cmd == "About MyPred.":
+                        out.append(
+                            "Notation MyPred A := (A -> Prop)\n"
+                            "Expands to: Notation Stdlib.Demo.MyPred"
+                        )
+                    elif cmd == "About missing.":
+                        out.append("missing not a defined object.")
+                    elif cmd == "About mod.":
+                        out.append("mod not a defined object.")
+                    elif cmd == 'Locate "mod".':
+                        out.append('Notation "x mod y" := (Nat.modulo x y) : nat_scope')
+                    elif cmd == 'Locate "+".':
+                        out.append('Notation "x + y" := (Nat.add x y) : nat_scope')
+                    elif cmd.startswith('Locate "'):
+                        out.append("Unknown notation")
+                    elif cmd.startswith("Locate "):
+                        out.append("No object of basename")
+                    else:
+                        raise AssertionError(f"unexpected command: {cmd}")
+                return out
 
             job.query_each = fake_query_each
-            results = list(stdlib.describe(job, Path("Ctx.v"), ["eq", "missing"],
-                                           standard=True, universes=True))
+            results = list(stdlib.describe(
+                job, Path("Ctx.v"), ["eq", "missing", "MyPred", "mod", "+"],
+                standard=True, universes=True,
+            ))
+            self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0], [
                 "Set Printing Universes.",
-                "Check @eq. About eq.",
-                "Check @missing. About missing.",
+                "About eq.", 'Locate "eq".', "Locate eq.",
+                "About missing.", 'Locate "missing".', "Locate missing.",
+                "About MyPred.", 'Locate "MyPred".', "Locate MyPred.",
+                "About mod.", 'Locate "mod".', "Locate mod.",
+                'Locate "+".',
                 "Print Libraries.",
             ])
-            self.assertEqual(calls[1], [
-                "Set Printing Universes.",
-                "Check @eq. About eq.",
-                "Print Libraries.",
-            ])
-            self.assertEqual(calls[2], [
-                "Set Printing Universes.",
-                "Check @missing. About missing.",
-                "Print Libraries.",
-            ])
-            self.assertEqual(results[0][0], "eq")
+            self.assertEqual([name for name, _ in results], ["eq", "missing", "MyPred", "mod", "+"])
             self.assertIn("Type@{eq.u0}", results[0][1])
             self.assertIn("Require Import Corelib.Init.Logic.", results[0][1])
-            self.assertEqual(results[1], ("missing", None))
+            self.assertIsNone(results[1][1])
+            self.assertIn("Notation MyPred A := (A -> Prop)", results[2][1])
+            self.assertIn("Require Import Stdlib.Demo.", results[2][1])
+            self.assertEqual(results[3], ("mod", 'Notation "x mod y" := (Nat.modulo x y) : nat_scope'))
+            self.assertEqual(results[4], ("+", 'Notation "x + y" := (Nat.add x y) : nat_scope'))
 
-    def test_describe_universes_forwarded_on_short_name_locate(self):
-        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
-            root = Path(ws)
-            job = self._make_job(root)
-            calls = []
-
-            def fake_query_each(target, commands):
-                calls.append(list(commands))
-                if commands == ["Set Printing Universes.", "Check @short_id. About short_id.", "Print Libraries."]:
-                    raise diagnostics.ProofError("Error: The reference short_id was not found.")
-                if commands == ["Set Printing Universes.", "About short_id.", "Print Libraries."]:
-                    return ["", "short_id not a defined object.", "Loaded library files:\nStdlib.Demo"]
-                if commands == ['Locate "short_id".']:
-                    return ["Unknown notation"]
-                if commands == ["Locate short_id."]:
-                    return ["Constant Stdlib.Demo.short_id"]
-                return [
-                    "",
-                    "Stdlib.Demo.short_id : Type@{u}\nExpands to: Constant Stdlib.Demo.short_id",
-                    "Loaded library files:\nStdlib.Demo",
-                ]
-
-            job.query_each = fake_query_each
-            results = list(stdlib.describe(job, Path("Ctx.v"), ["short_id"],
-                                           standard=True, universes=True))
-            self.assertEqual(calls[-1], [
-                "Set Printing Universes.",
-                "Check @Stdlib.Demo.short_id. About Stdlib.Demo.short_id.",
-                "Print Libraries.",
+            calls.clear()
+            local_res = list(stdlib.describe(
+                job, Path("Ctx.v"), ["MyPred", "missing", "mod"],
+                standard=False, universes=False,
+            ))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0], [
+                "About MyPred.", 'Locate "MyPred".',
+                "About missing.", 'Locate "missing".',
+                "About mod.", 'Locate "mod".',
             ])
-            self.assertEqual(results[0][0], "Stdlib.Demo.short_id")
-            self.assertIn("Type@{u}", results[0][1])
-
-    def test_describe_abbreviation_fallback_standard_universes_and_fallthrough(self):
-        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
-            root = Path(ws)
-            job = self._make_job(root)
-            calls = []
-
-            def fake_query_each(target, commands):
-                calls.append(list(commands))
-                if any("Check @MyPred." in c for c in commands):
-                    raise diagnostics.ProofError("Error: Abbreviation is not applied enough.")
-                if commands == ["Set Printing Universes.", "About MyPred.", "Print Libraries."]:
-                    return [
-                        "",
-                        "Notation MyPred A := (A -> Prop)\nExpands to: Notation Stdlib.Demo.MyPred",
-                        "Loaded library files:\nStdlib.Demo",
-                    ]
-                if commands == ["About MyPred."]:
-                    return ["Notation MyPred A := (A -> Prop)\nExpands to: Notation Local.MyPred"]
-                if any("Check @missing." in c for c in commands):
-                    raise diagnostics.ProofError("Error: The reference missing was not found.")
-                if commands == ["Set Printing Universes.", "About missing.", "Print Libraries."]:
-                    return ["", "missing not a defined object.", "Loaded library files:\nStdlib.Demo"]
-                if commands == ['Locate "missing".']:
-                    return ["Unknown notation"]
-                if commands == ["Locate missing."]:
-                    return ["No object of basename missing"]
-                if commands == ["Check @mod. About mod."]:
-                    raise diagnostics.ProofError("Error: Syntax error")
-                if commands == ["About mod."]:
-                    raise diagnostics.ProofError("Error: Syntax error")
-                if commands == ['Locate "mod".']:
-                    return ['Notation "x mod y" := (Nat.modulo x y) : nat_scope']
-                raise AssertionError(f"unexpected commands: {commands}")
-
-            job.query_each = fake_query_each
-            results = list(stdlib.describe(job, Path("Ctx.v"), ["MyPred", "missing"],
-                                           standard=True, universes=True))
-            self.assertEqual(results[0][0], "MyPred")
-            self.assertIn("Notation MyPred A := (A -> Prop)", results[0][1])
-            self.assertIn("Require Import Stdlib.Demo.", results[0][1])
-            self.assertEqual(results[1], ("missing", None))
-            self.assertIn(["Set Printing Universes.", "About MyPred.", "Print Libraries."], calls)
-
-            local_res = list(stdlib.describe(job, Path("Ctx.v"), ["MyPred"],
-                                             standard=False, universes=False))
             self.assertEqual(local_res, [
-                ("MyPred", "Notation MyPred A := (A -> Prop)\nExpands to: Notation Local.MyPred"),
+                ("MyPred", "Notation MyPred A := (A -> Prop)\nExpands to: Notation Stdlib.Demo.MyPred"),
+                ("missing", None),
+                ("mod", 'Notation "x mod y" := (Nat.modulo x y) : nat_scope'),
             ])
 
-            mod_res = list(stdlib.describe(job, Path("Ctx.v"), ["mod"],
-                                           standard=False, universes=False))
-            self.assertEqual(mod_res, [('mod', 'Notation "x mod y" := (Nat.modulo x y) : nat_scope')])
+    def test_describe_short_name_redirects_batched_preserving_order(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            calls = []
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                out = []
+                for cmd in commands:
+                    if cmd == "Set Printing Universes.":
+                        out.append("")
+                    elif cmd == "Print Libraries.":
+                        out.append("Loaded library files:\nCorelib.Init.Logic Stdlib.A Stdlib.B")
+                    elif cmd == "About eq.":
+                        out.append("eq : Type@{eq.u0}\nExpands to: Inductive Corelib.Init.Logic.eq")
+                    elif cmd == "About Stdlib.A.short_a.":
+                        out.append("Stdlib.A.short_a : Type@{uA}\nExpands to: Constant Stdlib.A.short_a")
+                    elif cmd == "About Stdlib.B.short_b.":
+                        out.append("Stdlib.B.short_b : Type@{uB}\nExpands to: Inductive Stdlib.B.short_b")
+                    elif cmd.startswith("About "):
+                        name = cmd[len("About "):-1]
+                        out.append(f"{name} not a defined object.")
+                    elif cmd.startswith('Locate "'):
+                        out.append("Unknown notation")
+                    elif cmd == "Locate short_a.":
+                        out.append("Constant Stdlib.A.short_a")
+                    elif cmd == "Locate short_b.":
+                        out.append("Inductive Stdlib.B.short_b")
+                    elif cmd.startswith("Locate "):
+                        out.append("No object of basename")
+                    else:
+                        raise AssertionError(f"unexpected command: {cmd}")
+                return out
+
+            job.query_each = fake_query_each
+            results = list(stdlib.describe(
+                job, Path("Ctx.v"), ["eq", "short_a", "missing", "short_b", "short_a"],
+                standard=True, universes=True,
+            ))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], [
+                "Set Printing Universes.",
+                "About Stdlib.A.short_a.",
+                "About Stdlib.B.short_b.",
+            ])
+            self.assertEqual(
+                [name for name, _ in results],
+                ["eq", "Stdlib.A.short_a", "missing", "Stdlib.B.short_b", "Stdlib.A.short_a"],
+            )
+            self.assertIn("Require Import Corelib.Init.Logic.", results[0][1])
+            self.assertIn("Type@{uA}", results[1][1])
+            self.assertIn("Require Import Stdlib.A.", results[1][1])
+            self.assertIsNone(results[2][1])
+            self.assertIn("Type@{uB}", results[3][1])
+            self.assertIn("Require Import Stdlib.B.", results[3][1])
+            self.assertEqual(results[4], results[1])
+
+    def test_describe_keyword_syntax_error_bisection_and_fail_fast(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            calls = []
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                if any(c in ("About let.", "About mod.") for c in commands):
+                    raise diagnostics.ProofError("Error: Syntax error: [smart_global] expected after 'About'.")
+                out = []
+                for cmd in commands:
+                    if cmd == "Print Libraries.":
+                        out.append("Loaded library files:\nCorelib.Init.Logic Corelib.Init.Datatypes Stdlib.A")
+                    elif cmd == "About eq.":
+                        out.append("eq : Prop\nExpands to: Inductive Corelib.Init.Logic.eq")
+                    elif cmd == "About nat.":
+                        out.append("nat : Set\nExpands to: Inductive Corelib.Init.Datatypes.nat")
+                    elif cmd == "About short_a.":
+                        out.append("short_a not a defined object.")
+                    elif cmd == "About Stdlib.A.short_a.":
+                        out.append("Stdlib.A.short_a : nat\nExpands to: Constant Stdlib.A.short_a")
+                    elif cmd == 'Locate "mod".':
+                        out.append('Notation "x mod y" := (Nat.modulo x y) : nat_scope')
+                    elif cmd.startswith('Locate "'):
+                        out.append("Unknown notation")
+                    elif cmd == "Locate short_a.":
+                        out.append("Constant Stdlib.A.short_a")
+                    elif cmd.startswith("Locate "):
+                        out.append("No object of basename")
+                    else:
+                        raise AssertionError(f"unexpected command: {cmd}")
+                return out
+
+            job.query_each = fake_query_each
+            results = list(stdlib.describe(
+                job, Path("Ctx.v"), ["eq", "let", "mod", "nat", "short_a"],
+                standard=True, universes=False,
+            ))
+            self.assertEqual(
+                [name for name, _ in results],
+                ["eq", "let", "mod", "nat", "Stdlib.A.short_a"],
+            )
+            self.assertIn("Require Import Corelib.Init.Logic.", results[0][1])
+            self.assertIsNone(results[1][1])
+            self.assertEqual(results[2], ("mod", 'Notation "x mod y" := (Nat.modulo x y) : nat_scope'))
+            self.assertIn("Require Import Corelib.Init.Datatypes.", results[3][1])
+            self.assertIn("Require Import Stdlib.A.", results[4][1])
+            # Libraries fetched once and reused for subsequent sibling batches and redirect follow-up.
+            self.assertEqual(sum("Print Libraries." in c for c in calls if not any(k in c for k in ("About let.", "About mod."))), 1)
+            self.assertEqual(calls[-1], ["About Stdlib.A.short_a."])
+
+            # Broken prefix fails fast via bisection on first leaf without probing remaining siblings.
+            prefix_calls = []
+
+            def broken_prefix(target, commands):
+                prefix_calls.append(list(commands))
+                raise diagnostics.ProofError("Error: broken prefix")
+
+            job.query_each = broken_prefix
+            with self.assertRaises(diagnostics.ProofError):
+                list(stdlib.describe(job, Path("Ctx.v"), ["a", "b", "c", "d"]))
+            self.assertEqual(len(prefix_calls), 4)
+            self.assertFalse(any("About c." in c or "About d." in c for c in prefix_calls[1:]))
+
+            # Non-NAME batches do not bisect on ProofError.
+            prefix_calls.clear()
+            with self.assertRaises(diagnostics.ProofError):
+                list(stdlib.describe(job, Path("Ctx.v"), ["+", "&&"]))
+            self.assertEqual(len(prefix_calls), 1)
+
+            # RocqTimeout propagates immediately without bisection.
+            timeout_calls = []
+
+            def timed_out(target, commands):
+                timeout_calls.append(list(commands))
+                raise diagnostics.RocqTimeout("timed out")
+
+            job.query_each = timed_out
+            with self.assertRaises(diagnostics.RocqTimeout):
+                list(stdlib.describe(job, Path("Ctx.v"), ["a", "b"]))
+            self.assertEqual(len(timeout_calls), 1)
 
     def test_about_in_parsing_validation(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
@@ -794,34 +885,43 @@ class AboutUnitTest(unittest.TestCase):
                 "Expands to: Notation HoTT.BigAbbr"
             )
             short_output = "small@{u u0} : nat\nExpands to: Constant HoTT.small"
+            calls = []
 
             def fake_query_each(target, commands):
-                prefix = [""] if commands[0] == "Set Printing Universes." else []
-                body = commands[1:] if prefix else commands
-                if body == ["Check @big. About big.", "Check @small. About small."]:
-                    return [*prefix, big_output, short_output]
-                if body == ["Check @BigAbbr. About BigAbbr."]:
-                    raise diagnostics.ProofError("Error: Abbreviation is not applied enough.")
-                if body == ["About BigAbbr."]:
-                    return [*prefix, abbr_output]
-                raise AssertionError(f"unexpected commands: {commands}")
+                calls.append(list(commands))
+                out = []
+                for cmd in commands:
+                    if cmd == "Set Printing Universes.":
+                        out.append("")
+                    elif cmd == "About big.":
+                        out.append(big_output)
+                    elif cmd == "About small.":
+                        out.append(short_output)
+                    elif cmd == "About BigAbbr.":
+                        out.append(abbr_output)
+                    elif cmd.startswith('Locate "'):
+                        out.append("Unknown notation")
+                    else:
+                        raise AssertionError(f"unexpected command: {cmd}")
+                return out
 
             job.query_each = fake_query_each
-            compacted = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small"], universes=False))
+            compacted = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small", "BigAbbr"], universes=False))
+            self.assertEqual(len(calls), 1)
             self.assertEqual(compacted[0][0], "big")
             self.assertIn("big@{...} : forall (A : Type) (x : A), A = x", compacted[0][1])
             self.assertNotIn("u200", compacted[0][1].splitlines()[0])
             self.assertEqual(compacted[1], ("small", short_output))
+            self.assertIn("Notation BigAbbr@{...} A := (A -> A)", compacted[2][1])
+            self.assertNotIn("u200", compacted[2][1])
 
-            abbr_compacted = list(stdlib.describe(job, Path("Ctx.v"), ["BigAbbr"], universes=False))
-            self.assertIn("Notation BigAbbr@{...} A := (A -> A)", abbr_compacted[0][1])
-            self.assertNotIn("u200", abbr_compacted[0][1])
-
-            verbatim = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small"], universes=True))
+            calls.clear()
+            verbatim = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small", "BigAbbr"], universes=True))
+            self.assertEqual(len(calls), 1)
             self.assertEqual(verbatim[0], ("big", big_output))
             self.assertIn("u200", verbatim[0][1])
-            abbr_verbatim = list(stdlib.describe(job, Path("Ctx.v"), ["BigAbbr"], universes=True))
-            self.assertEqual(abbr_verbatim[0], ("BigAbbr", abbr_output))
+            self.assertEqual(verbatim[1], ("small", short_output))
+            self.assertEqual(verbatim[2], ("BigAbbr", abbr_output))
 
 
 class AboutTest(ProofCLI):
@@ -1114,3 +1214,109 @@ class AboutTest(ProofCLI):
         full_out = self.invoke("about", "poly", "--in", "Example.v:end", "--universes")
         self.assertIn(f"poly@{{{univs}}}", full_out)
         self.assertIn("|=", full_out)
+
+    def test_about_in_end_mixed_existing_and_missing_single_invocation(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            rel = Path("Example.v")
+            (tree / rel).write_text(
+                "From Stdlib Require Import Arith.PeanoNat.\n"
+                "Local Definition hidden_val := 42.\n"
+                "Notation MyPred A := (A -> Prop).\n"
+                "Definition ok_val := hidden_val + 1.\n"
+            )
+            args = types.SimpleNamespace(
+                mode="about", root=tree, maps=[], file=rel, at="end",
+                targets=["ok_val", "hidden_val", "MyPred", "RocqProofMissing", "Nat.add_comm"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, proof.cache_dir(), args)
+            calls = []
+            orig_query = job.query_each
+
+            def spy_query(target, commands):
+                calls.append(list(commands))
+                return orig_query(target, commands)
+
+            job.query_each = spy_query
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    stdlib.about(job, [rel])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(len(calls), 1)
+            out = buf.getvalue()
+            positions = [
+                out.index("Expands to: Constant Example.ok_val"),
+                out.index("Expands to: Constant Example.hidden_val"),
+                out.index("Notation MyPred A := (A -> Prop)"),
+                out.index("RocqProofMissing: not found"),
+                out.index("Expands to: Constant Stdlib.Arith.PeanoNat.Nat.add_comm"),
+            ]
+            self.assertEqual(positions, sorted(positions))
+
+        # Verify the same mixed --in FILE.v:end query via the real CLI.
+        self.file.write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Local Definition hidden_val := 42.\n"
+            "Notation MyPred A := (A -> Prop).\n"
+            "Definition ok_val := hidden_val + 1.\n"
+        )
+        cli_out = self.invoke(
+            "about", "ok_val", "hidden_val", "MyPred", "RocqProofMissing", "Nat.add_comm",
+            "--in", "Example.v:end", ok=False,
+        )
+        cli_positions = [
+            cli_out.index("Expands to: Constant Example.ok_val"),
+            cli_out.index("Expands to: Constant Example.hidden_val"),
+            cli_out.index("Notation MyPred A := (A -> Prop)"),
+            cli_out.index("RocqProofMissing: not found"),
+            cli_out.index("Expands to: Constant Stdlib.Arith.PeanoNat.Nat.add_comm"),
+        ]
+        self.assertEqual(cli_positions, sorted(cli_positions))
+
+    def test_about_standard_batched_redirects_and_keyword_isolation(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            args = types.SimpleNamespace(
+                mode="about", root=tree, maps=[], file=None, at=None,
+                targets=["eq", "Zdivide_dec", "RocqProofMissing", "fact_le"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, proof.cache_dir(), args)
+            calls = []
+            orig_query = job.query_each
+
+            def spy_query(target, commands):
+                calls.append(list(commands))
+                return orig_query(target, commands)
+
+            job.query_each = spy_query
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    stdlib.about(job, [])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], [
+                "About Stdlib.ZArith.Znumtheory.Zdivide_dec.",
+                "About Stdlib.Arith.Factorial.fact_le.",
+            ])
+            out = buf.getvalue()
+            positions = [
+                out.index("Require Import Corelib.Init.Logic."),
+                out.index("Require Import Stdlib.ZArith.Znumtheory."),
+                out.index("RocqProofMissing: not found"),
+                out.index("Require Import Stdlib.Arith.Factorial."),
+            ]
+            self.assertEqual(positions, sorted(positions))
+
+        # Reserved keyword (`let`) and notation keyword (`mod`) isolate cleanly without breaking siblings.
+        kw_out = self.invoke("about", "eq", "let", "mod", "Nat.add_comm", ok=False)
+        kw_positions = [
+            kw_out.index("Require Import Corelib.Init.Logic."),
+            kw_out.index("let: not found"),
+            kw_out.index("Nat.modulo"),
+            kw_out.index("Require Import Stdlib.Arith.PeanoNat."),
+        ]
+        self.assertEqual(kw_positions, sorted(kw_positions))
