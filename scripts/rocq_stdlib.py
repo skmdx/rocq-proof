@@ -390,10 +390,13 @@ def locate(target: str) -> str:
     return f'Locate "{notation}".'
 
 
-def describe(job: "Project", context: Path, targets: list[str], *, standard: bool = False):
+def describe(job: "Project", context: Path, targets: list[str], *,
+             standard: bool = False, universes: bool = False):
     """Load one prefix per batch. Isolate a failing name if Rocq aborts the query."""
     commands = [f"Check @{name}. About {name}." if NAME.fullmatch(name) else locate(name)
                 for name in targets]
+    if universes:
+        commands.insert(0, "Set Printing Universes.")
     if standard:
         commands.append("Print Libraries.")
     try:
@@ -403,7 +406,7 @@ def describe(job: "Project", context: Path, targets: list[str], *, standard: boo
     except ProofError as error:
         if len(targets) > 1:
             for name in targets:
-                yield from describe(job, context, [name], standard=standard)
+                yield from describe(job, context, [name], standard=standard, universes=universes)
             return
         name = targets[0]
         if not NAME.fullmatch(name):
@@ -418,10 +421,12 @@ def describe(job: "Project", context: Path, targets: list[str], *, standard: boo
             locations, = query(job, context, [f"Locate {name}."])
             full = re.search(r"^(?:Constant|Inductive|Constructor) (\S+)", locations, re.M)
             if full and full[1] != name and NAME.fullmatch(full[1]):
-                yield from describe(job, context, [full[1]], standard=True)
+                yield from describe(job, context, [full[1]], standard=True, universes=universes)
                 return
         yield name, None
         return
+    if universes:
+        answers = answers[1:]
     libraries = set(answers.pop().split()) if standard else set()
     for name, info in zip(targets, answers, strict=True):
         if "Unknown notation" in info:
@@ -471,14 +476,15 @@ def about(job: "Project", staged: list[Path]) -> None:
         library = library_name(src, args.maps)
         prefix, _, module = library.rpartition(".")
         require = (f"From {prefix} " if prefix else "") + f"Require {module}."
-        answers = describe(job, environment(job, [require]), [hit["name"] for hit in hits])
+        answers = describe(job, environment(job, [require]), [hit["name"] for hit in hits],
+                           universes=args.universes)
         for hit, (name, info) in zip(hits, answers, strict=True):
             print(f"{src}:{hit['line']}  {name}")
             print(info or f"{hit['statement']} (source)")
 
     if remaining:
         context = args.file or prelude(job, inspect=True)
-        for name, info in describe(job, context, remaining, standard=not args.file):
+        for name, info in describe(job, context, remaining, standard=not args.file, universes=args.universes):
             if info:
                 print(info)
             elif name not in local_notation:

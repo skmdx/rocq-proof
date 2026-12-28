@@ -42,9 +42,25 @@ def project_path(path: Path) -> Path:
 DEFAULT_TIMEOUT = 120.0
 
 PRINT_ASSUMPTIONS_RE = re.compile(rf"{SENTENCE_START}Print\s+Assumptions\s+[\w'.]+\s*\.")
+LINE_OR_END_RE = re.compile(r"end|[1-9][0-9]*")
+ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 # Earlier stamps did not identify which object passed the assumptions audit.
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
+
+
+def _short_command(command: str, limit: int = 60) -> str:
+    compact = " ".join(command.split())
+    return compact if len(compact) <= limit else compact[:limit - 1] + "…"
+
+
+def _clean_command_error(raw: str, marker: str) -> str:
+    loc_re = re.compile(rf'^File "\./{re.escape(marker)}\.v",[^\n]*:\n?', re.MULTILINE)
+    matches = list(loc_re.finditer(raw))
+    tail = raw[matches[-1].end():] if matches else raw
+    if match := ERROR_RE.search(tail):
+        tail = match.group()
+    return loc_re.sub("", tail).strip() or "command failed"
 
 
 def default_jobs() -> int:
@@ -427,17 +443,20 @@ class Project:
         print(f"verified {len(graph)} modules: {self.built} built, {self.reused} cached "
               f"({time.monotonic() - start:.2f}s)")
 
+    def _run_repl(self, target: Path, script: list[str], marker: str) -> subprocess.CompletedProcess:
+        query = self.tree / f"{marker}.v"
+        query.write_text("\n".join(script) + "\n")
+        # Bare filenames can resolve to a library source (e.g. Syntax.v).
+        return self.run("repl", "-q", "-batch", *self.flags, "-topfile", str(target),
+                        "-l", f"./{target}", "-l", f"./{query.name}", allow_failure=True)
+
     def query(self, target: Path, lines: list[str], marker: str,
               steps: list[Trial] | None = None) -> tuple[str, list[Step]]:
         """Load the prefix once, separating its output from the query responses."""
-        query = self.tree / f"{marker}.v"
-        commands = [f"About {marker}.", *lines, *trial_commands(steps or [], marker)]
-        query.write_text("\n".join(commands) + "\n")
+        script = [f"About {marker}.", *lines, *trial_commands(steps or [], marker)]
         timed_out = False
         try:
-            # Bare filenames can resolve to a library source (e.g. Syntax.v).
-            result = self.run("repl", "-q", "-batch", *self.flags, "-topfile", str(target),
-                              "-l", f"./{target}", "-l", f"./{query.name}", allow_failure=True)
+            result = self._run_repl(target, script, marker)
             raw, failed = result.stdout, bool(result.returncode)
         except RocqTimeout as error:
             if not steps or marker_text(marker + "Step") not in error.output:
@@ -519,6 +538,91 @@ class Project:
         if not names:
             output.admitted = count_admitted(data)
 
+    def _probe_commands(self, target: Path, output: Report) -> None:
+        commands = self.args.commands
+        remaining_tactics = self.args.tactics
+        succeeded: list[str] = []
+        outputs: list[str] = []
+        errors: list[str] = []
+        pos = 0
+
+        try:
+            while pos < len(commands) or remaining_tactics:
+                marker = new_marker()
+                pending = commands[pos:]
+                # Replay prior succeeded commands before the start marker so their
+                # state stays active while suppressing duplicate output.
+                script = [*succeeded, f"About {marker}."]
+                if pending:
+                    script.append(f"\nAbout {marker}Next.\n".join(pending))
+                if remaining_tactics:
+                    script.extend(trial_commands(remaining_tactics, marker))
+
+                timed_out = False
+                try:
+                    result = self._run_repl(target, script, marker)
+                    raw, failed = result.stdout, bool(result.returncode)
+                except RocqTimeout as error:
+                    if marker_text(marker) not in error.output:
+                        raise
+                    raw, failed, timed_out = error.output, True, True
+
+                _, sep, after = raw.partition(marker_text(marker))
+                if not sep:
+                    raise ProofError(raw.strip() or "prefix failed")
+
+                evars_marker = marker_text(marker + "Evars")
+                if remaining_tactics and evars_marker in after:
+                    cmd_text, _, trial_tail = after.partition(evars_marker)
+                    if pending:
+                        parts = cmd_text.split(marker_text(marker + "Next"))
+                        if len(parts) != len(pending):
+                            raise ProofError("missing response separator in Rocq query")
+                        succeeded.extend(pending)
+                        outputs.extend(part.strip() for part in parts)
+                        pos = len(commands)
+                    if marker_text(marker + "Step") not in trial_tail:
+                        if timed_out:
+                            raise RocqTimeout(f"timeout after {self.args.timeout}s", raw.encode())
+                        errors.append(_clean_command_error(trial_tail, marker))
+                        break
+                    trial_input = evars_marker + trial_tail
+                    if timed_out:
+                        trial_input = f"{trial_input}\ntimeout after {self.args.timeout}s"
+                    _, trials = read_trials(trial_input, remaining_tactics, marker, failed, timed_out)
+                    output.steps.extend(trials)
+                    remaining_tactics = remaining_tactics[len(trials):]
+                    continue
+
+                if not pending:
+                    raise ProofError("missing initial proof state")
+
+                parts = after.split(marker_text(marker + "Next"))
+                if not failed:
+                    if len(parts) != len(pending):
+                        raise ProofError("missing response separator in Rocq query")
+                    succeeded.extend(pending)
+                    outputs.extend(part.strip() for part in parts)
+                    pos = len(commands)
+                    continue
+
+                if len(parts) > len(pending):
+                    raise ProofError("unexpected response separator in Rocq query")
+                passed = len(parts) - 1
+                succeeded.extend(pending[:passed])
+                outputs.extend(part.strip() for part in parts[:passed])
+                failed_index = pos + passed
+                failed_cmd = pending[passed]
+                detail = (f"timeout after {self.args.timeout}s" if timed_out
+                          else _clean_command_error(parts[passed], marker))
+                errors.append(f"-e {failed_index + 1} ({_short_command(failed_cmd)}): {detail}")
+                pos = failed_index + 1
+        finally:
+            output.output = "\n\n".join(text for text in outputs if text) or None
+
+        if errors:
+            raise ProofError("\n".join(errors))
+
     def probe(self, target: Path, data: bytes, output: Report) -> None:
         offset = len(data)
         if self.args.at is None:
@@ -539,24 +643,23 @@ class Project:
                 items.append((index, parsed[0], parsed[1][0]))
             output.goals = render_selected_goals(total, items)
             return
+        if self.args.commands:
+            self._probe_commands(target, output)
+            return
         marker = new_marker()
-        lines = self.args.commands or ["Show."]
         # A syntax error or timeout aborts rocq repl. Resume only untried
-        # candidates, re-running the same prefix and initial query commands.
+        # candidates, re-running the same prefix.
         remaining = self.args.tactics
         while True:
             try:
-                response, trials = self.query(target, lines, marker, remaining)
+                response, trials = self.query(target, ["Show."], marker, remaining)
             except ProofError as error:
-                if not self.args.commands and not remaining and "This command requires an open proof" in str(error):
+                if not remaining and "This command requires an open proof" in str(error):
                     output.goals = "no open proof"
                     return
                 raise
             if not output.steps:
-                if self.args.commands:
-                    output.output = response
-                else:
-                    output.goals = response
+                output.goals = response
             output.steps.extend(trials)
             remaining = remaining[len(trials):]
             if not remaining:
@@ -571,7 +674,8 @@ def arguments() -> argparse.Namespace:
 
     about = sub.add_parser("about", help="inspect types, arguments and notation scopes", allow_abbrev=False)
     about.add_argument("targets", nargs="+", metavar="TARGET")
-    about.add_argument("--in", dest="context", metavar="FILE.v[:LINE]")
+    about.add_argument("--in", dest="context", metavar="FILE.v[:LINE|:end]")
+    about.add_argument("--universes", action="store_true", help="print universe levels and constraints")
     search = sub.add_parser("search", help="find declarations by name or type", allow_abbrev=False)
     search.add_argument("query", nargs="*", metavar="QUERY")
     search.add_argument("-q", "--query", dest="queries", action="append", nargs="+", metavar="QUERY",
@@ -699,16 +803,16 @@ def normalize_paths(args: argparse.Namespace) -> None:
         elif args.mode == "about":
             args.file = None
             if args.context:
-                filename, colon, line = args.context.partition(":")
-                if colon and not line.isdigit():
-                    raise ProofError("expected FILE.v[:LINE]")
-                args.file, args.at = Path(filename), line or "end"
+                filename, colon, at = args.context.partition(":")
+                if colon and (not filename.endswith(".v") or not LINE_OR_END_RE.fullmatch(at)):
+                    raise ProofError("expected FILE.v[:LINE|:end]")
+                args.file, args.at = Path(filename), at or "end"
         elif args.mode == "search":
             args.file = args.module = None
             if args.context:
                 filename, colon, at = args.context.partition(":")
                 if colon:
-                    if not filename.endswith(".v") or not (at == "end" or re.fullmatch(r"[1-9][0-9]*", at)):
+                    if not filename.endswith(".v") or not LINE_OR_END_RE.fullmatch(at):
                         raise ProofError("expected FILE.v[:LINE|:end] or MODULE")
                     args.file, args.at = Path(filename), at
                 elif args.context.endswith(".v"):

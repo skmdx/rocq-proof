@@ -531,6 +531,105 @@ class StdlibTest(ProofCLI):
             self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", out)
 
 
+class AboutUnitTest(unittest.TestCase):
+    def _make_job(self, root: Path):
+        args = types.SimpleNamespace(root=root, maps=[], timeout=30.0, jobs=1, rebuild=False)
+        return types.SimpleNamespace(tree=root, coqlib=root / "no-coqlib", args=args)
+
+    def test_describe_universes_prepends_flag_and_isolates_failure(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            calls = []
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                if any("missing" in c for c in commands):
+                    if commands == ['Locate "missing".']:
+                        return ["Unknown notation"]
+                    if commands == ["Locate missing."]:
+                        return ["No object of basename missing"]
+                    raise diagnostics.ProofError("Error: The reference missing was not found.")
+                return [
+                    "",
+                    ("@eq : forall A : Type@{eq.u0}, A -> A -> Prop\n"
+                     "Expands to: Inductive Corelib.Init.Logic.eq"),
+                    "Loaded library files:\nCorelib.Init.Logic",
+                ]
+
+            job.query_each = fake_query_each
+            results = list(stdlib.describe(job, Path("Ctx.v"), ["eq", "missing"],
+                                           standard=True, universes=True))
+            self.assertEqual(calls[0], [
+                "Set Printing Universes.",
+                "Check @eq. About eq.",
+                "Check @missing. About missing.",
+                "Print Libraries.",
+            ])
+            self.assertEqual(calls[1], [
+                "Set Printing Universes.",
+                "Check @eq. About eq.",
+                "Print Libraries.",
+            ])
+            self.assertEqual(calls[2], [
+                "Set Printing Universes.",
+                "Check @missing. About missing.",
+                "Print Libraries.",
+            ])
+            self.assertEqual(results[0][0], "eq")
+            self.assertIn("Type@{eq.u0}", results[0][1])
+            self.assertIn("Require Import Corelib.Init.Logic.", results[0][1])
+            self.assertEqual(results[1], ("missing", None))
+
+    def test_describe_universes_forwarded_on_short_name_locate(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            calls = []
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                if commands == ["Set Printing Universes.", "Check @short_id. About short_id.", "Print Libraries."]:
+                    raise diagnostics.ProofError("Error: The reference short_id was not found.")
+                if commands == ['Locate "short_id".']:
+                    return ["Unknown notation"]
+                if commands == ["Locate short_id."]:
+                    return ["Constant Stdlib.Demo.short_id"]
+                return [
+                    "",
+                    "Stdlib.Demo.short_id : Type@{u}\nExpands to: Constant Stdlib.Demo.short_id",
+                    "Loaded library files:\nStdlib.Demo",
+                ]
+
+            job.query_each = fake_query_each
+            results = list(stdlib.describe(job, Path("Ctx.v"), ["short_id"],
+                                           standard=True, universes=True))
+            self.assertEqual(calls[-1], [
+                "Set Printing Universes.",
+                "Check @Stdlib.Demo.short_id. About Stdlib.Demo.short_id.",
+                "Print Libraries.",
+            ])
+            self.assertEqual(results[0][0], "Stdlib.Demo.short_id")
+            self.assertIn("Type@{u}", results[0][1])
+
+    def test_about_in_parsing_validation(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws).resolve()
+            (root / "Example.v").write_text("Definition x := 1.\n")
+            for ctx, expected_at in [("Example.v", "end"), ("Example.v:end", "end"), ("Example.v:1", "1")]:
+                with self.subTest(context=ctx):
+                    args = types.SimpleNamespace(mode="about", root=root, context=ctx, targets=["x"])
+                    proof.normalize_paths(args)
+                    self.assertEqual(args.file, Path("Example.v"))
+                    self.assertEqual(args.at, expected_at)
+            for bad in ("Example.v:0", "Example.v:01", "Example.v:-1", "Example.v:",
+                        "Example.v:abc", "Example.v:1:0", ":end", "Example.txt:end"):
+                with self.subTest(bad=bad), self.assertRaises(diagnostics.ProofError) as ctx:
+                    args = types.SimpleNamespace(mode="about", root=root, context=bad, targets=["x"])
+                    proof.normalize_paths(args)
+                self.assertEqual(str(ctx.exception), "expected FILE.v[:LINE|:end]")
+
+
 class AboutTest(ProofCLI):
     def test_project_source_then_cached_and_prefix(self):
         sub = self.root / "sub"
@@ -567,3 +666,57 @@ class AboutTest(ProofCLI):
             self.assertIn(part, out)
         self.file.write_text('From Stdlib Require Import Arith.PeanoNat.\n')
         self.assertIn("Nat.modulo", self.invoke("about", "mod", "--in", "Example.v"))
+
+    def test_about_in_end_and_validation(self):
+        help_out = self.invoke("about", "--help")
+        self.assertIn("FILE.v[:LINE|:end]", help_out)
+        self.assertIn("--universes", help_out)
+
+        self.file.write_text("Definition a := 1.\nDefinition b := a + 1.\n")
+        self.assertIn("b: not found", self.invoke("about", "b", "--in", "Example.v:1", ok=False))
+        end_out = self.invoke("about", "b", "--in", "Example.v:end")
+        self.assertIn("b : nat", end_out)
+        self.assertIn("Expands to: Constant Example.b", end_out)
+
+        for bad in ("Example.v:0", "Example.v:foo", "Example.v:", "Example.v:1:0"):
+            with self.subTest(bad=bad):
+                err = self.invoke("about", "b", "--in", bad, ok=False)
+                self.assertIn("expected FILE.v[:LINE|:end]", err)
+
+    def test_about_universes_standard_project_in_and_error_isolation(self):
+        plain = self.invoke("about", "eq")
+        self.assertNotIn("Type@{", plain)
+
+        std = self.invoke("about", "--universes", "eq")
+        self.assertIn("Type@{eq.u0}", std)
+        self.assertIn("Require Import Corelib.Init.Logic.", std)
+
+        # Single-target error isolation preserves --universes on succeeding targets.
+        isolated = self.invoke("about", "--universes", "eq", "RocqProofUnknown", ok=False)
+        self.assertIn("Type@{eq.u0}", isolated)
+        self.assertIn("Require Import Corelib.Init.Logic.", isolated)
+        self.assertIn("RocqProofUnknown: not found", isolated)
+
+        # Works for both compiled project declarations and --in FILE.v[:LINE|:end].
+        sub = self.root / "sub"
+        sub.mkdir()
+        (sub / "_CoqProject").write_text("-Q . Demo\n")
+        source = sub / "Base.v"
+        source.write_text(
+            "Polymorphic Definition poly_id {A : Type} (x : A) : A := x.\n"
+            "Goal forall (A : Type) (x : A), poly_id x = x.\n"
+            "Proof. intros A x.\n"
+            "reflexivity. Qed.\n"
+        )
+        self.invoke("check", str(source))
+        proj = self.invoke("about", "--universes", "poly_id", "--root", "sub")
+        self.assertIn("Type@{", proj)
+        self.assertIn("Demo.Base.poly_id", proj)
+
+        in_end = self.invoke("about", "--universes", "poly_id", "--in", f"{source}:end")
+        self.assertIn("Type@{", in_end)
+        self.assertIn("poly_id is universe polymorphic", in_end)
+
+        in_line = self.invoke("about", "--universes", "A", "poly_id", "--in", f"{source}:4")
+        self.assertIn("Type@{", in_line)
+        self.assertRegex(in_line, r"\bA\s*:\s*Type@\{")

@@ -3,14 +3,21 @@
 import importlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from proof_cli import ProofCLI, TOOL
 
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     assumptions = importlib.import_module("rocq_assumptions")
+    diagnostics = importlib.import_module("rocq_diagnostics")
+    proof = importlib.import_module("rocq_proof")
+    source = importlib.import_module("rocq_source")
 
 
 class KernelContextTest(unittest.TestCase):
@@ -28,6 +35,163 @@ class KernelContextTest(unittest.TestCase):
                        clean.replace("not allowed", "allowed"), clean.split("\n", 1)[1]):
             with self.subTest(log=broken), self.assertRaises(assumptions.ProofError):
                 assumptions.require_safe_context(assumptions.parse_kernel_context(broken), [])
+
+
+class ProbeCommandsUnitTest(unittest.TestCase):
+    def _make_job(self, root: Path, commands: list[str], tactics: list[str] | None = None):
+        args = types.SimpleNamespace(
+            mode="probe", root=root, maps=[], file=Path("Example.v"), at="end",
+            goals=[], commands=commands,
+            tactics=[source.parse_trial(t) for t in (tactics or [])],
+            timeout=30.0, jobs=1, rebuild=False,
+        )
+        return proof.Project(root, root / "cache", args)
+
+    def test_fast_path_single_invocation_and_output_separation(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Set Printing Universes.", "Check nat.", "Check bool."])
+            calls = []
+
+            def fake_repl(target, script, marker):
+                calls.append((target, list(script), marker))
+                stdout = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    "bool\n     : Set\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(report.output, "nat\n     : Set\n\nbool\n     : Set")
+
+    def test_mid_batch_failure_stateful_replay_and_clean_errors(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            cmds = ["Set Printing Universes.", "Check nat.", "Check nat. Check bad_id.", "Check @eq."]
+            job = self._make_job(root, cmds)
+            scripts = []
+
+            def fake_repl(target, script, marker):
+                scripts.append(list(script))
+                if len(scripts) == 1:
+                    stdout = (
+                        f"{diagnostics.marker_text(marker)}\n"
+                        f"{diagnostics.marker_text(marker + 'Next')}\n"
+                        "nat\n     : Set\n"
+                        f"{diagnostics.marker_text(marker + 'Next')}\n"
+                        "nat\n     : Set\n"
+                        f'File "./{marker}.v", line 6, characters 11-17:\n'
+                        "Error: The reference bad_id was not found in the current environment.\n"
+                    )
+                    return subprocess.CompletedProcess(["rocq"], 1, stdout=stdout)
+                # Replay runs succeeded commands before About <marker>., suppressing duplicate stdout.
+                stdout = (
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker)}\n"
+                    "@eq\n     : forall A : Type@{eq.u0}, A -> A -> Prop\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(len(scripts), 2)
+            # Second script replays only succeeded commands 0..1 before the resume marker.
+            self.assertEqual(scripts[1][:2], ["Set Printing Universes.", "Check nat."])
+            self.assertTrue(scripts[1][2].startswith("About "))
+            self.assertEqual(scripts[1][3], "Check @eq.")
+            self.assertEqual(report.output.count("nat\n     : Set"), 1)
+            self.assertIn("Type@{eq.u0}", report.output)
+            err = str(ctx.exception)
+            self.assertEqual(
+                err,
+                "-e 3 (Check nat. Check bad_id.): Error: The reference bad_id was not found in the current environment.",
+            )
+            self.assertNotIn("RocqProof", err)
+
+    def test_prefix_failure_reports_cleanly_without_retry(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Check nat.", "Check bool."])
+            calls = []
+
+            def fake_repl(target, script, marker):
+                calls.append(script)
+                return subprocess.CompletedProcess(
+                    ["rocq"], 1,
+                    stdout='File "./Example.v", line 1, characters 0-9:\nError: prefix failure.\n',
+                )
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(report.output)
+            self.assertIn("prefix failure.", str(ctx.exception))
+            self.assertNotIn("RocqProof", str(ctx.exception))
+
+    def test_multiple_failures_and_try_compatibility(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            cmds = ["intros n.", "Check bad1.", "Check n.", "Check bad2."]
+            job = self._make_job(root, cmds, tactics=["reflexivity"])
+            scripts = []
+
+            def fake_repl(target, script, marker):
+                scripts.append(list(script))
+                if len(scripts) == 1:
+                    stdout = (
+                        f"{diagnostics.marker_text(marker)}\n"
+                        f"{diagnostics.marker_text(marker + 'Next')}\n"
+                        f'File "./{marker}.v", line 4, characters 6-10:\n'
+                        "Error: bad1 not found.\n"
+                    )
+                    return subprocess.CompletedProcess(["rocq"], 1, stdout=stdout)
+                if len(scripts) == 2:
+                    stdout = (
+                        f"{diagnostics.marker_text(marker)}\n"
+                        "n\n     : nat\n"
+                        f"{diagnostics.marker_text(marker + 'Next')}\n"
+                        f'File "./{marker}.v", line 5, characters 6-10:\n'
+                        "Error: bad2 not found.\n"
+                    )
+                    return subprocess.CompletedProcess(["rocq"], 1, stdout=stdout)
+                stdout = (
+                    "n\n     : nat\n"
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f"{diagnostics.marker_text(marker + 'Evars')}\n"
+                    "No existential variables.\n"
+                    f"{diagnostics.marker_text(marker + 'Step')}\n"
+                    f"{marker}Progress 0\n"
+                    f"{diagnostics.marker_text(marker + 'Goals')}\n"
+                    "No more goals.\n"
+                    f"{diagnostics.marker_text(marker + 'Evars')}\n"
+                    "No existential variables.\n"
+                    f"{diagnostics.marker_text(marker + 'End')}\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(len(scripts), 3)
+            self.assertEqual(scripts[2][:2], ["intros n.", "Check n."])
+            self.assertEqual(report.output, "n\n     : nat")
+            self.assertEqual(len(report.steps), 1)
+            self.assertEqual(report.steps[0].status, "solved")
+            self.assertEqual(
+                str(ctx.exception),
+                "-e 2 (Check bad1.): Error: bad1 not found.\n-e 4 (Check bad2.): Error: bad2 not found.",
+            )
 
 
 class RocqProofTest(ProofCLI):
@@ -84,6 +248,82 @@ class RocqProofTest(ProofCLI):
         self.assertIn("n = n", out)
         self.assertIn("try 1 solved", out)
         self.invoke("probe", "Example.v:3", "-e", "Check unknown_name.", ok=False)
+
+    def test_probe_e_stateful_error_isolation_and_no_temp_leak(self):
+        # Stateful commands survive a mid-batch failure, prior stdout stays on stdout
+        # (not duplicated on replay or mixed into stderr), and internal query paths never leak.
+        self.file.write_text("Definition x := 1.\n")
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.run(
+                [sys.executable, TOOL, "probe", "Example.v:end",
+                 "-e", "Check nat.",
+                 "-e", "Set Printing Universes.",
+                 "-e", "From Stdlib Require Import ZArith.",
+                 "-e", "Check unknown_probe_id.",
+                 "-e", "Check @eq.",
+                 "-e", "Check Z.add_comm."],
+                cwd=self.root, env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.count(": Set"), 1, proc.stdout)
+        self.assertIn("Type@{eq.u0}", proc.stdout)
+        self.assertIn("Z.add_comm", proc.stdout)
+        self.assertIn("-e 4 (Check unknown_probe_id.): Error:", proc.stderr)
+        self.assertIn("unknown_probe_id", proc.stderr)
+        self.assertNotIn("nat", proc.stderr)
+        self.assertNotIn("RocqProof", proc.stdout + proc.stderr)
+
+        # Stateful tactic replay works across a failing -e and stays compatible with --try.
+        self.file.write_text("Goal forall n : nat, n = n.\nProof.\n")
+        out = self.invoke(
+            "probe", "Example.v:end",
+            "-e", "intros n.", "-e", "Check bad_probe_id.", "-e", "Check n.",
+            "--try", "reflexivity", ok=False,
+        )
+        self.assertRegex(out, r"\bn\s*:\s*nat\b")
+        self.assertIn("try 1 solved: reflexivity", out)
+        self.assertIn("-e 2 (Check bad_probe_id.): Error:", out)
+        self.assertNotIn("RocqProof", out)
+
+        # Prefix failures report cleanly without executing or retrying -e commands.
+        self.file.write_text("Definition broken := missing_prefix_ident.\n")
+        prefix_err = self.invoke(
+            "probe", "Example.v:end", "-e", "Check nat.", "-e", "Check bool.", ok=False,
+        )
+        self.assertIn("missing_prefix_ident", prefix_err)
+        self.assertNotIn("-e 1", prefix_err)
+        self.assertNotIn("bool", prefix_err)
+        self.assertNotIn("RocqProof", prefix_err)
+
+        # Fast path: all succeeding -e commands + --try finish in a single rocq repl call.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            rel = Path("Fast.v")
+            (tree / rel).write_text("Goal forall n : nat, n = n.\nProof.\n")
+            args = types.SimpleNamespace(
+                mode="probe", root=tree, maps=[], file=rel, at="end", goals=[],
+                commands=["intros n.", "Check n.", "Show."],
+                tactics=[source.parse_trial("reflexivity")],
+                timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, proof.cache_dir(), args)
+            calls = []
+            orig_repl = job._run_repl
+
+            def spy_repl(target, script, marker):
+                calls.append(list(script))
+                return orig_repl(target, script, marker)
+
+            job._run_repl = spy_repl
+            report = diagnostics.Report("probe", str(rel))
+            job.probe(rel, (tree / rel).read_bytes(), report)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("n = n", report.output)
+            self.assertEqual(len(report.steps), 1)
+            self.assertEqual(report.steps[0].status, "solved")
 
     def test_probe_after_bullet(self):
         self.file.write_text("Goal True /\\ False.\nProof. split.\n  - exact I.\n  - exact I.\n")
