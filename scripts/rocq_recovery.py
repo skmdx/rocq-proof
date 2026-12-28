@@ -244,6 +244,8 @@ def suggestions(name: str, items) -> list[str]:
 
     def ranked():
         for item in items:
+            if item["name"] == "-":
+                continue
             label = item["name"].split(".")[-1].casefold()
             if label == query:
                 yield 0, 0, describe(item)

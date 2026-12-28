@@ -1020,3 +1020,38 @@ class AboutTest(ProofCLI):
             "Expands to: Constant ExtLib.ExtMod.id_unit",
             self.invoke("about", "id_unit", "--in", f"{main}:end", *cli_flags),
         )
+
+    def test_quoted_notation_search_and_about(self):
+        self.file.write_text(
+            "Module M.\n"
+            '  Notation "x ⋅ᵣ a" := (x + a) (at level 50).\n'
+            '  Infix "@@" := plus (at level 50).\n'
+            "  Notation Arr n := (n + 1).\n"
+            "End M.\n"
+        )
+        out = self.invoke("outline", "Example.v")
+        self.assertIn('Example.v:2  -  Notation "x ⋅ᵣ a" := (x + a) (at level 50)', out)
+        self.assertIn('Example.v:3  -  Infix "@@" := plus (at level 50)', out)
+        self.assertIn("Example.v:4  Example.M.Arr  Notation Arr n := (n + 1)", out)
+        self.assertNotIn("Example.M.x", out)
+
+        # search filters quoted notations by candidate module and never matches placeholder '-'.
+        hit = self.invoke("search", '"⋅ᵣ"', "--in", "M")
+        self.assertIn('Example.v:2  -  Notation "x ⋅ᵣ a" := (x + a) (at level 50)', hit)
+        self.assertEqual(self.invoke("search", '"-"', "--in", "Example.v"), "No matching declarations\n")
+        self.assertIn("Example.v:4  Example.M.Arr", self.invoke("search", "Arr", "--in", "M"))
+
+        # Verify source_matches directly on module filtering and '-' non-matching.
+        items = list(stdlib.candidates(self.root, [Path("Example.v")], []))
+        self.assertEqual(stdlib.source_matches(items, ["⋅ᵣ"], "Other"), ([], []))
+        self.assertEqual(stdlib.source_matches(items, ["-"], "M"), ([], []))
+        names, sigs = stdlib.source_matches(items, ["⋅ᵣ"], "M")
+        self.assertEqual(names, [])
+        self.assertEqual([item["line"] for item in sigs], [2])
+
+        # about resolves quoted notations by statement and unquoted abbreviations by qualified name.
+        about_not = self.invoke("about", "⋅ᵣ", "@@")
+        self.assertIn('Example.v:2  Notation "x ⋅ᵣ a" := (x + a) (at level 50)', about_not)
+        self.assertIn('Example.v:3  Infix "@@" := plus (at level 50)', about_not)
+        about_abbr = self.invoke("about", "Arr")
+        self.assertIn("Example.v:4  Notation Arr n := (n + 1) (source)", about_abbr)
