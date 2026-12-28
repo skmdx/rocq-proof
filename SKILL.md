@@ -37,7 +37,7 @@ Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプ�
 
 ## 検証範囲を選ぶ
 
-- **定理の仮定**を確認するには `rocq-proof check File.v --closed lemma1 lemma2` または `rocq-proof verify --closed ...` を使う。**手動の `Print Assumptions` は全面禁止**（`.v` ソースへの直書き、一時 `Audit.v` / `rocq repl` 実行、`probe -e 'Print Assumptions ...'` のいずれも禁止し、`verify` と `probe -e` は検出時にエラー終了する）。
+- **定理・全宣言の仮定**を確認するには `rocq-proof check File.v --closed lemma1 lemma2`・`rocq-proof check File.v --closed-all`、または `rocq-proof verify --closed ...` / `--closed-all FILE.v|DIR` を使う。**手動の `Print Assumptions` および宣言名抽出のための手動 `rocq compile`/`Print Module` は禁止**（`.v` ソースへの直書き、一時 `Audit.v` / `rocq repl` 実行、`probe -e 'Print Assumptions ...'` のいずれも禁止し、`verify` と `probe -e` は検出時にエラー終了する）。
 - **変更の影響**は `rocq-proof verify --dependents Common.v` で変更元から利用先まで、対象を絞るなら `rocq-proof verify A.v B.v` で指定モジュールと必要な依存先をビルドする。全体監査は省略する。`--closed` を付けると対象のカーネルと仮定も検査する。
 - **最終検証**は指定のハーネス、またはプロジェクト全体に対して次を実行する。増分診断や部分ビルドだけで全体の成立を報告しない。
 
@@ -47,7 +47,7 @@ rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v Demo.Main.s
 
 全体の `verify` は、まず公理などの仮定・`Admitted`・検査回避・ソース内 `Print Assumptions` を検出する。`--entry FILE.v ...` は指定した入口からの到達性、`--no-section-vars [PREFIX ...]` は全体または指定パス以下のセクション変数も検査する。違反時はビルド前に終了する。規模・証明の重複候補・ファイル分割の警告は見直しの目安にする。
 
-合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べ、実際に依存した公理一覧を `(axioms: <none>|...)` として表示する（ファイル指定時に Theorem・Corollary が無ければ失敗し、トップレベルの `Lemma`・`Proposition`・`Fact`・`Remark` 候補をヒント表示する）。公理を許可する場合だけ `--allow-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
+合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べ、`--closed-all` はファイル（またはディレクトリ配下）の全宣言（`Definition`・`Lemma`・`Local` 宣言・`Record`/構成子/射影・帰納原理等を含む）を一括検査して実際に依存した公理一覧を `(axioms: <none>|...)` として表示する（`--closed FILE.v` で Theorem・Corollary が無ければ失敗し、トップレベルの `Lemma`・`Proposition`・`Fact`・`Remark` 候補をヒント表示する）。定理の実依存まで許可する公理には `--allow-axiom Full.Name ...`、外部ライブラリの未使用公理を `rocq check` 側のみで許可し `--closed`/`--closed-all` での実依存は禁止したい場合は `--allow-kernel-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
 
 ### CI と計測
 

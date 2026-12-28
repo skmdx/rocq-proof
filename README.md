@@ -31,9 +31,9 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 | `outline` | `.v` ファイル・ディレクトリの公開宣言一覧（`--kind` 絞り込み対応、証明本体抜き） | `rocq-proof outline Syntax.v Typing.v`<br>`rocq-proof outline src --kind Theorem` |
 | `about` | シンボルの型・暗黙引数・定義元、演算子記法のスコープ・宇宙制約確認 | `rocq-proof about Nat.add_comm '+' mod`<br>`rocq-proof about --universes lem --in File.v:end` |
 | `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索（`-q` で 1 起動バッチ検索、`--in File.v:LINE` で未コンパイル文脈検索） | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)' --in File.v:42`<br>`rocq-proof search -q add_succ -q '(_ && _ = _)' --limit 5` |
-| `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --slow` |
+| `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --closed-all`<br>`rocq-proof check File.v --slow` |
 | `probe` | 指定位置のゴール表示（`--goal N` で任意サブゴールの仮定表示）・タクティク候補の独立比較 | `rocq-proof probe File.v:42`<br>`rocq-proof probe File.v:42 --goal 2 --goal 4`<br>`rocq-proof probe File.v:42 --try 'rewrite H' --try 'lia'` |
-| `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify --dependents Common.v`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v`<br>`rocq-proof verify --static --entry Entry.v --json` |
+| `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify --dependents Common.v`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed-all src`<br>`rocq-proof verify --static --entry Entry.v --json` |
 | `stop` | 常駐 `rocq-lsp` デーモンの明示停止 | `rocq-proof stop` |
 
 共通オプション（`outline` / `about` / `search` / `check` / `probe` / `verify`）:
