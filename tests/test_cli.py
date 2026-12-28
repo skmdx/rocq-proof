@@ -3,9 +3,11 @@
 import importlib
 import json
 import os
+import io
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -198,7 +200,7 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             report = diagnostics.Report("probe", "Example.v")
             job._probe_commands(Path("Example.v"), report)
             self.assertEqual(len(calls), 1)
-            self.assertEqual(report.output, "nat\n     : Set\n\nbool\n     : Set")
+            self.assertEqual(report.outputs, ["nat\n     : Set", "bool\n     : Set"])
 
     def test_mid_batch_failure_stateful_replay_and_clean_errors(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
@@ -237,8 +239,10 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             self.assertEqual(scripts[1][:2], ["Set Printing Universes.", "Check nat."])
             self.assertTrue(scripts[1][2].startswith("About "))
             self.assertEqual(scripts[1][3], "Check @eq.")
-            self.assertEqual(report.output.count("nat\n     : Set"), 1)
-            self.assertIn("Type@{eq.u0}", report.output)
+            self.assertEqual(
+                report.outputs,
+                ["nat\n     : Set", "@eq\n     : forall A : Type@{eq.u0}, A -> A -> Prop"],
+            )
             err = str(ctx.exception)
             self.assertEqual(
                 err,
@@ -264,7 +268,7 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             with self.assertRaises(diagnostics.ProofError) as ctx:
                 job._probe_commands(Path("Example.v"), report)
             self.assertEqual(len(calls), 1)
-            self.assertIsNone(report.output)
+            self.assertEqual(report.outputs, [])
             self.assertIn("prefix failure.", str(ctx.exception))
             self.assertNotIn("RocqProof", str(ctx.exception))
 
@@ -315,7 +319,7 @@ class ProbeCommandsUnitTest(unittest.TestCase):
                 job._probe_commands(Path("Example.v"), report)
             self.assertEqual(len(scripts), 3)
             self.assertEqual(scripts[2][:2], ["intros n.", "Check n."])
-            self.assertEqual(report.output, "n\n     : nat")
+            self.assertEqual(report.outputs, ["n\n     : nat"])
             self.assertEqual(len(report.steps), 1)
             self.assertEqual(report.steps[0].status, "solved")
             self.assertEqual(
@@ -366,7 +370,7 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             with self.assertRaises(diagnostics.ProofError) as cmd_ctx:
                 job._probe_commands(Path("Example.v"), report)
             self.assertEqual(str(cmd_ctx.exception), "-e 2 (do 10000000 idtac.): timeout after 30.0s")
-            self.assertEqual(report.output, "nat\n     : Set\n\nbool\n     : Set")
+            self.assertEqual(report.outputs, ["nat\n     : Set", "bool\n     : Set"])
             self.assertNotIn("RocqProof", str(cmd_ctx.exception))
 
             # Project.run honors explicit label and defaults to args[-1].
@@ -395,6 +399,37 @@ class ProbeCommandsUnitTest(unittest.TestCase):
                 str(ctx.exception),
                 "manual Print Assumptions in probe -e is forbidden (use `check --closed` or `verify --closed`)",
             )
+
+    def test_verbose_command_output_is_bounded_independently_on_emit(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Print Huge.", "Check nat.", "Check bool."])
+            huge = "BIG_START " + ("z" * 1500) + " BIG_END"
+
+            def fake_repl(target, script, marker):
+                stdout = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f"{huge}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    "bool\n     : Set\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(report.outputs, [huge, "nat\n     : Set", "bool\n     : Set"])
+            out_buf = io.StringIO()
+            with patch.object(sys, "stdout", out_buf):
+                report.emit()
+            rendered = out_buf.getvalue()
+            self.assertIn("BIG_START", rendered)
+            self.assertIn("…", rendered)
+            self.assertIn("BIG_END", rendered)
+            self.assertIn("nat\n     : Set", rendered)
+            self.assertIn("bool\n     : Set", rendered)
 
 
 class RocqProofTest(ProofCLI):
@@ -524,7 +559,8 @@ class RocqProofTest(ProofCLI):
             report = diagnostics.Report("probe", str(rel))
             job.probe(rel, (tree / rel).read_bytes(), report)
             self.assertEqual(len(calls), 1)
-            self.assertIn("n = n", report.output)
+            self.assertEqual(len(report.outputs), 2)
+            self.assertIn("n = n", report.outputs[1])
             self.assertEqual(len(report.steps), 1)
             self.assertEqual(report.steps[0].status, "solved")
 
@@ -864,10 +900,12 @@ class RocqProofTest(ProofCLI):
         # check --closed-all verifies all declarations (including Local Lemma and Definition)
         # while allowing Dep.ax_unused only in rocq check.
         ok_out = self.invoke("check", "Example.v", "--closed-all", *allow)
-        self.assertIn("closed assumptions verified:", ok_out)
-        self.assertIn("declarations (axioms: Dep.ax_used)", ok_out)
-        self.assertNotIn("Dep.ax_unused", ok_out)
-        self.assertIn("rocq check succeeded", ok_out)
+        kernel_line = next(line for line in ok_out.splitlines() if line.startswith("rocq check succeeded"))
+        self.assertIn("Dep.ax_used", kernel_line)
+        self.assertIn("Dep.ax_unused", kernel_line)
+        closed_line = next(line for line in ok_out.splitlines() if line.startswith("closed assumptions verified:"))
+        self.assertIn("declarations (axioms: Dep.ax_used)", closed_line)
+        self.assertNotIn("Dep.ax_unused", closed_line)
         self.assertIn("checked Example.v", ok_out)
 
         # Using a kernel-only axiom in a Local Lemma fails check --closed-all.
@@ -1570,7 +1608,9 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         # check --closed-all also works under -noinit -indices-matter with external axioms split.
         chk = self.invoke("check", str(target), "--closed-all", *allow)
         self.assertIn("declarations (axioms: ExtLib.ExtMod.ext_used)", chk)
-        self.assertIn("rocq check succeeded", chk)
+        chk_kernel = next(line for line in chk.splitlines() if line.startswith("rocq check succeeded"))
+        self.assertIn("ExtLib.ExtMod.ext_used", chk_kernel)
+        self.assertIn("ExtLib.ExtMod.ext_unused", chk_kernel)
         self.assertIn("checked src/Target.v", chk)
 
         # Referencing ext_unused fails both verify --closed-all and check --closed-all.
@@ -1585,6 +1625,268 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         c_fail = self.invoke("check", str(target), "--closed-all", *allow, ok=False)
         self.assertIn("Demo.Target.leak", c_fail)
         self.assertIn("ext_unused", c_fail)
+
+    def test_probe_e_per_command_bounding_and_clean_try_failures(self):
+        self.file.write_text("Goal True.\nProof.\n")
+        # Verbose first -e command is bounded individually without erasing subsequent -e outputs.
+        out = self.invoke(
+            "probe", "Example.v:end",
+            "-e", "Print nat. " * 100,
+            "-e", "Check bool.",
+            "-e", "Print bool. " * 100,
+            "-e", "Check unit.",
+        )
+        self.assertGreaterEqual(out.count("…"), 2)
+        self.assertIn("bool\n     : Set", out)
+        self.assertIn("unit\n     : Set", out)
+
+        # Fatal tactic errors in --try strip synthetic RocqProof<hex>.v paths while preserving the error.
+        try_out = self.invoke("probe", "Example.v:end", "--try", "exact", "--try", "exact I")
+        self.assertIn("try 1 failed: exact", try_out)
+        self.assertIn("Syntax error", try_out)
+        self.assertIn("try 2 solved: exact I", try_out)
+        self.assertNotIn("RocqProof", try_out)
+        self.assertNotIn('File "./', try_out)
+
+    def test_root_override_accepts_root_relative_and_cwd_relative_paths(self):
+        cubical = self.root / "cubical"
+        sub = cubical / "sub"
+        other = self.root / "other"
+        sub.mkdir(parents=True)
+        other.mkdir()
+        (cubical / "_CoqProject").write_text("-Q . Cubical\n")
+        (cubical / "Base.v").write_text("Definition base_val := 1.\n")
+        (sub / "Extra.v").write_text("From Cubical Require Import Base. Definition extra_val := base_val.\n")
+        (cubical / "Geometry.v").write_text(
+            "From Cubical Require Import Base.\n"
+            "From Cubical.sub Require Import Extra.\n"
+            "Theorem ok : extra_val = 1.\n"
+            "Proof. reflexivity. Qed.\n"
+        )
+        (other / "Outside.v").write_text("Theorem outside : True. exact I. Qed.\n")
+
+        # verify: positional, --closed, --closed-all (file and dir), --entry, --dependents.
+        for target in ("Geometry.v", "cubical/Geometry.v"):
+            with self.subTest(verify_target=target):
+                self.assertIn("verified 3 modules", self.invoke("verify", "--root", "cubical", target))
+                closed = self.invoke("verify", "--root", "cubical", "--closed", target)
+                self.assertIn("closed assumptions verified: 1 theorem (axioms: <none>)", closed)
+                closed_all = self.invoke("verify", "--root", "cubical", "--closed-all", target)
+                self.assertIn("closed assumptions verified: 1 declaration (axioms: <none>)", closed_all)
+                static_entry = self.invoke("verify", "--root", "cubical", "--static", "--entry", target)
+                self.assertIn("3 files", static_entry)
+
+        for subdir in ("sub", "cubical/sub"):
+            with self.subTest(closed_all_dir=subdir):
+                out = self.invoke("verify", "--root", "cubical", "--closed-all", subdir)
+                self.assertIn("closed assumptions verified: 1 declaration (axioms: <none>)", out)
+
+        for dep in ("Base.v", "cubical/Base.v"):
+            with self.subTest(dependents=dep):
+                out = self.invoke("verify", "--root", "cubical", "--dependents", dep)
+                self.assertIn("verified 3 modules", out)
+
+        # check, probe, about --in, and search --in all accept both root-relative and CWD-relative paths.
+        for target in ("Geometry.v", "cubical/Geometry.v"):
+            with self.subTest(single_target=target):
+                self.assertIn("checked Geometry.v", self.invoke("check", "--root", "cubical", target))
+                probe_out = self.invoke("probe", "--root", "cubical", f"{target}:end", "-e", "Check ok.")
+                self.assertIn("extra_val = 1", probe_out)
+                about_out = self.invoke("about", "ok", "--root", "cubical", "--in", f"{target}:end")
+                self.assertIn("extra_val = 1", about_out)
+                search_out = self.invoke("search", "extra_val", "--root", "cubical", "--in", f"{target}:end")
+                self.assertIn("Cubical.sub.Extra  extra_val", search_out)
+
+        # Missing files and existing files outside --root still fail cleanly.
+        for cmd in (
+            ("verify", "--root", "cubical", "other/Outside.v"),
+            ("verify", "--root", "cubical", "--closed", "other/Outside.v"),
+            ("verify", "--root", "cubical", "--closed-all", "other"),
+            ("check", "--root", "cubical", "other/Outside.v"),
+            ("check", "--root", "cubical", "Missing.v"),
+            ("probe", "--root", "cubical", "other/Outside.v:end"),
+        ):
+            with self.subTest(rejected=cmd):
+                err = self.invoke(*cmd, ok=False)
+                self.assertIn("under", err)
+
+    def test_check_closed_output_consistency_and_no_premature_closed_on_kernel_reject(self):
+        # Unrelated Admitted / unsafe axiom causes rocq check failure; stdout must never print 'closed:'.
+        self.file.write_text("Lemma good : True. exact I. Qed.\nLemma bad : False. Admitted.\n")
+        rejected = self.invoke("check", "Example.v", "--closed", "good", ok=False)
+        self.assertIn("rocq check rejected unsafe context", rejected)
+        self.assertNotIn("closed:", rejected)
+        self.assertNotIn("rocq check succeeded", rejected)
+
+        # Impredicative Set kernel rejection also never prints a misleading 'closed:' line.
+        imp_dir = self.root / "imp_closed"
+        imp_dir.mkdir()
+        (imp_dir / "_CoqProject").write_text("-arg -impredicative-set\n")
+        imp_f = imp_dir / "Imp.v"
+        imp_f.write_text("Theorem imp_ok : Set. exact (forall X : Set, X -> X). Qed.\n")
+        imp_err = self.invoke("check", str(imp_f), "--closed", "imp_ok", ok=False)
+        self.assertIn("Set is impredicative", imp_err)
+        self.assertNotIn("closed:", imp_err)
+        self.assertNotIn("rocq check succeeded", imp_err)
+
+        # On success, check --closed formats both kernel and actual used axioms consistently with verify.
+        proj = self.root / "axproj"
+        src = proj / "src"
+        src.mkdir(parents=True)
+        (proj / "_CoqProject").write_text("-Q src Demo\n")
+        (src / "Base.v").write_text("Axiom used_ax : True.\nAxiom unused_ax : True.\n")
+        main = src / "Main.v"
+        main.write_text(
+            "From Demo Require Import Base.\n"
+            "Theorem pure : True. exact I. Qed.\n"
+            "Theorem uses_one : True. exact used_ax. Qed.\n"
+        )
+        allow = ("--allow-axiom", "Demo.Base.used_ax", "Demo.Base.unused_ax")
+        pure_out = self.invoke("check", str(main), "--closed", "pure", *allow)
+        self.assertIn("rocq check succeeded (axioms: Demo.Base.unused_ax, Demo.Base.used_ax)", pure_out)
+        self.assertIn("closed: pure (axioms: <none>)", pure_out)
+        self.assertIn("checked src/Main.v", pure_out)
+
+        used_out = self.invoke("check", str(main), "--closed", "pure", "uses_one", *allow)
+        self.assertIn("rocq check succeeded (axioms: Demo.Base.unused_ax, Demo.Base.used_ax)", used_out)
+        self.assertIn("closed: pure, uses_one (axioms: Demo.Base.used_ax)", used_out)
+
+        # Clean file prints <none> for both rocq check and closed / --closed-all.
+        self.file.write_text("Theorem clean : True. exact I. Qed.\n")
+        clean_out = self.invoke("check", "Example.v", "--closed", "clean")
+        self.assertIn("rocq check succeeded (axioms: <none>)", clean_out)
+        self.assertIn("closed: clean (axioms: <none>)", clean_out)
+        clean_all = self.invoke("check", "Example.v", "--closed-all")
+        self.assertIn("rocq check succeeded (axioms: <none>)", clean_all)
+        self.assertIn("closed assumptions verified: 1 declaration (axioms: <none>)", clean_all)
+
+    def test_clean_subcommand_prunes_cache_and_preserves_sessions(self):
+        # Empty cache reports cleanly.
+        self.assertEqual(self.invoke("clean").strip(), "cache already empty")
+        self.assertIn("--max-age-days", self.invoke("clean", "--max-age-days", "-1", ok=False))
+
+        # Populate cache via verify, plus create a simulated live LSP session and non-cache file.
+        self.file.write_text("Theorem ok : True. exact I. Qed.\n")
+        self.invoke("verify")
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        self.assertTrue(list(cache.glob("*.vo")))
+        session_dir = cache / ".session-live"
+        session_dir.mkdir()
+        session_file = session_dir / "Example.v"
+        session_file.write_text("Goal True.\n")
+        keep_file = cache / "custom.note"
+        keep_file.write_text("keep")
+
+        # --max-age-days skips fresh entries and removes only expired stem groups.
+        self.assertEqual(self.invoke("clean", "--max-age-days", "7").strip(), "no matching cache files")
+        self.assertTrue(list(cache.glob("*.vo")))
+        old_time = time.time() - 10 * 86400
+        for entry in cache.glob("*.*"):
+            if proof.CACHE_ENTRY_RE.match(entry.name):
+                os.utime(entry, (old_time, old_time))
+        aged_out = self.invoke("clean", "--max-age-days", "7")
+        self.assertRegex(aged_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
+        self.assertEqual(list(cache.glob("*.vo")), [])
+        self.assertTrue(session_file.is_file())
+        self.assertTrue(keep_file.is_file())
+
+        # Repopulate and run default full purge.
+        self.invoke("verify")
+        self.assertTrue(list(cache.glob("*.vo")))
+        purge_out = self.invoke("clean")
+        self.assertRegex(purge_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
+        self.assertEqual(list(cache.glob("*.vo")), [])
+        self.assertEqual(list(cache.glob("*.verified-v3")), [])
+        self.assertTrue(cache.is_dir())
+        self.assertTrue(session_file.is_file())
+        self.assertTrue(keep_file.is_file())
+        self.assertEqual(self.invoke("clean").strip(), "cache already empty")
+
+
+class CachePruneUnitTest(unittest.TestCase):
+    def _write_group(self, cache: Path, stem: str, size: int, age_seconds: float, *, stamp_age: float | None = None):
+        now = time.time()
+        vo = cache / f"{stem}.vo"
+        marker = cache / f"{stem}.verified-v3"
+        vo.write_bytes(b"x" * size)
+        marker.write_bytes(b"0" * 32)
+        vo_time = now - age_seconds
+        marker_time = now - (age_seconds if stamp_age is None else stamp_age)
+        os.utime(vo, (vo_time, vo_time))
+        os.utime(marker, (marker_time, marker_time))
+        return vo, marker
+
+    def test_prune_cache_groups_by_stem_respects_age_size_throttle_and_non_cache(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            cache = Path(ws) / "cache"
+            cache.mkdir(mode=0o700)
+            s_old = "a" * 64
+            s_mixed = "b" * 64
+            s_mid = "c" * 64
+            s_new = "d" * 64
+
+            vo_old, mk_old = self._write_group(cache, s_old, 200, age_seconds=10 * 86400)
+            # Old .vo with fresh .verified-v3 stamp stays alive (newest member mtime governs group).
+            vo_mix, mk_mix = self._write_group(cache, s_mixed, 200, age_seconds=10 * 86400, stamp_age=10)
+            vo_mid, mk_mid = self._write_group(cache, s_mid, 300, age_seconds=100)
+            vo_new, mk_new = self._write_group(cache, s_new, 300, age_seconds=5)
+            session = cache / ".session-abc"
+            session.mkdir()
+            (session / "x.v").write_text("Goal True.\n")
+            non_cache = cache / "not-a-hash.vo"
+            non_cache.write_bytes(b"keep")
+
+            # Opportunistic prune removes expired stem group (both .vo and marker), keeps mixed/mid/new/non-cache.
+            removed, nbytes = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000, target_bytes=5_000)
+            self.assertEqual((removed, nbytes), (2, 232))
+            self.assertFalse(vo_old.exists() or mk_old.exists())
+            self.assertTrue(vo_mix.exists() and mk_mix.exists())
+            self.assertTrue(vo_mid.exists() and mk_mid.exists())
+            self.assertTrue(vo_new.exists() and mk_new.exists())
+            self.assertTrue((cache / proof.PRUNE_STAMP_NAME).is_file())
+
+            # Second opportunistic run within 1 hour is throttled even if a new expired group appears.
+            s_old2 = "e" * 64
+            vo_old2, mk_old2 = self._write_group(cache, s_old2, 100, age_seconds=10 * 86400)
+            self.assertEqual(proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000), (0, 0))
+            self.assertTrue(vo_old2.exists())
+
+            # Backdating .prune-stamp > 1 hour allows opportunistic prune to run again.
+            stale = time.time() - 3700
+            os.utime(cache / proof.PRUNE_STAMP_NAME, (stale, stale))
+            removed2, _ = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000)
+            self.assertEqual(removed2, 2)
+            self.assertFalse(vo_old2.exists() or mk_old2.exists())
+
+            # Size cap hysteresis: total is 232 + 332 + 332 = 896 <= max_bytes=900 -> no eviction.
+            self.assertEqual(
+                proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=900, target_bytes=400, force=True),
+                (0, 0),
+            )
+            # Exceeding max_bytes=800 evicts oldest groups first (mid @100s, then mix @10s) until <= target_bytes=400.
+            removed3, _ = proof.prune_cache(
+                cache, max_age_seconds=7 * 86400, max_bytes=800, target_bytes=400, force=True,
+            )
+            self.assertEqual(removed3, 4)
+            self.assertFalse(vo_mid.exists() or mk_mid.exists())
+            self.assertFalse(vo_mix.exists() or mk_mix.exists())
+            self.assertTrue(vo_new.exists() and mk_new.exists())
+            self.assertTrue(session.is_dir() and (session / "x.v").is_file())
+            self.assertTrue(non_cache.is_file())
+
+            # Concurrent unlink FileNotFoundError is tolerated cleanly.
+            orig_unlink = Path.unlink
+
+            def flaky_unlink(self_path, *a, **kw):
+                if self_path.suffix == ".vo":
+                    raise FileNotFoundError(self_path)
+                return orig_unlink(self_path, *a, **kw)
+
+            with patch.object(Path, "unlink", flaky_unlink):
+                removed4, _ = proof.prune_cache(cache, max_age_seconds=0, force=True)
+            self.assertEqual(removed4, 1)
+            self.assertFalse(mk_new.exists())
+            self.assertTrue(cache.is_dir())
 
 
 if __name__ == "__main__":

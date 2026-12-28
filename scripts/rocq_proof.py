@@ -31,8 +31,8 @@ from rocq_source import (
 )
 from rocq_diagnostics import (
     Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
-    excerpt, failure_offset, location, marker_text, parse_show_goals, qualified_names,
-    read_trials, render_selected_goals, trace, trial_commands,
+    clean_command_error, excerpt, failure_offset, format_axioms, location, marker_text,
+    parse_show_goals, qualified_names, read_trials, render_selected_goals, trace, trial_commands,
 )
 
 
@@ -46,11 +46,16 @@ DEFAULT_TIMEOUT = 120.0
 
 PRINT_ASSUMPTIONS_RE = re.compile(r"\bPrint\s+Assumptions\b")
 LINE_OR_END_RE = re.compile(r"end|[1-9][0-9]*")
-ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 # Earlier stamps did not identify which object passed the assumptions audit.
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
 KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
+CACHE_ENTRY_RE = re.compile(r"^([0-9a-f]{64})\..+$")
+CACHE_PRUNE_INTERVAL = 3600
+CACHE_MAX_AGE = 7 * 86400
+CACHE_MAX_BYTES = 256 * 1024 * 1024
+CACHE_TARGET_BYTES = 192 * 1024 * 1024
+PRUNE_STAMP_NAME = ".prune-stamp"
 
 
 def _reject_print_assumptions_commands(commands: Iterable[str]) -> None:
@@ -65,15 +70,6 @@ def _reject_print_assumptions_commands(commands: Iterable[str]) -> None:
 def _short_command(command: str, limit: int = 60) -> str:
     compact = " ".join(command.split())
     return compact if len(compact) <= limit else compact[:limit - 1] + "…"
-
-
-def _clean_command_error(raw: str, marker: str) -> str:
-    loc_re = re.compile(rf'^File "\./{re.escape(marker)}\.v",[^\n]*:\n?', re.MULTILINE)
-    matches = list(loc_re.finditer(raw))
-    tail = raw[matches[-1].end():] if matches else raw
-    if match := ERROR_RE.search(tail):
-        tail = match.group()
-    return loc_re.sub("", tail).strip() or "command failed"
 
 
 def default_jobs() -> int:
@@ -226,6 +222,81 @@ def cache_dir() -> Path:
     return cache
 
 
+def prune_cache(
+    cache: Path,
+    *,
+    max_age_seconds: float | None = CACHE_MAX_AGE,
+    max_bytes: int | None = CACHE_MAX_BYTES,
+    target_bytes: int | None = CACHE_TARGET_BYTES,
+    force: bool = False,
+) -> tuple[int, int]:
+    """Evict expired and oldest hash-stem cache groups without touching non-cache entries."""
+    now = time.time()
+    if not force:
+        stamp = cache / PRUNE_STAMP_NAME
+        try:
+            if 0 <= now - stamp.stat().st_mtime < CACHE_PRUNE_INTERVAL:
+                return 0, 0
+        except OSError:
+            pass
+        try:
+            stamp.touch()
+        except OSError:
+            pass
+
+    groups: dict[str, list[tuple[Path, int, float]]] = {}
+    try:
+        with os.scandir(cache) as it:
+            for entry in it:
+                match = CACHE_ENTRY_RE.match(entry.name)
+                if not match:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                groups.setdefault(match[1], []).append((Path(entry.path), st.st_size, st.st_mtime))
+    except OSError:
+        return 0, 0
+
+    removed_files = 0
+    removed_bytes = 0
+
+    def evict(members: list[tuple[Path, int, float]]) -> None:
+        nonlocal removed_files, removed_bytes
+        for path, size, _ in members:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed_files += 1
+            removed_bytes += size
+
+    survivors: list[tuple[float, int, list[tuple[Path, int, float]]]] = []
+    total_bytes = 0
+    for members in groups.values():
+        newest = max(mtime for _, _, mtime in members)
+        size = sum(item_size for _, item_size, _ in members)
+        if max_age_seconds is not None and (max_age_seconds <= 0 or now - newest > max_age_seconds):
+            evict(members)
+        else:
+            survivors.append((newest, size, members))
+            total_bytes += size
+
+    if max_bytes is not None and total_bytes > max_bytes:
+        limit = max_bytes if target_bytes is None else min(target_bytes, max_bytes)
+        survivors.sort(key=lambda item: item[0])
+        for _, size, members in survivors:
+            if total_bytes <= limit:
+                break
+            evict(members)
+            total_bytes -= size
+
+    return removed_files, removed_bytes
+
+
 def object_digest(obj: Path) -> bytes:
     with obj.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").digest()
@@ -234,8 +305,7 @@ def object_digest(obj: Path) -> bytes:
 def _closure_summary(count: int, used_axioms: list[str], *, all_declarations: bool) -> str:
     noun = "declaration" if all_declarations else "theorem"
     plural = "" if count == 1 else "s"
-    axioms = ", ".join(used_axioms) or "<none>"
-    return f"closed assumptions verified: {count} {noun}{plural} (axioms: {axioms})"
+    return f"closed assumptions verified: {count} {noun}{plural} (axioms: {format_axioms(used_axioms)})"
 
 
 def new_marker() -> str:
@@ -431,6 +501,7 @@ class Project:
             stamp = pending.with_suffix(VERIFIED_SUFFIX if audited else COMPILED_SUFFIX)
             stamp.write_bytes(object_digest(obj))
             stamp.replace(self.cache / stamp.name)
+        prune_cache(self.cache)
 
     def _build_one(self, src: Path, key: str, audit_assumptions: bool) -> float | None:
         if audit_assumptions:
@@ -542,9 +613,9 @@ class Project:
         allowed = [*self.args.allow_axiom, *getattr(self.args, "allow_kernel_axiom", ())]
         require_safe_context(context, allowed)
         if output is not None:
-            output.kernel = True
+            output.kernel_axioms = list(context["axioms"])
         else:
-            print(f"rocq check succeeded (axioms: {', '.join(context['axioms']) or '<none>'})")
+            print(f"rocq check succeeded (axioms: {format_axioms(context['axioms'])})")
 
     def all_declarations(self, sources: list[Path]) -> dict[Path, list[str]]:
         """Collect all kernel declarations for compiled `.v` files without `.glob`."""
@@ -750,13 +821,15 @@ class Project:
             if failures:
                 output.diagnostics.append(dict(severity="error", message="\n".join(failures)))
                 raise ProofError("assumption check failed")
-            output.closed = names
         if "Warning:" in log or "Axioms:" in log:
             output.diagnostics.append(dict(severity="warning" if "Warning:" in log else "info", message=log))
         kernel_axioms = getattr(self.args, "allow_kernel_axiom", ())
         if self.args.closed or closed_all or self.args.allow_axiom or kernel_axioms:
             with output.phase("kernel"):
                 self.check_kernel([target], output)
+        if names:
+            output.closed = names
+            output.closed_axioms = list(queries.used_axioms)
         if closed_all:
             with output.phase("assumptions"):
                 all_names = list(dict.fromkeys([
@@ -772,7 +845,8 @@ class Project:
                 raise ProofError("assumption check failed")
             if self.args.closed:
                 output.closed = self.args.closed
-            output.output = _closure_summary(len(all_names), used_axioms, all_declarations=True)
+                output.closed_axioms = list(used_axioms)
+            output.closed_summary = _closure_summary(len(all_names), used_axioms, all_declarations=True)
         if not (self.args.closed or closed_all):
             output.admitted = count_admitted(data)
 
@@ -826,7 +900,7 @@ class Project:
                     if marker_text(marker + "Step") not in trial_tail:
                         if timed_out:
                             raise RocqTimeout(f"timeout after {self.args.timeout}s", raw.encode())
-                        errors.append(_clean_command_error(trial_tail, marker))
+                        errors.append(clean_command_error(trial_tail, marker))
                         break
                     trial_input = evars_marker + trial_tail
                     if timed_out:
@@ -856,11 +930,11 @@ class Project:
                 failed_index = pos + passed
                 failed_cmd = pending[passed]
                 detail = (f"timeout after {self.args.timeout}s" if timed_out
-                          else _clean_command_error(parts[passed], marker))
+                          else clean_command_error(parts[passed], marker))
                 errors.append(f"-e {failed_index + 1} ({_short_command(failed_cmd)}): {detail}")
                 pos = failed_index + 1
         finally:
-            output.output = "\n\n".join(text for text in outputs if text) or None
+            output.outputs = [text for text in outputs if text]
 
         if errors:
             raise ProofError("\n".join(errors))
@@ -1027,19 +1101,26 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                          help="allow these fully qualified axioms in rocq check only")
         cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
+    clean = sub.add_parser("clean", help="remove cached compiled objects", allow_abbrev=False)
+    clean.add_argument("--max-age-days", type=float, metavar="DAYS",
+                       help="remove cache entries older than DAYS (default: remove all)")
     for cmd in (outline, about, search, check, probe, verify):
         add_coq_options(cmd)
     for cmd in (about, search, check, probe, verify):
         cmd.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
-    for cmd in (about, search, verify, stop):
+    for cmd in (about, search, check, probe, verify, stop):
         cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(_normalize_arg_flags(raw_argv))
-    if args.mode != "stop":
+    if args.mode not in ("stop", "clean"):
         env_maps, env_args = parse_env_flags()
         args.cli_maps = [*env_maps, *args.cli_maps]
         args.cli_args = [*env_args, *args.cli_args]
     if args.mode == "outline":
+        return args
+    if args.mode == "clean":
+        if args.max_age_days is not None and (not math.isfinite(args.max_age_days) or args.max_age_days < 0):
+            parser.error("--max-age-days must be finite and nonnegative")
         return args
     if args.mode == "probe" and args.goals:
         if any(n < 1 for n in args.goals):
@@ -1098,6 +1179,19 @@ def project_root(
     return root
 
 
+def resolve_under_root(path: Path, root: Path, base: Path) -> Path:
+    """Resolve a path relative to `base`, falling back to CWD when already inside `root`."""
+    if path.is_absolute():
+        return path
+    candidate = base / path
+    if candidate.exists():
+        return candidate
+    cwd_candidate = (Path.cwd() / path).resolve()
+    if cwd_candidate.exists() and cwd_candidate.is_relative_to(root):
+        return cwd_candidate
+    return candidate
+
+
 def source_path(file: Path, root: Path) -> Path:
     path = file.resolve()
     if not path.is_file() or path.suffix != ".v" or not path.is_relative_to(root):
@@ -1134,11 +1228,11 @@ def normalize_paths(args: argparse.Namespace) -> None:
         args.root = project_root(override, anchor, cli_maps)
         base = args.root if override else directory or Path.cwd()
         for group in (args.files, args.dependents, args.entry, args.closed_files):
-            group[:] = [source_path(base / f, args.root) for f in group]
+            group[:] = [source_path(resolve_under_root(f, args.root, base), args.root) for f in group]
         args.closed_all_files = []
         args.closed_all_dirs = []
         for item in args.closed_all:
-            is_dir, rel = closed_all_path(base / item, args.root)
+            is_dir, rel = closed_all_path(resolve_under_root(item, args.root, base), args.root)
             (args.closed_all_dirs if is_dir else args.closed_all_files).append(rel)
         if (args.files or args.dependents) and (args.static or args.entry or args.no_section_vars is not None):
             raise ProofError("--static, --entry and --no-section-vars require full-project verification")
@@ -1172,7 +1266,8 @@ def normalize_paths(args: argparse.Namespace) -> None:
                     args.module = args.context
         args.root = project_root(override, args.file.resolve().parent if args.file else None, cli_maps)
         if args.file:
-            args.file = source_path(args.root / args.file if override else args.file, args.root)
+            target = resolve_under_root(args.file, args.root, args.root) if override else args.file
+            args.file = source_path(target, args.root)
     config = load_coqproject(args.root, cli_maps, cli_args)
     args.maps = config.maps
     args.external_maps = config.external_maps
@@ -1244,6 +1339,17 @@ def main() -> None:
                 if kinds and item["kind"].lower() not in kinds:
                     continue
                 print(f"{item['file']}:{item['line']}  {item['name']}  {item['statement']}")
+        return
+    if args.mode == "clean":
+        max_age = 0.0 if args.max_age_days is None else args.max_age_days * 86400
+        files, nbytes = prune_cache(
+            cache_dir(), max_age_seconds=max_age, max_bytes=None, target_bytes=None, force=True,
+        )
+        if files:
+            noun = "file" if files == 1 else "files"
+            print(f"removed {files} cache {noun} ({nbytes / (1024 * 1024):.1f} MB)")
+        else:
+            print("cache already empty" if args.max_age_days is None else "no matching cache files")
         return
     if args.mode == "stop" or use_lsp(args):
         import rocq_session

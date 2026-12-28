@@ -91,6 +91,7 @@ class DiagnosticTests(ProofCLI):
                          ["progress", "failed", "unchanged", "solved", "failed", "timeout", "solved"])
         self.assertIn("2 focused goal(s)", out)
         self.assertIn("Syntax error", out)
+        self.assertNotIn("RocqProof", out)
 
     def test_context_changes_rollback_and_shelved_goals_are_not_solved(self):
         self.file.write_text("Goal True -> True.\nProof.\n")
@@ -1156,3 +1157,165 @@ class DiagnosticHelperTests(unittest.TestCase):
         with patch.object(sys, "stdout", out_buf2), patch.object(sys, "stderr", err_buf2):
             no_goal_report.emit()
         self.assertIn("In environment", err_buf2.getvalue())
+
+    def test_report_emit_bounds_probe_outputs_independently(self):
+        long_a = "HEAD_A " + ("a" * 1200) + " TAIL_A"
+        long_b = "HEAD_B " + ("b" * 1200) + " TAIL_B"
+        report = diag.Report(
+            mode="probe",
+            file="Example.v",
+            outputs=[long_a, "", "nat\n     : Set", long_b, "bool\n     : Set"],
+        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            report.emit()
+        rendered = out_buf.getvalue()
+        parts = rendered.strip().split("\n\n")
+        self.assertEqual(len(parts), 4)
+        self.assertTrue(parts[0].startswith("HEAD_A ") and parts[0].endswith(" TAIL_A"))
+        self.assertIn("…", parts[0])
+        self.assertEqual(parts[1], "nat\n     : Set")
+        self.assertTrue(parts[2].startswith("HEAD_B ") and parts[2].endswith(" TAIL_B"))
+        self.assertIn("…", parts[2])
+        self.assertEqual(parts[3], "bool\n     : Set")
+
+        empty_report = diag.Report(mode="probe", file="Example.v", outputs=[""])
+        empty_out = io.StringIO()
+        with patch.object(sys, "stdout", empty_out):
+            empty_report.emit()
+        self.assertEqual(empty_out.getvalue(), "")
+
+    def test_clean_command_error_and_read_trials_strip_synthetic_locations(self):
+        marker = "RocqProofDeadBeef0123"
+        raw_err = (
+            f'File "./{marker}.v", line 12, characters 20-25:\n'
+            "Error: The reference missing_tac was not found in the current environment.\n"
+        )
+        self.assertEqual(
+            diag.clean_command_error(raw_err, marker),
+            "Error: The reference missing_tac was not found in the current environment.",
+        )
+        syntax_only = (
+            f'File "./{marker}.v", line 8, characters 4-9:\n'
+            "Syntax error: [ltac_expr] expected after 'exact'.\n"
+        )
+        self.assertEqual(
+            diag.clean_command_error(syntax_only, marker),
+            "Syntax error: [ltac_expr] expected after 'exact'.",
+        )
+        self.assertEqual(diag.clean_command_error("   ", marker), "command failed")
+
+        steps = [diag.Trial("exact", "exact")]
+        trial_failed = (
+            f"{diag.marker_text(marker + 'Evars')}\nNo existential variables.\n"
+            f"{diag.marker_text(marker + 'Step')}\n"
+            + raw_err
+        )
+        _, res_failed = diag.read_trials(trial_failed, steps, marker, failed=True, timeout=False)
+        self.assertEqual(len(res_failed), 1)
+        self.assertEqual(res_failed[0].status, "failed")
+        self.assertEqual(
+            res_failed[0].message,
+            "Error: The reference missing_tac was not found in the current environment.",
+        )
+        self.assertNotIn(marker, res_failed[0].message)
+        self.assertNotIn('File "./', res_failed[0].message)
+
+        trial_timeout = (
+            f"{diag.marker_text(marker + 'Evars')}\nNo existential variables.\n"
+            f"{diag.marker_text(marker + 'Step')}\n"
+            "timeout after 1.0s\n"
+        )
+        _, res_timeout = diag.read_trials(trial_timeout, steps, marker, failed=True, timeout=True)
+        self.assertEqual(len(res_timeout), 1)
+        self.assertEqual(res_timeout[0].status, "timeout")
+        self.assertEqual(res_timeout[0].message, "timeout after 1.0s")
+
+    def test_dedup_environment_alpha_canonicalization(self):
+        # Dependent forall/fun/exists/implicit binders match up to alpha-renaming.
+        hyps = [
+            "Hdep : forall (m : nat) (a : Arr m n), f m a = g m a",
+            "Hfun := fun (x : nat) (y : Vec x) => h x y : forall x : nat, Vec x -> nat",
+            "Hex : exists (x : nat) (y : nat), x + y = n",
+            "Himp : forall {A : Type} (x y : A), x = y",
+            "Hshad : forall x : nat, (fun x : bool => x) true = true -> x = 0",
+            "Houter : forall (x : P x), Q x",
+            "Hqual : forall add : nat, Nat.add add 0 = add",
+            "Hproj : forall fld : nat, r.(fld) = fld",
+            "Hpair : (fun x : nat => x, x) = p",
+            "Hlet : forall x : nat, let x : nat := 1 in x = 1",
+        ]
+        env_msg = (
+            "In environment\n"
+            "Hdep : forall (m0 : nat) (a0 : Arr m0 n), f m0 a0 = g m0 a0\n"
+            "Hfun := fun (x0 : nat) (y0 : Vec x0) => h x0 y0 : forall x1 : nat, Vec x1 -> nat\n"
+            "Hex : exists (a : nat) (b : nat), a + b = n\n"
+            "Himp : forall {B : Type} (u v : B), u = v\n"
+            "Hshad : forall a : nat, (fun b : bool => b) true = true -> a = 0\n"
+            "Houter : forall (x0 : P x), Q x0\n"
+            "Hqual : forall k : nat, Nat.add k 0 = k\n"
+            "Hproj : forall k : nat, r.(fld) = k\n"
+            "Hpair : (fun y : nat => y, x) = p\n"
+            "Hlet : forall x0 : nat, let y : nat := 1 in y = 1\n"
+            'The term "true" has type "bool" while it is expected to have type "nat".'
+        )
+        self.assertEqual(
+            diag.dedup_environment(env_msg, hyps),
+            'The term "true" has type "bool" while it is expected to have type "nat".',
+        )
+
+        # No false positives when binder types, free variables, variable order, or shadowing differ.
+        non_matches = [
+            "Hdep : forall (m0 : bool) (a0 : Arr m0 n), f m0 a0 = g m0 a0",
+            "Hdep : forall (m0 : nat) (a0 : Arr m0 k), f m0 a0 = g m0 a0",
+            "Hdep : forall (m0 : nat) (a0 : Arr m0 n), f a0 m0 = g m0 a0",
+            "Houter : forall (x0 : P x0), Q x0",
+            "Hshad : forall a : nat, (fun b : bool => a) true = true -> a = 0",
+            "Hproj : forall k : nat, r.(k) = k",
+            "Hpair : (fun y : nat => y, y) = p",
+            "Hlet : forall x0 : nat, let y : nat := 1 in x0 = 1",
+        ]
+        for binding in non_matches:
+            with self.subTest(binding=binding):
+                msg = f"In environment\n{binding}\nError body."
+                self.assertEqual(diag.dedup_environment(msg, hyps), msg)
+
+    def test_type_difference_balances_delimiters_and_avoids_dangling_ops(self):
+        # Unbalanced prefix/suffix trims back off so both sides have balanced ()[]{}.
+        self.assertEqual(
+            diag.type_difference("((?x0 ⊑ ?x0) * A)", "((lo, false) ⊑ B)"),
+            "(?x0 ⊑ ?x0) * A → (lo, false) ⊑ B",
+        )
+        self.assertEqual(
+            diag.type_difference("F (pos (cap U) (dropI (e lo)))", "F (pos (cap V) (?e lo))"),
+            "(cap U) (dropI (e lo)) → (cap V) (?e lo)",
+        )
+        self.assertEqual(
+            diag.type_difference("F (pos (cap U) (dropI (e lo)))", "F (other (?e lo))"),
+            "pos (cap U) (dropI (e lo)) → other (?e lo)",
+        )
+        self.assertEqual(diag.type_difference("((a b))", "((a) b)"), "(a b) → (a) b")
+        self.assertEqual(diag.type_difference("f (a) (b)", "f (a b)"), "(a) (b) → (a b)")
+        self.assertEqual(diag.type_difference("g [a; (b c)]", "g [a; (d) c]"), "(b c) → (d) c")
+        self.assertEqual(diag.type_difference("h {x : nat | P x}", "h {x : nat | Q x}"), "P → Q")
+
+        # Dangling trailing arrows/infix operators back off cleanly.
+        self.assertEqual(diag.type_difference("A -> B", "B"), "A -> B → B")
+        self.assertEqual(diag.type_difference("nat -> bool", "list bool"), "nat -> bool → list bool")
+        self.assertEqual(diag.type_difference("nat -> bool -> nat", "nat -> nat"), "bool -> nat → nat")
+        self.assertEqual(diag.type_difference("f (A -> B)", "f (C B)"), "A -> B → C B")
+        self.assertEqual(diag.type_difference("a + b", "b"), "a + b → b")
+
+        # Pure operator differences and balanced minimal diffs stay concise.
+        self.assertEqual(diag.type_difference("A -> B", "A <-> B"), "-> → <->")
+        self.assertEqual(diag.type_difference("a + b", "a * b"), "+ → *")
+        self.assertEqual(diag.type_difference("option (list nat)", "option (list bool)"), "nat → bool")
+        self.assertEqual(diag.type_difference("a + 1 = b + 2", "a + 2 = b + 2"), "1 → 2")
+
+        # Unify annotation drops full-string repeats when backoff reaches 0 shared tokens.
+        d_full = {"message": 'Unable to unify "nat -> bool" with "list bool".'}
+        diag.annotate_types(d_full)
+        self.assertNotIn("type_diff", d_full)
+        d_nested = {"message": 'Unable to unify "F (nat -> bool)" with "F (list bool)".'}
+        diag.annotate_types(d_nested)
+        self.assertEqual(d_nested.get("type_diff"), "nat -> bool ↔ list bool")

@@ -26,6 +26,17 @@ TRAILING_ENV_SAME_LINE_RE = re.compile(r"^(.*?)(?:[ \t]+|^)in[ \t]+environment:[
 TRAILING_ENV_IN_RE = re.compile(r"^(.*?)(?:[ \t]+|^)in[ \t]*$")
 TRAILING_ENV_ONLY_RE = re.compile(r"^[ \t]*environment:[ \t]*$")
 TRAILING_ENV_RE = re.compile(r"\s+in environment:.*$")
+ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
+_ALPHA_TOKEN_RE = re.compile(
+    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|<->|->|=>|:=|\S'
+)
+_BARE_IDENT_RE = re.compile(rf"^{IDENTIFIER}$")
+_BINDER_TERMINATORS = {"forall": ",", "exists": ",", "fun": "=>"}
+_CLOSE_FOR = {"(": ")", "[": "]", "{": "}"}
+_NON_BINDER_KEYWORDS = frozenset({
+    "forall", "fun", "exists", "let", "in", "match", "with", "end",
+    "if", "then", "else", "fix", "cofix", "as", "return", "where", "struct",
+})
 
 
 class ProofError(Exception):
@@ -122,6 +133,39 @@ def show_goals(response: str, existentials: str | None = None) -> str:
     return render_goals(hypotheses, conclusions, shelf=shelf, given_up=given_up)
 
 
+def _delimiter_imbalance(tokens: Sequence[re.Match[str]]) -> tuple[bool, bool]:
+    """Return (has_unmatched_close, has_unmatched_open) for `()[]{}` in `tokens`."""
+    stack: list[str] = []
+    unmatched_close = False
+    for tok in tokens:
+        ch = tok[0]
+        if ch in _CLOSE_FOR:
+            stack.append(_CLOSE_FOR[ch])
+        elif ch in (")", "]", "}"):
+            if stack and stack[-1] == ch:
+                stack.pop()
+            else:
+                unmatched_close = True
+    return unmatched_close, bool(stack)
+
+
+def _is_infix_op(tok: str) -> bool:
+    return tok in ("->", "<->", "=>", ":=") or (
+        len(tok) == 1 and not tok.isalnum() and tok not in "()[]{}'\"_?@!~#."
+    )
+
+
+def _dangling_suffix(
+    part_l: Sequence[re.Match[str]],
+    part_r: Sequence[re.Match[str]],
+) -> bool:
+    if not part_l and not part_r:
+        return False
+    if part_l and part_r and all(_is_infix_op(t[0]) for t in part_l) and all(_is_infix_op(t[0]) for t in part_r):
+        return False
+    return bool((part_l and _is_infix_op(part_l[-1][0])) or (part_r and _is_infix_op(part_r[-1][0])))
+
+
 def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tuple[int, str]:
     left = list(TYPE_TOKEN_RE.finditer(actual))
     right = list(TYPE_TOKEN_RE.finditer(expected))
@@ -131,6 +175,21 @@ def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tupl
         start += 1
     while end < size - start and left[-end - 1][0] == right[-end - 1][0]:
         end += 1
+    while True:
+        part_l = left[start:len(left) - end]
+        part_r = right[start:len(right) - end]
+        l_close, l_open = _delimiter_imbalance(part_l)
+        r_close, r_open = _delimiter_imbalance(part_r)
+        if (l_close or r_close) and start > 0:
+            start -= 1
+            continue
+        if (l_open or r_open) and end > 0:
+            end -= 1
+            continue
+        if end > 0 and _dangling_suffix(part_l, part_r):
+            end -= 1
+            continue
+        break
 
     def changed(text, tokens):
         part = tokens[start:len(tokens) - end]
@@ -260,12 +319,207 @@ class _Binding:
     norm_rhs: str
 
 
+def _is_binder_name(tok: str) -> bool:
+    return tok == "_" or (bool(_BARE_IDENT_RE.match(tok)) and tok not in _NON_BINDER_KEYWORDS)
+
+
+def _find_matching(tokens: Sequence[str], open_idx: int, end: int) -> int | None:
+    stack = [_CLOSE_FOR[tokens[open_idx]]]
+    for i in range(open_idx + 1, end):
+        tok = tokens[i]
+        if tok in _CLOSE_FOR:
+            stack.append(_CLOSE_FOR[tok])
+        elif tok in (")", "]", "}"):
+            if not stack or stack[-1] != tok:
+                return None
+            stack.pop()
+            if not stack:
+                return i
+    return None
+
+
+def _find_top_level(
+    tokens: Sequence[str], start: int, end: int, targets: set[str], *, nest_open: str | None = None,
+) -> int | None:
+    depth = nested = 0
+    for i in range(start, end):
+        tok = tokens[i]
+        if tok in _CLOSE_FOR:
+            depth += 1
+        elif tok in (")", "]", "}"):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if nest_open and tok == nest_open:
+                nested += 1
+            elif tok in targets:
+                if nested == 0:
+                    return i
+                nested -= 1
+    return None
+
+
+def _bind_names(names: Sequence[str], env: dict[str, str], depth: int) -> tuple[list[str], int]:
+    out: list[str] = []
+    for name in names:
+        if name == "_":
+            out.append("_")
+        else:
+            canon = f"\x00{depth}"
+            env[name] = canon
+            depth += 1
+            out.append(canon)
+    return out, depth
+
+
+def _parse_binders(
+    tokens: Sequence[str],
+    start: int,
+    end: int,
+    terminator: str,
+    env: dict[str, str],
+    depth: int,
+) -> tuple[list[str], int, dict[str, str], int] | None:
+    cur_env = dict(env)
+    cur_depth = depth
+    out: list[str] = []
+    i = start
+    saw_binder = False
+    while i < end and tokens[i] != terminator:
+        tok = tokens[i]
+        backtick = False
+        if tok == "`" and i + 1 < end and tokens[i + 1] in _CLOSE_FOR:
+            out.append(tok)
+            i += 1
+            tok = tokens[i]
+            backtick = True
+        if tok in _CLOSE_FOR:
+            close_idx = _find_matching(tokens, i, end)
+            if close_idx is None:
+                return None
+            saw_binder = True
+            sep_idx = _find_top_level(tokens, i + 1, close_idx, {":", ":="})
+            if sep_idx is not None:
+                head = tokens[i + 1:sep_idx]
+                if not head or not all(_is_binder_name(name) for name in head):
+                    return None
+                if tokens[sep_idx] == ":=" and len(head) != 1:
+                    return None
+                rhs_out, _ = _canon_expr(tokens, sep_idx + 1, close_idx, cur_env, cur_depth)
+                bound, cur_depth = _bind_names(head, cur_env, cur_depth)
+                body = [*bound, tokens[sep_idx], *rhs_out]
+            else:
+                inner = tokens[i + 1:close_idx]
+                if not backtick and tok in ("(", "{") and inner and all(_is_binder_name(name) for name in inner):
+                    body, cur_depth = _bind_names(inner, cur_env, cur_depth)
+                else:
+                    body, _ = _canon_expr(tokens, i + 1, close_idx, cur_env, cur_depth)
+            out.extend([tok, *body, tokens[close_idx]])
+            i = close_idx + 1
+            continue
+        if _is_binder_name(tok):
+            saw_binder = True
+            names: list[str] = []
+            while i < end and tokens[i] != terminator and _is_binder_name(tokens[i]):
+                names.append(tokens[i])
+                i += 1
+            if i < end and tokens[i] == ":":
+                term_idx = _find_top_level(tokens, i + 1, end, {terminator})
+                if term_idx is None:
+                    return None
+                rhs_out, _ = _canon_expr(tokens, i + 1, term_idx, cur_env, cur_depth)
+                bound, cur_depth = _bind_names(names, cur_env, cur_depth)
+                out.extend(bound)
+                out.append(":")
+                out.extend(rhs_out)
+                i = term_idx
+                break
+            bound, cur_depth = _bind_names(names, cur_env, cur_depth)
+            out.extend(bound)
+            continue
+        return None
+    if not saw_binder or i >= end or tokens[i] != terminator:
+        return None
+    out.append(terminator)
+    return out, i + 1, cur_env, cur_depth
+
+
+def _canon_expr(
+    tokens: Sequence[str],
+    start: int,
+    end: int,
+    env: dict[str, str],
+    depth: int,
+    stop_at: frozenset[str] = frozenset(),
+) -> tuple[list[str], int]:
+    out: list[str] = []
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok in stop_at:
+            return out, i
+        if tok in _BINDER_TERMINATORS:
+            parsed = _parse_binders(tokens, i + 1, end, _BINDER_TERMINATORS[tok], env, depth)
+            if parsed is not None:
+                binder_out, next_i, body_env, body_depth = parsed
+                body_out, after = _canon_expr(tokens, next_i, end, body_env, body_depth, stop_at)
+                out.append(tok)
+                out.extend(binder_out)
+                out.extend(body_out)
+                i = after
+                continue
+        if tok == "let" and i + 2 < end and tokens[i + 2] in (":=", ":") and _is_binder_name(tokens[i + 1]):
+            in_idx = _find_top_level(tokens, i + 2, end, {"in"}, nest_open="let")
+            if in_idx is not None and _find_top_level(tokens, i + 2, in_idx, {":="}) is not None:
+                rhs_out, _ = _canon_expr(tokens, i + 2, in_idx, env, depth)
+                body_env = dict(env)
+                bound, body_depth = _bind_names([tokens[i + 1]], body_env, depth)
+                body_out, after = _canon_expr(tokens, in_idx + 1, end, body_env, body_depth, stop_at)
+                out.extend([tok, *bound, *rhs_out, "in", *body_out])
+                i = after
+                continue
+        if tok in _CLOSE_FOR:
+            close_idx = _find_matching(tokens, i, end)
+            if close_idx is not None:
+                if tok == "(" and i > start and tokens[i - 1] == "." and close_idx == i + 2:
+                    out.extend(tokens[i:close_idx + 1])
+                else:
+                    inner_stop = frozenset({","}) if tok == "(" else frozenset({";"})
+                    out.append(tok)
+                    pos = i + 1
+                    while pos < close_idx:
+                        chunk, pos = _canon_expr(tokens, pos, close_idx, env, depth, inner_stop)
+                        out.extend(chunk)
+                        if pos < close_idx:
+                            out.append(tokens[pos])
+                            pos += 1
+                    out.append(tokens[close_idx])
+                i = close_idx + 1
+                continue
+        if tok in env and not (i + 1 < end and tokens[i + 1] == ":="):
+            out.append(env[tok])
+        else:
+            out.append(tok)
+        i += 1
+    return out, i
+
+
+def _alpha_canonicalize(text: str) -> str:
+    """Canonicalize bound variable names in forall/fun/exists/let binders using de Bruijn levels."""
+    tokens = _ALPHA_TOKEN_RE.findall(text)
+    if not tokens:
+        return ""
+    canon, _ = _canon_expr(tokens, 0, len(tokens), {}, 0)
+    return " ".join(canon)
+
+
 def _parse_binding(text: str) -> _Binding | None:
     """Parse `a, b : T` or `x := v : T` into its names, operator, raw RHS, and normalized RHS."""
     match = ENV_BINDING_RE.match(text)
     if not match:
         return None
-    rhs_norm = " ".join(match[3].split())
+    rhs_norm = _alpha_canonicalize(match[3])
     if not rhs_norm:
         return None
     names = [part.strip() for part in match[1].split(",")]
@@ -466,6 +720,10 @@ def admitted_note(count: int) -> str | None:
     return f"note: {count} Admitted {'proof' if count == 1 else 'proofs'} remaining"
 
 
+def format_axioms(axioms: Sequence[str]) -> str:
+    return ", ".join(axioms) or "<none>"
+
+
 def diagnostic_hints(diagnostic: dict):
     if "type_diff" in diagnostic:
         yield "type diff: " + diagnostic["type_diff"]
@@ -507,10 +765,12 @@ class Report:
     pending_proof: bool = False
     admitted: int = 0
     explanation_error: str | None = None
-    output: str | None = None
+    outputs: list[str] = field(default_factory=list)
     target_reused: bool = False
     closed: list[str] = field(default_factory=list)
-    kernel: bool = False
+    closed_axioms: list[str] | None = None
+    closed_summary: str | None = None
+    kernel_axioms: list[str] | None = None
     timeout_phase: str | None = None
     profile: dict[str, float] | None = None
 
@@ -554,8 +814,8 @@ class Report:
                 print(f"{self.file}:{self.at}")
             if self.goals:
                 print(show_goals(self.goals, self.existentials))
-        if self.output:
-            print(bounded(self.output))
+        if blocks := [bounded(text) for text in self.outputs if text]:
+            print("\n\n".join(blocks))
         for i, step in enumerate(self.steps, 1):
             print(f"try {i} {step.status}: {bounded(step.tactic)}")
             if step.message:
@@ -564,10 +824,15 @@ class Report:
                 print(show_goals(step.goals))
         if self.target_reused:
             print(f"reused target {self.file} (compile only)")
+        if self.kernel_axioms is not None:
+            print(f"rocq check succeeded (axioms: {format_axioms(self.kernel_axioms)})")
         if self.closed:
-            print("closed:", ", ".join(self.closed))
-        if self.kernel:
-            print("rocq check succeeded")
+            line = f"closed: {', '.join(self.closed)}"
+            if self.closed_axioms is not None:
+                line += f" (axioms: {format_axioms(self.closed_axioms)})"
+            print(line)
+        if self.closed_summary:
+            print(self.closed_summary)
         for item in self.slow:
             print(f"{item['seconds']:7.3f}s  {item['start']}  {item['command']}")
         if self.profile:
@@ -711,6 +976,16 @@ def pending_goals(existentials: str) -> int:
     return len(shelf) + len(given_up)
 
 
+def clean_command_error(raw: str, marker: str) -> str:
+    """Strip internal synthetic query file locations from a Rocq command/trial error."""
+    loc_re = re.compile(rf'^File "\./{re.escape(marker)}\.v",[^\n]*:\n?', re.MULTILINE)
+    matches = list(loc_re.finditer(raw))
+    tail = raw[matches[-1].end():] if matches else raw
+    if match := ERROR_RE.search(tail):
+        tail = match.group()
+    return loc_re.sub("", tail).strip() or "command failed"
+
+
 def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, timeout: bool) -> tuple[str, list[Step]]:
     """Recover complete trials and the interrupted trial, leaving later ones for a new batch."""
     body, end, tail = text.partition(marker_text(marker + "End"))
@@ -727,7 +1002,10 @@ def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, ti
     for index, block in enumerate(blocks):
         tactic = steps[index].label
         if failed and index == len(blocks) - 1:
-            results.append(Step(tactic, "timeout" if timeout else "failed", message=block.strip()))
+            if timeout:
+                results.append(Step(tactic, "timeout", message=block.strip()))
+            else:
+                results.append(Step(tactic, "failed", message=clean_command_error(block, marker)))
             continue
         messages, sep, state = block.partition(marker_text(marker + "Goals"))
         goals, evars, remaining = state.partition(marker_text(marker + "Evars"))
