@@ -385,3 +385,68 @@ class SessionTest(ProofCLI):
         batch_explicit = self.invoke("probe", "Example.v:4:0", "--try", "reflexivity")
         self.assertIn("Example.v:4:0", batch_explicit)
         self.assertNotIn("try 1 solved", batch_explicit)
+
+    def test_lsp_unification_diff_local_hyp_dedup_and_cascades(self):
+        self.file.write_text(
+            "Lemma u (a b : nat) (H : a + 1 = b + 2) : a + 2 = b + 2.\n"
+            "Proof.\n  apply H.\nQed.\n"
+        )
+        unify = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: 1 ↔ 2", unify)
+        self.assertNotIn("signature:", unify)
+
+        self.file.write_text(
+            "Lemma h (f : nat -> nat) : nat.\n"
+            "Proof.\n  exact (f true).\nQed.\n"
+        )
+        hyp = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: bool → nat", hyp)
+        self.assertIn("f : nat -> nat", hyp)
+        self.assertIn("1 focused goal(s)", hyp)
+        self.assertNotIn("signature:", hyp)
+        self.assertNotIn("Hypothesis of the goal context.", hyp)
+
+        self.file.write_text(
+            "Definition h (A : Type) (x : A) := x.\n"
+            "Lemma bad_stmt : missing_ty.\n"
+            "Proof.\n  exact I.\nQed.\n"
+            "Lemma uses_bad_stmt : True.\n"
+            "Proof. exact bad_stmt. Qed.\n"
+            "Definition broken_def : nat := true.\n"
+            "Definition uses_broken_def : nat := broken_def.\n"
+            "Lemma evar_colon (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : nat) : nat.\n"
+            "Proof. exact (h _ _). Qed.\n"
+            "Lemma placeholder_env (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : nat) : nat.\n"
+            "Proof. exact _. Qed.\n"
+            "Lemma indep : bool.\n"
+            "Proof. exact 0. Qed.\n"
+        )
+        cascade = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("additional errors:", cascade)
+        extra = cascade.split("additional errors:", 1)[1]
+        self.assertIn('The term "true" has type "bool" while it is expected to have type "nat".', extra)
+        self.assertIn("Could not find an instance for the following existential variables:", extra)
+        self.assertIn('Cannot infer this placeholder of type "nat"', extra)
+        self.assertIn('The term "0" has type "nat" while it is expected to have type "bool".', extra)
+        for suppressed in (
+            "No proof-editing in progress",
+            "bad_stmt was not found",
+            "broken_def was not found",
+            "Attempt to save an incomplete proof",
+            "In environment:",
+            "in environment:",
+            "a15",
+        ):
+            self.assertNotIn(suppressed, extra)
+
+        self.file.write_text(
+            "Definition broken : nat := true.\n"
+            "Qed.\n"
+            "Lemma indep : bool.\n"
+            "Proof. exact 0. Qed.\n"
+        )
+        stray_qed = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("additional errors:", stray_qed)
+        stray_extra = stray_qed.split("additional errors:", 1)[1]
+        self.assertIn('The term "0" has type "nat" while it is expected to have type "bool".', stray_extra)
+        self.assertNotIn("No proof-editing in progress", stray_extra)

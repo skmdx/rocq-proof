@@ -341,6 +341,34 @@ class DiagnosticTests(ProofCLI):
         self.assertIn("⊢ True", star_try)
         self.assertIn("try 1 solved: exact I", star_try)
 
+    def test_unification_diff_stream_ordering_and_local_hyp_dedup(self):
+        self.file.write_text(
+            "Lemma u (a b : nat) (H : a + 1 = b + 2) : a + 2 = b + 2.\n"
+            "Proof.\n  apply H.\nQed.\n"
+        )
+        unify = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: 1 ↔ 2", unify)
+        self.assertNotIn("signature:", unify)
+        self.assertLess(unify.index("1 focused goal(s)"), unify.index("rocq-proof:"))
+
+        self.file.write_text(
+            "Lemma h (f : nat -> nat) : nat.\n"
+            "Proof.\n  exact (f true).\nQed.\n"
+        )
+        hyp = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: bool → nat", hyp)
+        self.assertIn("f : nat -> nat", hyp)
+        self.assertIn("1 focused goal(s)", hyp)
+        self.assertNotIn("signature:", hyp)
+        self.assertNotIn("Hypothesis of the goal context.", hyp)
+        self.assertLess(hyp.index("1 focused goal(s)"), hyp.index("rocq-proof:"))
+
+        self.file.write_text("Goal True.\nProof.\n  exact I.\nQed.\n")
+        probe_err = self.invoke("probe", "Example.v:3", "--goal", "5", ok=False)
+        self.assertIn("Example.v:3:0", probe_err)
+        self.assertIn("rocq-proof:", probe_err)
+        self.assertLess(probe_err.index("Example.v:3:0"), probe_err.index("rocq-proof:"))
+
 
 class DiagnosticHelperTests(unittest.TestCase):
     def test_render_goals_and_existential_parsing(self):
@@ -694,3 +722,172 @@ class DiagnosticHelperTests(unittest.TestCase):
             source.lemma_names(text, "Demo.Mod"),
             ["Demo.Mod.l1", "Demo.Mod.p1", "Demo.Mod.Inner.f1", "Demo.Mod.Inner.r1"],
         )
+
+    def test_concise_error_strips_colon_and_trailing_environment(self):
+        colon_env = (
+            "In environment:\n"
+            "a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 : nat\n"
+            "Could not find an instance for the following existential variables:\n"
+            "?x : nat"
+        )
+        self.assertEqual(
+            diag.concise_error(colon_env),
+            "Could not find an instance for the following existential variables: ?x : nat",
+        )
+        self.assertEqual(diag.concise_error("In environment:\nx : nat"), "In environment: x : nat")
+
+        many = ", ".join(f"a{i}" for i in range(1, 40)) + " : nat"
+        placeholder = f'Cannot infer this placeholder of type "nat" in\nenvironment:\n{many}'
+        self.assertEqual(diag.concise_error(placeholder), 'Cannot infer this placeholder of type "nat"')
+
+        same_line = f'Cannot infer this placeholder of type "bool" in environment:\n{many}'
+        self.assertEqual(diag.concise_error(same_line), 'Cannot infer this placeholder of type "bool"')
+
+        nested = (
+            "The following term contains unresolved implicit arguments:\n"
+            "  (fun a1 a2 => ?y)\n"
+            "More precisely:\n"
+            '- ?y: Cannot infer this placeholder of type "?T" in\n'
+            "  environment:\n"
+            f"  {many}"
+        )
+        summary = diag.concise_error(nested)
+        self.assertNotIn("environment:", summary)
+        self.assertNotIn("a39", summary)
+        self.assertTrue(summary.endswith('Cannot infer this placeholder of type "?T"'))
+
+    def test_symmetric_unification_diff(self):
+        d1 = {
+            "message": (
+                "Error: In environment\na, b : nat\n"
+                'Unable to unify "a + 1 = b + 2" with "a + 2 = b + 2".'
+            )
+        }
+        diag.annotate_types(d1)
+        self.assertEqual(d1.get("type_diff"), "1 ↔ 2")
+        self.assertNotIn("actual_type", d1)
+        self.assertNotIn("expected_type", d1)
+
+        d2 = {"message": 'Some error\n(cannot unify "option (list\n  nat)" and "option (list bool)")'}
+        diag.annotate_types(d2)
+        self.assertEqual(d2.get("type_diff"), "nat ↔ bool")
+        self.assertNotIn("actual_type", d2)
+        self.assertNotIn("expected_type", d2)
+
+        for msg in (
+            'Unable to unify "nat" with "bool".',
+            '(cannot unify "nat" and "bool")',
+            'Unable to unify "nat -> nat" with "nat -> nat".',
+            '(cannot unify "nat -> nat" and "nat -> nat")',
+            'Unable to apply lemma of type "A -> B" on hypothesis of type "C" (cannot unify "list nat" and "list bool").',
+        ):
+            d = {"message": msg}
+            diag.annotate_types(d)
+            self.assertNotIn("type_diff", d, msg)
+            self.assertNotIn("actual_type", d, msg)
+            self.assertNotIn("expected_type", d, msg)
+
+        d_dir = {
+            "message": (
+                'The term "eq_refl" has type "a + 1 = a + 1" while it is expected to have type '
+                '"a + 1 = a + b"\n(cannot unify "a + 1" and "a + b").'
+            )
+        }
+        diag.annotate_types(d_dir)
+        self.assertEqual(d_dir["actual_type"], "a + 1 = a + 1")
+        self.assertEqual(d_dir["expected_type"], "a + 1 = a + b")
+        self.assertEqual(d_dir["type_diff"], "1 → b")
+
+    def test_subsequent_errors_suppresses_no_proof_and_decl_cascades(self):
+        src = (
+            "Definition broken_a : nat := true.\n"
+            "Qed.\n"
+            "Definition broken_b : nat := broken_a.\n"
+            "Definition broken_c : nat := broken_b.\n"
+            "Lemma bad_stmt : missing_ty.\n"
+            "Proof. exact I. Qed.\n"
+            "Lemma uses_bad_stmt : True.\n"
+            "Proof. exact bad_stmt. Qed.\n"
+            "Module M.\n"
+            "  Definition bad_m : nat := true.\n"
+            "  Definition uses_m_local := bad_m.\n"
+            "End M.\n"
+            "Definition uses_m_qual := M.bad_m.\n"
+            "Definition self_ref : nat := self_ref.\n"
+            "Definition unknown_ref : nat := truly_missing.\n"
+            "Lemma indep : bool.\n"
+            "Proof. exact 0. Qed.\n"
+        ).encode()
+
+        def err(line: int, col: int, message: str) -> dict:
+            return {"severity": "error", "start": f"{line}:{col}", "message": message}
+
+        diags = [
+            err(1, 29, 'The term "true" has type "bool" while it is expected to have type "nat".'),
+            err(2, 0, "Command not supported (No proof-editing in progress)."),
+            err(3, 29, "The reference broken_a was not found in the current environment."),
+            err(4, 29, "The reference broken_b was not found in the current environment."),
+            err(5, 17, "The reference missing_ty was not found in the current environment."),
+            err(6, 0, "Command not supported (No proof-editing in progress)."),
+            err(6, 7, "Syntax error: illegal begin of vernac."),
+            err(6, 16, "Command not supported (No proof-editing in progress)."),
+            err(8, 13, "The variable bad_stmt was not found in the current environment."),
+            err(8, 23, "(in proof uses_bad_stmt): Attempt to save an incomplete proof"),
+            err(10, 28, 'The term "true" has type "bool" while it is expected to have type "nat".'),
+            err(11, 29, "The reference bad_m was not found in the current environment."),
+            err(13, 26, "The reference M.bad_m was not found in the current environment."),
+            err(14, 29, "The reference self_ref was not found in the current environment."),
+            err(15, 32, "The reference truly_missing was not found in the current environment."),
+            err(17, 13, 'The term "0" has type "nat" while it is expected to have type "bool".'),
+            err(17, 16, "(in proof indep): Attempt to save an incomplete proof"),
+        ]
+        more, omitted = recovery.subsequent_errors(src, diags, limit=10)
+        self.assertEqual(omitted, 0)
+        self.assertEqual(
+            [e["start"] for e in more],
+            ["5:17", "10:28", "14:29", "15:32", "17:13"],
+        )
+
+    def test_report_emit_flushes_stdout_before_stderr(self):
+        events: list[tuple[str, str, str]] = []
+
+        class RecordingStream:
+            def __init__(self, name: str):
+                self.name = name
+
+            def write(self, text: str) -> int:
+                if text:
+                    events.append((self.name, "write", text))
+                return len(text)
+
+            def flush(self) -> None:
+                events.append((self.name, "flush", ""))
+
+        report = diag.Report(
+            mode="probe",
+            file="Example.v",
+            at="3:0",
+            goals="1 focused goal(s)\n  ⊢ True",
+            error="goal 5 out of range",
+        )
+        with patch.object(sys, "stdout", RecordingStream("stdout")), patch.object(
+            sys, "stderr", RecordingStream("stderr")
+        ):
+            report.emit()
+
+        rendered = "".join(text for _, kind, text in events if kind == "write")
+        self.assertLess(rendered.index("Example.v:3:0"), rendered.index("rocq-proof:"))
+        self.assertLess(rendered.index("1 focused goal(s)"), rendered.index("rocq-proof:"))
+        first_err = next(i for i, (stream, kind, _) in enumerate(events) if stream == "stderr" and kind == "write")
+        self.assertEqual(events[first_err - 1], ("stdout", "flush", ""))
+        self.assertEqual(events[-1], ("stderr", "flush", ""))
+
+    def test_should_attach_signature_dedups_local_hypotheses(self):
+        hyp = "f:(nat -> nat)\n\nHypothesis of the goal context."
+        let_hyp = "g:(nat -> nat)\n\nConstant (let in) of the goal context."
+        global_sig = "Nat.pred : nat -> nat\n\nExpands to: Constant Corelib.Init.Nat.pred"
+        self.assertFalse(recovery.should_attach_signature("f", hyp, showing_goals=True))
+        self.assertTrue(recovery.should_attach_signature("f", hyp, showing_goals=False))
+        self.assertFalse(recovery.should_attach_signature("g", let_hyp, showing_goals=True))
+        self.assertTrue(recovery.should_attach_signature("Nat.pred", global_sig, showing_goals=True))
+        self.assertFalse(recovery.should_attach_signature("missing", diag.marker_text("missing"), showing_goals=False))

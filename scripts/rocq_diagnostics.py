@@ -13,8 +13,13 @@ TYPE_TOKEN_RE = re.compile(r"[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
 UNABLE_TO_APPLY_RE = re.compile(
     r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
 )
+UNIFY_RES = (
+    re.compile(r'Unable to unify\s+"([^"]+)"\s+with\s+"([^"]+)"'),
+    re.compile(r'\(\s*cannot unify\s+"([^"]+)"\s+and\s+"([^"]+)"\s*\)'),
+)
 ALREADY_USED_RE = re.compile(rf"(?:The variable\s+)?({IDENTIFIER})\s+is already (?:used|declared)\.")
 ENV_DECL_RE = re.compile(rf"^{IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*(?:\s*,$|\s+:=?(?:\s|$))")
+TRAILING_ENV_RE = re.compile(r"\s+in environment:.*$")
 
 
 class ProofError(Exception):
@@ -108,7 +113,7 @@ def show_goals(response: str, existentials: str | None = None) -> str:
     return render_goals(hypotheses, conclusions, shelf=shelf, given_up=given_up)
 
 
-def _boundary_match(actual: str, expected: str) -> tuple[int, str]:
+def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tuple[int, str]:
     left = list(TYPE_TOKEN_RE.finditer(actual))
     right = list(TYPE_TOKEN_RE.finditer(expected))
     start = end = 0
@@ -122,7 +127,7 @@ def _boundary_match(actual: str, expected: str) -> tuple[int, str]:
         part = tokens[start:len(tokens) - end]
         return " ".join(text[part[0].start():part[-1].end()].split()) if part else "∅"
 
-    return start + end, f"{changed(actual, left)} → {changed(expected, right)}"
+    return start + end, f"{changed(actual, left)}{arrow}{changed(expected, right)}"
 
 
 def type_difference(actual: str, expected: str) -> str:
@@ -218,6 +223,13 @@ def annotate_types(diagnostic: dict) -> None:
                                    key=lambda pair: pair[0])
                 if shared > 0 and diff != "∅ → ∅":
                     diagnostic["type_diff"] = diff
+        return
+    for pattern in UNIFY_RES:
+        if unify := pattern.search(error):
+            shared, diff = _boundary_match(unify[1], unify[2], arrow=" ↔ ")
+            if shared > 0 and diff != "∅ ↔ ∅":
+                diagnostic["type_diff"] = diff
+                return
 
 
 def annotate_context_hints(diagnostic: dict, hypotheses: Sequence[str]) -> None:
@@ -234,7 +246,7 @@ def annotate_context_hints(diagnostic: dict, hypotheses: Sequence[str]) -> None:
 def _strip_environment(message: str) -> str:
     """Drop Rocq's leading `In environment` context listing, preserving the error body."""
     lines = message.lstrip("\r\n").splitlines()
-    if not lines or lines[0].strip() != "In environment":
+    if not lines or lines[0].strip() not in ("In environment", "In environment:"):
         return message
     idx = 1
     while idx < len(lines) and (
@@ -248,6 +260,7 @@ def _strip_environment(message: str) -> str:
 def concise_error(message: str) -> str:
     """Collapse a diagnostic message to one bounded line for multi-error summaries."""
     text = " ".join(_strip_environment(message).split())
+    text = TRAILING_ENV_RE.sub("", text)
     if len(text) > 180:
         return text[:60] + " … " + text[-115:]
     return text
@@ -333,23 +346,27 @@ class Report:
                 self.profile[name] = time.monotonic() - start
 
     def emit(self) -> None:
+        def err(*args: object) -> None:
+            sys.stdout.flush()
+            print(*args, file=sys.stderr, flush=True)
+
         if self.pending_proof:
-            print(format_pending_proof(self.file, self.at or "", self.proof), file=sys.stderr)
+            err(format_pending_proof(self.file, self.at or "", self.proof))
             if self.explanation_error:
-                print("explanation unavailable:", bounded(self.explanation_error), file=sys.stderr)
+                err("explanation unavailable:", bounded(self.explanation_error))
             if self.goals:
-                print(show_goals(self.goals, self.existentials), file=sys.stderr)
+                err(show_goals(self.goals, self.existentials))
         else:
             for diagnostic in self.diagnostics:
-                print(bounded(diagnostic["message"]), file=sys.stderr)
+                err(bounded(diagnostic["message"]))
                 for hint in diagnostic_hints(diagnostic):
-                    print(bounded(hint), file=sys.stderr)
+                    err(bounded(hint))
             if self.command:
                 print("command:", bounded(self.command))
             if self.proof:
                 print("proof:", self.proof)
             if self.explanation_error:
-                print("explanation unavailable:", bounded(self.explanation_error), file=sys.stderr)
+                err("explanation unavailable:", bounded(self.explanation_error))
             if self.mode == "probe" and self.at:
                 print(f"{self.file}:{self.at}")
             if self.goals:
@@ -373,10 +390,10 @@ class Report:
         if self.profile:
             print("profile:", " ".join(f"{name}={seconds:.3f}s" for name, seconds in self.profile.items()))
         if self.timeout_phase:
-            print(f"timeout during {self.timeout_phase}", file=sys.stderr)
+            err(f"timeout during {self.timeout_phase}")
         if self.error:
             if not self.pending_proof:
-                print("rocq-proof:", bounded(self.error), file=sys.stderr)
+                err("rocq-proof:", bounded(self.error))
         elif self.mode == "check":
             print(f"checked {self.file}")
             if note := admitted_note(self.admitted):
