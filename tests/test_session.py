@@ -319,7 +319,7 @@ class SessionTest(ProofCLI):
         self.file.write_text(hung_src)
         self.env["ROCQ_PROOF_TIMEOUT"] = "1"
         warm_timeout = self.invoke("check", "Example.v", ok=False)
-        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin."):
+        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin. (at 4:2)"):
             self.assertIn(part, warm_timeout)
         self.assertEqual(list(self.tmpdir.rglob("*.v")), [])
         self.env.pop("ROCQ_PROOF_TIMEOUT")
@@ -331,7 +331,7 @@ class SessionTest(ProofCLI):
         self.file.write_text(hung_src)
         self.env["ROCQ_PROOF_TIMEOUT"] = "1"
         cold_timeout = self.invoke("check", "Example.v", ok=False)
-        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin."):
+        for part in ("rocq-lsp timeout after 1s", "Example.v:3:6", "last completed: 3:0  Proof.", "command: spin. (at 4:2)"):
             self.assertIn(part, cold_timeout)
         self.assertEqual(list(self.tmpdir.rglob("*.v")), [])
         self.env.pop("ROCQ_PROOF_TIMEOUT")
@@ -741,3 +741,92 @@ class StopMessageUnitTest(unittest.TestCase):
             with patch.object(session, "transact", return_value=response), redirect_stdout(buf):
                 session.run(args)
             self.assertEqual(buf.getvalue().strip(), expected)
+
+
+class TimeoutFormattingUnitTest(unittest.TestCase):
+    def test_timeout_context_compacts_long_sentences_and_reports_command_location(self):
+        import importlib
+        from pathlib import Path
+        from unittest.mock import patch
+        from proof_cli import TOOL
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            diag = importlib.import_module("rocq_diagnostics")
+            recovery = importlib.import_module("rocq_recovery")
+            session = importlib.import_module("rocq_session")
+
+        # Long last completed (>180 chars) and long hung Definition (>240 chars) keep head + tail.
+        long_prev = (
+            "Lemma prev_lemma "
+            + " ".join(f"(a{i} : nat)" for i in range(1, 20))
+            + " : a1 + a2 = a1 + a2.\n"
+        )
+        long_hung = (
+            "  (* 🐬 slow definition *)\n"
+            "  Definition huge_hung_def "
+            + " ".join(f"(x{i} : nat)" for i in range(1, 25))
+            + " : nat :=\n"
+            "    Eval vm_compute in (Nat.pow 2 30).\n"
+        )
+        src = (long_prev + "\n" + long_hung).encode()
+        offset = len(long_prev.rstrip("\n").encode())
+
+        last, cmd = recovery.timeout_context(src, offset)
+        assert last is not None and cmd is not None
+        loc_prefix, last_body = last.split("  ", 1)
+        self.assertEqual(loc_prefix, "1:0")
+        self.assertLessEqual(len(last_body), 180)
+        self.assertTrue(last_body.startswith("Lemma prev_lemma (a1 : nat)"), last_body)
+        self.assertIn(" … ", last_body)
+        self.assertTrue(last_body.endswith(": a1 + a2 = a1 + a2."), last_body)
+
+        self.assertLessEqual(len(cmd), 240)
+        self.assertTrue(cmd.startswith("Definition huge_hung_def (x1 : nat)"), cmd)
+        self.assertIn(" … ", cmd)
+        self.assertTrue(cmd.endswith("Eval vm_compute in (Nat.pow 2 30)."), cmd)
+
+        cmd_offset = recovery.timeout_command_offset(src, offset)
+        self.assertEqual(cmd_offset, src.index(b"Definition huge_hung_def"))
+        self.assertEqual(diag.location(src, cmd_offset), "4:2")
+
+        formatted = session.format_lsp_timeout(Path("Example.v"), src, offset, "rocq-lsp timeout after 5s")
+        self.assertIn(f"last completed: {last}", formatted)
+        self.assertIn(f"command: {cmd} (at 4:2)", formatted)
+
+        # Medium sentences (111..180 for last, 111..240 for command) stay intact without ellipsis.
+        med_prev = "Lemma med_prev " + " ".join(f"(p{i} : nat)" for i in range(1, 10)) + " : True.\n"
+        med_hung = (
+            "Definition med_hung " + " ".join(f"(q{i} : nat)" for i in range(1, 14))
+            + " : nat := Nat.pow 2 30.\n"
+        )
+        med_src = (med_prev + med_hung).encode()
+        med_offset = len(med_prev.rstrip("\n").encode())
+        med_last, med_cmd = recovery.timeout_context(med_src, med_offset)
+        assert med_last is not None and med_cmd is not None
+        self.assertGreater(len(med_last.split("  ", 1)[1]), 110)
+        self.assertGreater(len(med_cmd), 110)
+        self.assertNotIn(" … ", med_last)
+        self.assertNotIn(" … ", med_cmd)
+        self.assertTrue(med_cmd.endswith("Nat.pow 2 30."))
+
+        # Same-line hung command omits redundant (at LINE:COL).
+        same_line = b"Goal True. Proof. idtac. spin. Qed.\n"
+        same_off = diag.byte_offset(same_line, "1:24")
+        same_fmt = session.format_lsp_timeout(Path("Example.v"), same_line, same_off, "rocq-lsp timeout after 1s")
+        self.assertIn("command: spin.", same_fmt)
+        self.assertNotIn("(at ", same_fmt)
+
+        # Before first completed sentence: line 1 omits (at ...), later line after comment includes (at LINE:COL).
+        first_line = b"Eval vm_compute in (Nat.pow 2 30).\n"
+        first_fmt = session.format_lsp_timeout(Path("Example.v"), first_line, 0, "rocq-lsp timeout after 1s")
+        self.assertIn("(before the first completed sentence)", first_fmt)
+        self.assertIn("command: Eval vm_compute in (Nat.pow 2 30).", first_fmt)
+        self.assertNotIn("(at ", first_fmt)
+
+        comment_lead = b"(* header\n   comment *)\n  Eval vm_compute in (Nat.pow 2 30).\n"
+        lead_fmt = session.format_lsp_timeout(Path("Example.v"), comment_lead, 0, "rocq-lsp timeout after 1s")
+        self.assertIn("command: Eval vm_compute in (Nat.pow 2 30). (at 3:2)", lead_fmt)
+
+        # No following command returns None for timeout_command_offset.
+        trailing_only = b"Goal True.\n(* trailing *)\n"
+        self.assertIsNone(recovery.timeout_command_offset(trailing_only, diag.byte_offset(trailing_only, "1:10")))

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from proof_cli import ProofCLI, TOOL
 
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+    recovery = importlib.import_module("rocq_recovery")
     source = importlib.import_module("rocq_source")
 
 
@@ -727,6 +728,176 @@ class SearchTest(ProofCLI):
                 out = self.invoke("search", "fact", "--in", bad, ok=False)
                 self.assertTrue(out.startswith("rocq-proof: "), out)
                 self.assertNotIn("Error:", out)
+
+    def test_missing_reference_suggestions_include_local_and_rank_qualifiers(self):
+        (self.root / "_CoqProject").write_text("-Q theories Presheaf\n")
+        theories = self.root / "theories"
+        theories.mkdir()
+        (theories / "EffRetract.v").write_text(
+            "Module GraphRetract.\n"
+            "  Local Definition identity_small (n : nat) : nat := n.\n"
+            "  Definition identity_small_aux (n : nat) : nat := S n.\n"
+            "  Local Notation \"x ~~~ y\" := (x + y) (at level 50).\n"
+            "  Local Notation local_abbr := identity_small.\n"
+            "  Local Infix \"@@@\" := plus (at level 50).\n"
+            "  Local Ltac local_tac := idtac.\n"
+            "End GraphRetract.\n"
+            "Module RepeatAtZero.\n"
+            "  #[local] Lemma branches (n : nat) : n = n.\n"
+            "  Proof.\n"
+            "    Local Definition proof_local_item := 0.\n"
+            "    reflexivity.\n"
+            "  Qed.\n"
+            "End RepeatAtZero.\n"
+            "Module Type Sig.\n"
+            "  Parameter sig_only : nat.\n"
+            "End Sig.\n"
+            "Module Type ExtraSig.\n"
+            "  Local Definition sig_local := 0.\n"
+            "End ExtraSig.\n"
+            "Module Sealed : Sig.\n"
+            "  Local Definition sealed_hidden := 1.\n"
+            "  Definition sig_only := sealed_hidden.\n"
+            "End Sealed.\n"
+            "Module Fun (X : Sig).\n"
+            "  Local Definition fun_local := X.sig_only.\n"
+            "End Fun.\n"
+        )
+        (theories / "Noise.v").write_text(
+            "".join(
+                f"Module N{i}. Definition small := {i}. End N{i}.\n"
+                for i in range(6)
+            )
+            + "Module Other.\n"
+            "  Definition identity_small := 0.\n"
+            "  Definition identity_small_aux := 1.\n"
+            "  Definition branches := 2.\n"
+            "End Other.\n"
+        )
+
+        # Outline must still exclude all Local declarations.
+        outline = self.invoke("outline", str(theories / "EffRetract.v"))
+        self.assertIn("Presheaf.EffRetract.GraphRetract.identity_small_aux", outline)
+        self.assertIn("Presheaf.EffRetract.Sealed.sig_only", outline)
+        for hidden in ("identity_small ", "branches", "local_abbr", "local_tac",
+                       "proof_local_item", "sig_local", "sealed_hidden", "fun_local"):
+            self.assertNotIn(hidden, outline)
+
+        # Missing qualified references rank exact Local module declarations first and annotate 'Local '.
+        target = theories / "Use.v"
+        target.write_text(
+            "From Presheaf Require Import EffRetract Noise.\n"
+            "Definition use_id := GraphRetract.identity_small.\n"
+        )
+        id_err = self.invoke("check", str(target), ok=False)
+        id_lines = [line.strip() for line in id_err.split("suggestions:\n", 1)[1].splitlines() if line.startswith("  ")]
+        self.assertEqual(
+            id_lines[0],
+            "Presheaf.EffRetract.GraphRetract.identity_small (theories/EffRetract.v:2): "
+            "Local Definition identity_small (n : nat) : nat",
+        )
+        self.assertEqual(
+            id_lines[1],
+            "Presheaf.Noise.Other.identity_small (theories/Noise.v:8): Definition identity_small",
+        )
+        self.assertIn("Presheaf.EffRetract.GraphRetract.identity_small_aux", id_lines[2])
+        self.assertFalse(any(".small (" in line for line in id_lines[:3]), id_lines)
+
+        target.write_text(
+            "From Presheaf Require Import EffRetract Noise.\n"
+            "Definition use_br := RepeatAtZero.branches.\n"
+        )
+        br_err = self.invoke("check", str(target), ok=False)
+        br_lines = [line.strip() for line in br_err.split("suggestions:\n", 1)[1].splitlines() if line.startswith("  ")]
+        self.assertEqual(
+            br_lines[0],
+            "Presheaf.EffRetract.RepeatAtZero.branches (theories/EffRetract.v:10): "
+            "Local Lemma branches (n : nat) : n = n",
+        )
+        self.assertTrue(br_lines[1].startswith("Presheaf.Noise.Other.branches "), br_lines)
+
+        # Excluded Local/non-kernel/sealed/module-type/functor/proof-local items stay absent.
+        for excluded in ("local_abbr", "local_tac", "proof_local_item",
+                         "sealed_hidden", "sig_local", "fun_local"):
+            with self.subTest(excluded=excluded):
+                target.write_text(f"Definition probe := {excluded}.\n")
+                err = self.invoke("check", str(target), ok=False)
+                self.assertNotIn(f".{excluded} (", err)
+
+        # Static scanner also excludes Local Module items when include_local=True.
+        local_mod = self.root / "StaticLocalMod.v"
+        local_mod.write_text(
+            "Local Module HiddenMod.\n"
+            "  Definition hidden_mod_def := 0.\n"
+            "  Local Definition hidden_mod_local := 1.\n"
+            "End HiddenMod.\n"
+            "Module Visible.\n"
+            "  Local Definition visible_local := 2.\n"
+            "End Visible.\n"
+        )
+        static_items = list(source.candidates(
+            self.root, [local_mod.relative_to(self.root)], [("-Q", ".", "")], public=True, include_local=True,
+        ))
+        self.assertEqual([item["name"] for item in static_items], ["StaticLocalMod.Visible.visible_local"])
+        self.assertTrue(static_items[0]["local"])
+        self.assertEqual(
+            list(source.candidates(
+                self.root, [local_mod.relative_to(self.root)], [("-Q", ".", "")], public=True,
+            )),
+            [],
+        )
+
+        # Direct unit checks for qualifier, typo, and tie-break ranking.
+        items = [
+            {"name": "Presheaf.EffRetract.GraphRetract.identity_small", "file": "EffRetract.v", "line": 2,
+             "statement": "Definition identity_small (n : nat) : nat", "local": True},
+            {"name": "Presheaf.EffRetract.GraphRetract.Sub.identity_small", "file": "EffRetract.v", "line": 5,
+             "statement": "Definition identity_small : nat", "local": False},
+            {"name": "Presheaf.EffRetract.GraphRetract.identity_small_aux", "file": "EffRetract.v", "line": 8,
+             "statement": "Definition identity_small_aux : nat", "local": False},
+            {"name": "Presheaf.OtherRetract.identity_small", "file": "Other.v", "line": 1,
+             "statement": "Definition identity_small : nat", "local": False},
+            {"name": "Presheaf.Other.identity_small_aux", "file": "Other.v", "line": 2,
+             "statement": "Definition identity_small_aux : nat", "local": False},
+            *[
+                {"name": f"Presheaf.N{i}.small", "file": "Noise.v", "line": i + 1,
+                 "statement": "Definition small", "local": False}
+                for i in range(6)
+            ],
+        ]
+        # Exact qualified suffix beats ancestor submodule beats unrelated exact basename; segment boundary respected.
+        ranked_exact = recovery.suggestions("GraphRetract.identity_small", items)
+        self.assertEqual(
+            [line.split(" (", 1)[0] for line in ranked_exact[:5]],
+            [
+                "Presheaf.EffRetract.GraphRetract.identity_small",
+                "Presheaf.EffRetract.GraphRetract.Sub.identity_small",
+                "Presheaf.OtherRetract.identity_small",
+                "Presheaf.EffRetract.GraphRetract.identity_small_aux",
+                "Presheaf.Other.identity_small_aux",
+            ],
+        )
+        # Segment-boundary check: "Retract.identity_small" must not treat "GraphRetract" or "OtherRetract" as rank 0.
+        ranked_boundary = recovery.suggestions("Retract.identity_small", items)
+        self.assertTrue(ranked_boundary[0].startswith("Presheaf.OtherRetract.identity_small "))
+        # Qualified typo prioritizes same-module closer match ahead of unrelated *.small substrings.
+        ranked_typo = recovery.suggestions("GraphRetract.identty_small", items)
+        self.assertTrue(ranked_typo[0].startswith("Presheaf.EffRetract.GraphRetract.identity_small "))
+        self.assertFalse(any(".small (" in line for line in ranked_typo[:3]), ranked_typo)
+        # Unqualified typo ranks closer fuzzy match ahead of unrelated *.small substrings.
+        ranked_unqual_typo = recovery.suggestions("identity_smoll", items)
+        self.assertIn("identity_small", ranked_unqual_typo[0])
+        self.assertFalse(any(".small (" in line for line in ranked_unqual_typo[:4]), ranked_unqual_typo)
+        # Unqualified exact match puts public ahead of Local.
+        ranked_unqual = recovery.suggestions("identity_small", items)
+        self.assertEqual(
+            [line.split(" (", 1)[0] for line in ranked_unqual[:3]],
+            [
+                "Presheaf.OtherRetract.identity_small",
+                "Presheaf.EffRetract.GraphRetract.Sub.identity_small",
+                "Presheaf.EffRetract.GraphRetract.identity_small",
+            ],
+        )
 
 
 class UnclosedScopesTest(unittest.TestCase):

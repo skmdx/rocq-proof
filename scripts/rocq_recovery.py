@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rocq_diagnostics import (
-    IDENTIFIER, Compilation, ProofError, Report, Sentence, annotate_context_hints,
-    byte_offset, compact_signature, excerpt, marker_text, parse_show_goals,
+    IDENTIFIER, Compilation, ProofError, Report, annotate_context_hints,
+    byte_offset, compact_signature, location, marker_text, parse_show_goals,
 )
 from rocq_source import (
     DECLARATION_RE, PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end,
@@ -235,28 +235,48 @@ def in_proof(data: bytes, result: Compilation, offset: int) -> bool:
 
 
 def describe(item: dict) -> str:
-    return f"{item['name']} ({item['file']}:{item['line']}): {item['statement']}"
+    prefix = "Local " if item.get("local") else ""
+    return f"{item['name']} ({item['file']}:{item['line']}): {prefix}{item['statement']}"
+
+
+def _module_rank(mod_path: str, qualifier: str) -> int:
+    if not qualifier:
+        return 0
+    if mod_path == qualifier or mod_path.endswith("." + qualifier):
+        return 0
+    if f".{qualifier}." in f".{mod_path}.":
+        return 1
+    return 2
 
 
 def suggestions(name: str, items) -> list[str]:
-    query = name.split(".")[-1].casefold()
+    full_query = name.casefold()
+    qualifier, _, query = full_query.rpartition(".")
     matcher = difflib.SequenceMatcher(b=query)
 
     def ranked():
         for item in items:
             if item["name"] == "-":
                 continue
-            label = item["name"].split(".")[-1].casefold()
-            if label == query:
-                yield 0, 0, describe(item)
-            elif query in label or (len(label) >= 3 and label in query):
-                yield 1, abs(len(label) - len(query)), describe(item)
+            full_name = item["name"].casefold()
+            mod_path, _, label = full_name.rpartition(".")
+            depth = full_name.count(".") + 1
+            is_local = 1 if item.get("local") else 0
+            if qualifier and (full_name == full_query or full_name.endswith("." + full_query)):
+                yield 0, is_local, depth, describe(item)
+            elif label == query:
+                yield 1, _module_rank(mod_path, qualifier), is_local, depth, describe(item)
+            elif query in label:
+                yield 2, _module_rank(mod_path, qualifier), is_local, len(label) - len(query), depth, describe(item)
             else:
                 matcher.set_seq1(label)
-                if matcher.quick_ratio() >= 0.65 and (score := matcher.ratio()) >= 0.65:
-                    yield 2, -score, describe(item)
+                is_sub = len(label) >= 3 and label in query
+                if is_sub or matcher.quick_ratio() >= 0.65:
+                    score = matcher.ratio()
+                    if is_sub or score >= 0.65:
+                        yield 3, _module_rank(mod_path, qualifier), -score, is_local, depth, describe(item)
 
-    return [text for _, _, text in heapq.nsmallest(5, ranked())]
+    return [entry[-1] for entry in heapq.nsmallest(5, ranked())]
 
 
 def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], maps: list) -> str | None:
@@ -264,7 +284,7 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
     message = diagnostic["message"].rpartition("Error:")[2]
     if missing := MISSING.search(message):
         name = missing[1] or missing[2]
-        hits = suggestions(name, candidates(tree, staged, maps, public=True))
+        hits = suggestions(name, candidates(tree, staged, maps, public=True, include_local=True))
         if hits:
             diagnostic["suggestions"] = hits
         return None
@@ -354,6 +374,30 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
         output.explanation_error = str(error)
 
 
+def _compact_line(text: str, limit: int, head: int, tail: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:head].rstrip()} … {text[-tail:].lstrip()}"
+
+
+def _next_command(data: bytes, offset: int) -> tuple[int | None, str | None]:
+    tail = data[offset:].decode()
+    masked_tail = strip_comments_and_strings(tail)
+    start = 0
+    while start < len(masked_tail) and masked_tail[start].isspace():
+        start += 1
+    if start >= len(tail):
+        return None, None
+    end = SENTENCE_END.search(masked_tail, start)
+    chunk = tail[start:end.end()] if end else tail[start:].split("\n", 1)[0]
+    return offset + len(tail[:start].encode()), _compact_line(" ".join(chunk.split()), 240, 150, 80)
+
+
+def timeout_command_offset(data: bytes, offset: int) -> int | None:
+    """Return the byte offset where the hung command after `offset` starts, if any."""
+    return _next_command(data, offset)[0]
+
+
 def timeout_context(data: bytes, offset: int) -> tuple[str | None, str | None]:
     """Return (last_completed_excerpt, hung_command) around completed byte `offset`."""
     last = None
@@ -369,15 +413,8 @@ def timeout_context(data: bytes, offset: int) -> tuple[str | None, str | None]:
             start = prev_end
             while start < trimmed and masked[start].isspace():
                 start += 1
-            last = excerpt(data, Sentence(len(prefix[:start].encode()), offset, 0.0))
-    tail = data[offset:].decode()
-    masked_tail = strip_comments_and_strings(tail)
-    start = 0
-    while start < len(masked_tail) and masked_tail[start].isspace():
-        start += 1
-    command = None
-    if start < len(tail):
-        end = SENTENCE_END.search(masked_tail, start)
-        chunk = tail[start:end.end()] if end else tail[start:].split("\n", 1)[0]
-        command = " ".join(chunk.split())[:110]
+            start_byte = len(prefix[:start].encode())
+            text = " ".join(data[start_byte:offset].decode().split())
+            last = f"{location(data, start_byte)}  {_compact_line(text, 180, 110, 60)}"
+    _, command = _next_command(data, offset)
     return last, command

@@ -181,7 +181,14 @@ def unclosed_scopes(source: str) -> list[tuple[str, str]]:
     return [(scope_kind, scope_name) for scope_kind, scope_name, _ in scopes]
 
 
-def _scan_declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
+def _scan_declarations(
+    source: str,
+    library: str,
+    name: re.Pattern | None = None,
+    *,
+    public: bool = False,
+    include_local: bool = False,
+):
     """Match on masked text, restoring quoted notation only after finding boundaries."""
     text = strip_comments_and_strings(source)
     scopes: list[tuple[str, str, str]] = []
@@ -200,15 +207,18 @@ def _scan_declarations(source: str, library: str, name: re.Pattern | None = None
         if not match:
             continue
         start = match.start("kind")
-        local = bool(public and LOCAL.search(text, match.start(), start))
-        if _step_scope(scopes, text, match, end.start(), local=local):
+        local = bool(LOCAL.search(text, match.start(), start))
+        if _step_scope(scopes, text, match, end.start(), local=bool(public and local)):
             continue
         kind, identifier = match.groups()
         statement = text[start:end.start()]
         top_level = all(access in ("Module", "Sealed", "Section") for _, _, access in scopes)
-        if public and (not top_level or local):
-            continue
         kernel_accessible = all(access in ("Module", "Section") for _, _, access in scopes)
+        if public:
+            if not top_level:
+                continue
+            if local and not (include_local and kernel_accessible and kind not in NON_KERNEL_KINDS):
+                continue
         quoted = identifier.startswith('"')
         if name and (quoted or not name.search(identifier)):
             continue
@@ -221,12 +231,12 @@ def _scan_declarations(source: str, library: str, name: re.Pattern | None = None
             statement = statement[:signature_end(statement)]
         if '"' in statement:
             statement = re.sub(r'"[^"]*"', lambda m: source[start + m.start():start + m.end()], statement)
-        yield kind, module, qualified, top_level, kernel_accessible, start, " ".join(statement.split())
+        yield kind, module, qualified, top_level, kernel_accessible, local, start, " ".join(statement.split())
 
 
 def declarations(source: str, library: str, name: re.Pattern | None = None, *, public: bool = False):
     """Match on masked text, restoring quoted notation only after finding boundaries."""
-    for kind, _, qualified, top_level, _, start, statement in _scan_declarations(
+    for kind, _, qualified, top_level, _, _, start, statement in _scan_declarations(
         source, library, name, public=public,
     ):
         yield kind, qualified, top_level, start, statement
@@ -253,18 +263,25 @@ def kernel_declaration_names(text: str, library: str) -> list[str]:
     """Return source-declared kernel names, including Local declarations hidden from Search."""
     return [
         qualified
-        for kind, _, qualified, _, kernel_accessible, _, _ in _scan_declarations(text, library)
+        for kind, _, qualified, _, kernel_accessible, _, _, _ in _scan_declarations(text, library)
         if kernel_accessible and kind not in NON_KERNEL_KINDS
     ]
 
 
-def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],
-               name: re.Pattern | None = None, *, public: bool = False):
+def candidates(
+    tree: Path,
+    staged: list[Path],
+    maps: list[tuple[str, str, str]],
+    name: re.Pattern | None = None,
+    *,
+    public: bool = False,
+    include_local: bool = False,
+):
     for src in staged:
         text = (tree / src).read_text(encoding="utf-8")
         previous, line = 0, 1
-        for kind, module, qualified, _, _, start, statement in _scan_declarations(
-            text, library_name(src, maps), name, public=public,
+        for kind, module, qualified, _, _, local, start, statement in _scan_declarations(
+            text, library_name(src, maps), name, public=public, include_local=include_local,
         ):
             line += text.count("\n", previous, start)
             previous = start
@@ -275,6 +292,7 @@ def candidates(tree: Path, staged: list[Path], maps: list[tuple[str, str, str]],
                 "module": module,
                 "name": qualified,
                 "statement": statement,
+                "local": local,
             }
 
 
