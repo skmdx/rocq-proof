@@ -447,6 +447,63 @@ class DiagnosticTests(ProofCLI):
         self.assertIn("b : nat", outside)
         self.assertIn("type diff: bool → nat", outside)
 
+    def test_batch_check_compacts_diagnostic_universes_and_asymmetric_infix_diff(self):
+        # Verbose @{...} in non-universe type errors compacts after env dedup and keeps clean type_diff.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), nat -> Type.\n"
+            "Lemma bad : forall (A0 A1 A2 A3 A4 : Type) (H : Poly A0 A1 A2 A3 A4 0),\n"
+            "  Poly A0 A1 A2 A3 A4 1.\n"
+            "Proof.\n"
+            "  intros A0 A1 A2 A3 A4 H.\n"
+            "  exact H.\n"
+            "Qed.\n"
+        )
+        out = self.invoke("check", "Example.v", ok=False)
+        err_part, _ = out.split("1 focused goal(s)", 1)
+        self.assertIn("Poly@{...}", err_part)
+        self.assertIn("type diff: 0 → 1", err_part)
+        self.assertNotIn("In environment", err_part)
+
+        # Real pure universe-level mismatch keeps explicit universe names and exact type_diff verbatim.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Monomorphic Universe u0 u1 u2 u3 u4 u5.\n"
+            "Monomorphic Constraint u0 < u5.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), Type.\n"
+            "Definition bad (x : Poly@{u0 u1 u2 u3 u4 u5} nat nat nat nat nat)\n"
+            "  : Poly@{u5 u1 u2 u3 u4 u0} nat nat nat nat nat := x.\n"
+        )
+        pure_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("Poly@{u0 u1 u2 u3 u4 u5}", pure_err)
+        self.assertIn("type diff: u0 u1 u2 u3 u4 u5 → u5 u1 u2 u3 u4 u0", pure_err)
+        self.assertNotIn("@{...}", pure_err)
+
+        # Real Universe inconsistency keeps verbose @{...} blocks in the diagnostic verbatim.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Monomorphic Universe u0 u1 u2 u3 u4 u5.\n"
+            "Monomorphic Constraint u0 < u5.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), Type.\n"
+            "Definition bad : Type@{u0} := Poly@{u5 u1 u2 u3 u4 u5} nat nat nat nat nat.\n"
+        )
+        univ_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("universe inconsistency", univ_err.lower())
+        self.assertIn("Poly@{u5 u1 u2 u3 u4 u5}", univ_err)
+        self.assertNotIn("@{...}", univ_err)
+
+        # Asymmetric prefix-overlap across top-level arrow keeps full operands in type_diff.
+        self.file.write_text(
+            "Parameter Full : nat -> nat -> nat -> nat -> Prop.\n"
+            "Lemma arrow_overlap (a t c r s : nat) (H : Full a t c r -> Full a t c s) : Full a t c s.\n"
+            "Proof. exact H. Qed.\n"
+        )
+        arrow_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("type diff: Full a t c r -> Full a t c s → Full a t c s", arrow_err)
+
 
 class DiagnosticHelperTests(unittest.TestCase):
     def test_render_goals_and_existential_parsing(self):
@@ -1569,3 +1626,192 @@ class DiagnosticHelperTests(unittest.TestCase):
             ),
             "Error body.",
         )
+
+    def test_compact_diagnostic_universes_and_annotate_types(self):
+        univ_a = " ".join(["u", *(f"u{i}" for i in range(60))])
+        univ_b = " ".join(["v", *(f"v{i}" for i in range(60))])
+        wrapped_a = "\n".join(univ_a[i:i + 72] for i in range(0, len(univ_a), 72))
+        wrapped_b = "\n".join(univ_b[i:i + 72] for i in range(0, len(univ_b), 72))
+
+        # Non-universe mismatch compacts verbose @{...} in display, type_diff, concise_error, clean_command_error.
+        mismatch = (
+            'Error: The term "t" has type '
+            f'"Foo@{{{wrapped_a}}} nat" while it is expected to have type '
+            f'"Foo@{{{wrapped_b}}} bool".'
+        )
+        compacted = diag.compact_diagnostic_universes(mismatch)
+        self.assertIn('"Foo@{...} nat"', compacted)
+        self.assertIn('"Foo@{...} bool"', compacted)
+        self.assertNotIn("u50", compacted)
+        self.assertNotIn("v50", compacted)
+
+        d_mis = {"message": mismatch}
+        diag.annotate_types(d_mis)
+        self.assertEqual(d_mis["type_diff"], "nat → bool")
+
+        concise = diag.concise_error(mismatch)
+        self.assertEqual(
+            concise,
+            'Error: The term "t" has type "Foo@{...} nat" while it is expected to have type "Foo@{...} bool".',
+        )
+        self.assertNotIn("…", concise)
+
+        marker = "RocqProofDeadBeef9999"
+        raw_cmd = f'File "./{marker}.v", line 3, characters 0-4:\n{mismatch}\n'
+        self.assertIn("Foo@{...} nat", diag.clean_command_error(raw_cmd, marker))
+        self.assertNotIn("u50", diag.clean_command_error(raw_cmd, marker))
+        self.assertIn("u50", diag.clean_command_error(raw_cmd, marker, compact_universes=False))
+        self.assertNotIn("@{...}", diag.clean_command_error(raw_cmd, marker, compact_universes=False))
+
+        # Report.emit runs dedup_environment BEFORE universe compaction so raw hyp matching stays exact.
+        env_msg = (
+            "In environment\n"
+            f"Hdup : Foo@{{{univ_a}}} nat\n"
+            f"Hkeep : Bar@{{{univ_b}}} bool\n"
+            f"{mismatch}"
+        )
+        report = diag.Report(
+            mode="check",
+            file="Example.v",
+            diagnostics=[{"severity": "error", "message": env_msg, "type_diff": "nat → bool"}],
+            goals=f"1 goal\n\n  Hdup : Foo@{{{univ_a}}} nat\n============================\n  Foo@{{{univ_b}}} bool",
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            report.emit()
+        emitted_err = stderr.getvalue()
+        self.assertNotIn("Hdup", emitted_err)
+        self.assertIn("Hkeep : Bar@{...} bool", emitted_err)
+        self.assertIn('has type "Foo@{...} nat"', emitted_err)
+        self.assertNotIn("u50", emitted_err)
+
+        # Non-universe Unable to unify and Unable to apply iff also compact verbose universes in type_diff.
+        d_unify = {"message": f'Error: Unable to unify "Foo@{{{univ_a}}} nat" with "Foo@{{{univ_b}}} bool".'}
+        diag.annotate_types(d_unify)
+        self.assertEqual(d_unify.get("type_diff"), "nat ↔ bool")
+        d_iff = {
+            "message": (
+                f'Error: Unable to apply lemma of type "Foo@{{{univ_a}}} nat <-> Bar@{{{univ_a}}} bool" '
+                f'on hypothesis of type "Foo@{{{univ_b}}} bool".'
+            )
+        }
+        diag.annotate_types(d_iff)
+        self.assertEqual(d_iff.get("type_diff"), "bool → nat")
+
+        # Real Universe inconsistency stays 100% verbatim across all helpers.
+        inconsistency = (
+            f'Error: Universe inconsistency: Cannot enforce u50 < v50 in '
+            f'has type "Foo@{{{univ_a}}} nat" while it is expected to have type "Foo@{{{univ_b}}} bool".'
+        )
+        self.assertEqual(diag.compact_diagnostic_universes(inconsistency), inconsistency)
+        d_inc = {"message": inconsistency}
+        diag.annotate_types(d_inc)
+        self.assertIn("u50", d_inc["type_diff"])
+        self.assertNotIn("@{...}", d_inc["type_diff"])
+        self.assertNotIn("@{...}", diag.concise_error(inconsistency))
+        self.assertEqual(
+            diag.clean_command_error(f'File "./{marker}.v", line 1, characters 0-1:\n{inconsistency}\n', marker),
+            inconsistency,
+        )
+
+        # Pure universe-level mismatches (same compacted form, different raw terms) stay 100% verbatim.
+        univ_a_one = " ".join(["u", *(f"u{i}" for i in range(59)), "u59"])
+        univ_b_one = " ".join(["u", *(f"u{i}" for i in range(59)), "v59"])
+        pure_cases = (
+            (
+                f'Error: The term "t" has type "Foo@{{{wrapped_a}}} nat" '
+                f'while it is expected to have type "Foo@{{{univ_b}}} nat".',
+                "u50",
+            ),
+            (
+                f'Error: The term "t" has type "Foo@{{{univ_a_one}}} nat" '
+                f'while it is expected to have type "Foo@{{{univ_b_one}}} nat".',
+                "u59 → v59",
+            ),
+            (
+                f'Error: Unable to unify "Foo@{{{univ_a_one}}} nat" with "Foo@{{{univ_b_one}}} nat".',
+                "u59 ↔ v59",
+            ),
+            (
+                f'Error: The term "t" has type "A" while it is expected to have type "B" '
+                f'(cannot unify "Foo@{{{univ_a_one}}}" and "Foo@{{{univ_b_one}}}").',
+                "A → B",
+            ),
+            (
+                f'Error: Unable to apply lemma of type "Foo@{{{univ_a_one}}} <-> Bar" '
+                f'on hypothesis of type "Foo@{{{univ_b_one}}}".',
+                "v59 → u59",
+            ),
+            (
+                f'Error: Unable to apply lemma of type "Foo@{{{univ_a_one}}}" '
+                f'on hypothesis of type "Foo@{{{univ_b_one}}}".',
+                None,
+            ),
+        )
+        for msg, expected_diff in pure_cases:
+            with self.subTest(msg=msg[:60]):
+                self.assertEqual(diag.compact_diagnostic_universes(msg), msg)
+                self.assertNotIn("@{...}", diag.concise_error(msg))
+                self.assertEqual(
+                    diag.clean_command_error(f'File "./{marker}.v", line 1, characters 0-1:\n{msg}\n', marker),
+                    msg,
+                )
+                d = {"message": msg}
+                diag.annotate_types(d)
+                if expected_diff is not None:
+                    self.assertIn(expected_diff, d["type_diff"])
+                    self.assertNotIn("@{...}", d["type_diff"])
+
+        # Short universe lists (<=40 chars and <=4 tokens) stay untouched.
+        short = 'Error: The term "t" has type "Foo@{u0 u1} nat" while it is expected to have type "Foo@{v0 v1} bool".'
+        self.assertEqual(diag.compact_diagnostic_universes(short), short)
+
+    def test_type_difference_asymmetric_infix_and_dangling_prefix(self):
+        # Asymmetric prefix-overlap across top-level infix operators backs off to structural boundaries.
+        self.assertEqual(
+            diag.type_difference("Full a t c r -> Full a t c s", "Full a t c s"),
+            "Full a t c r -> Full a t c s → Full a t c s",
+        )
+        self.assertEqual(
+            diag.type_difference("Full a t c s", "Full a t c r -> Full a t c s"),
+            "Full a t c s → Full a t c r -> Full a t c s",
+        )
+        self.assertEqual(
+            diag.type_difference("F (Full a t c r -> Full a t c s)", "F (Full a t c s)"),
+            "Full a t c r -> Full a t c s → Full a t c s",
+        )
+        self.assertEqual(
+            diag.type_difference("H -> Full a t c r -> Full a t c s", "H -> Full a t c s"),
+            "Full a t c r -> Full a t c s → Full a t c s",
+        )
+        self.assertEqual(
+            diag.type_difference("Full a t c r -> Full a t c s -> Z", "Full a t c s -> Z"),
+            "Full a t c r -> Full a t c s → Full a t c s",
+        )
+        self.assertEqual(
+            diag.type_difference("F (Full a (b r) -> Full a (b s))", "F (Full a (b s))"),
+            "Full a (b r) -> Full a (b s) → Full a (b s)",
+        )
+
+        # Dangling leading infix operators back off cleanly.
+        self.assertEqual(diag.type_difference("nat -> nat", "nat"), "nat -> nat → nat")
+        self.assertEqual(diag.type_difference("Full a -> Full a", "Full a"), "Full a -> Full a → Full a")
+        self.assertEqual(
+            diag.type_difference("H -> Full a -> Full a", "H -> Full a"),
+            "Full a -> Full a → Full a",
+        )
+        self.assertEqual(diag.type_difference("f (B -> A)", "f (B C)"), "B -> A → B C")
+        self.assertEqual(diag.type_difference("a + b", "a"), "a + b → a")
+        self.assertEqual(diag.type_difference("A -> B", "A -> B -> C"), "B → B -> C")
+
+        # Non-infix extra arguments remain concise.
+        self.assertEqual(diag.type_difference("f (a + b) c", "f c"), "(a + b) → ∅")
+        self.assertEqual(diag.type_difference("f a b", "f a"), "b → ∅")
+
+        # Unify annotation drops full-string repeats when asymmetric backoff reaches 0 shared tokens.
+        d_top = {"message": 'Unable to unify "Full a t c r -> Full a t c s" with "Full a t c s".'}
+        diag.annotate_types(d_top)
+        self.assertNotIn("type_diff", d_top)
+        d_inner = {"message": 'Unable to unify "F (Full a t c r -> Full a t c s)" with "F (Full a t c s)".'}
+        diag.annotate_types(d_inner)
+        self.assertEqual(d_inner.get("type_diff"), "Full a t c r -> Full a t c s ↔ Full a t c s")

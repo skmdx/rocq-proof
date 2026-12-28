@@ -670,6 +670,57 @@ class SessionTest(ProofCLI):
         self.assertNotIn("u0 u1 u2 u3", out)
         self.assertIn("forall T0 : Type", out)
 
+    def test_lsp_diagnostic_universe_compaction_and_inconsistency_preservation(self):
+        # Primary and additional errors compact verbose @{...} after env dedup, keeping clean type_diff.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), nat -> Type.\n"
+            "Lemma bad1 : forall (A0 A1 A2 A3 A4 : Type) (H : Poly A0 A1 A2 A3 A4 0),\n"
+            "  Poly A0 A1 A2 A3 A4 1.\n"
+            "Proof.\n"
+            "  intros A0 A1 A2 A3 A4 H.\n"
+            "  exact H.\n"
+            "Qed.\n"
+            "Definition bad2 (H : Poly nat nat nat nat nat 0) : Poly nat nat nat nat nat 1 := H.\n"
+        )
+        out = self.invoke("check", "Example.v", ok=False)
+        primary, rest = out.split("1 focused goal(s)", 1)
+        self.assertIn("Poly@{...}", primary)
+        self.assertIn("type diff: 0 → 1", primary)
+        self.assertNotIn("In environment", primary)
+        self.assertIn("additional errors:", rest)
+        self.assertIn("Poly@{...}", rest.split("additional errors:", 1)[1])
+
+        # Real pure universe-level mismatch stays verbatim in rocq-lsp check.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Monomorphic Universe u0 u1 u2 u3 u4 u5.\n"
+            "Monomorphic Constraint u0 < u5.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), Type.\n"
+            "Definition bad (x : Poly@{u0 u1 u2 u3 u4 u5} nat nat nat nat nat)\n"
+            "  : Poly@{u5 u1 u2 u3 u4 u0} nat nat nat nat nat := x.\n"
+        )
+        pure_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("Poly@{u0 u1 u2 u3 u4 u5}", pure_err)
+        self.assertIn("type diff: u0 u1 u2 u3 u4 u5 → u5 u1 u2 u3 u4 u0", pure_err)
+        self.assertNotIn("@{...}", pure_err)
+
+        # Real Universe inconsistency stays verbatim in rocq-lsp check.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Monomorphic Universe u0 u1 u2 u3 u4 u5.\n"
+            "Monomorphic Constraint u0 < u5.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), Type.\n"
+            "Definition bad : Type@{u0} := Poly@{u5 u1 u2 u3 u4 u5} nat nat nat nat nat.\n"
+        )
+        univ_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("universe inconsistency", univ_err.lower())
+        self.assertIn("Poly@{u5 u1 u2 u3 u4 u5}", univ_err)
+        self.assertNotIn("@{...}", univ_err)
+
 
 class StopMessageUnitTest(unittest.TestCase):
     def test_stop_reports_running_vs_idle_session(self):

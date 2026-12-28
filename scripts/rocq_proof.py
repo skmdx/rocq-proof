@@ -31,7 +31,7 @@ from rocq_source import (
 )
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
-    clean_command_error, compact_signature, excerpt, failure_offset, format_axioms,
+    clean_command_error, compact_diagnostic_universes, compact_signature, excerpt, failure_offset, format_axioms,
     is_eof_diagnostic, location, marker_text, parse_show_goals, qualified_names, read_trials,
     render_selected_goals, trace, trial_commands,
 )
@@ -53,6 +53,7 @@ class _Unset:
 _UNSET = _Unset()
 
 PRINT_ASSUMPTIONS_RE = re.compile(r"\bPrint\s+Assumptions\b")
+PRINT_UNIVERSES_RE = re.compile(r"\bSet\s+Printing\s+(?:Universes|All)\b")
 LINE_OR_END_RE = re.compile(r"end|[1-9][0-9]*")
 QUALID = rf"{IDENTIFIER}(?:\.{IDENTIFIER})*"
 MOD_QUALID = rf"(?!(?:Import|Export)\b){QUALID}"
@@ -791,7 +792,7 @@ class Project:
             raw, failed, timed_out = f"{error.output}\ntimeout after {limit}s", True, True
         _, sep, after = raw.partition(marker_text(marker))
         if not sep:
-            raise ProofError(compact_signature(raw.strip()) or "prefix failed")
+            raise ProofError(compact_diagnostic_universes(raw.strip()) or "prefix failed")
         if steps:
             return read_trials(after, steps, marker, failed, timed_out)
         if failed:
@@ -899,6 +900,9 @@ class Project:
     def _probe_commands(self, target: Path, output: Report) -> None:
         commands = self.args.commands
         _reject_print_assumptions_commands(commands)
+        keep_universes = any(
+            PRINT_UNIVERSES_RE.search(strip_comments_and_strings(cmd)) for cmd in commands
+        )
         remaining_tactics = self.args.tactics
         succeeded: list[str] = []
         outputs: list[str] = []
@@ -931,7 +935,10 @@ class Project:
 
                 _, sep, after = raw.partition(marker_text(marker))
                 if not sep:
-                    raise ProofError(compact_signature(raw.strip()) or "prefix failed")
+                    raw_err = raw.strip()
+                    raise ProofError(
+                        (raw_err if keep_universes else compact_diagnostic_universes(raw_err)) or "prefix failed"
+                    )
 
                 evars_marker = marker_text(marker + "Evars")
                 if remaining_tactics and evars_marker in after:
@@ -946,12 +953,15 @@ class Project:
                     if marker_text(marker + "Step") not in trial_tail:
                         if timed_out:
                             raise RocqTimeout(f"timeout after {self.args.timeout}s", raw.encode())
-                        errors.append(clean_command_error(trial_tail, marker))
+                        errors.append(clean_command_error(trial_tail, marker, compact_universes=not keep_universes))
                         break
                     trial_input = evars_marker + trial_tail
                     if timed_out:
                         trial_input = f"{trial_input}\ntimeout after {self.args.timeout}s"
-                    _, trials = read_trials(trial_input, remaining_tactics, marker, failed, timed_out)
+                    _, trials = read_trials(
+                        trial_input, remaining_tactics, marker, failed, timed_out,
+                        compact_universes=not keep_universes,
+                    )
                     output.steps.extend(trials)
                     remaining_tactics = remaining_tactics[len(trials):]
                     continue
@@ -976,11 +986,14 @@ class Project:
                 failed_index = pos + passed
                 failed_cmd = pending[passed]
                 detail = (f"timeout after {self.args.timeout}s" if timed_out
-                          else clean_command_error(parts[passed], marker))
+                          else clean_command_error(parts[passed], marker, compact_universes=not keep_universes))
                 errors.append(f"-e {failed_index + 1} ({_short_command(failed_cmd)}): {detail}")
                 pos = failed_index + 1
         finally:
-            output.outputs = [text for text in outputs if text]
+            output.outputs = [
+                text if keep_universes else compact_signature(text)
+                for text in outputs if text
+            ]
 
         if errors:
             raise ProofError("\n".join(errors))

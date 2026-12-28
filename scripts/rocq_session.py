@@ -18,7 +18,8 @@ from pathlib import Path
 import rocq_proof as proof
 from rocq_diagnostics import (
     ProofError, Report, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
-    concise_error, dedup_environment, diagnostic_hints, format_pending_proof, render_goals,
+    compact_diagnostic_universes, concise_error, dedup_environment, diagnostic_hints,
+    format_pending_proof, render_goals,
     render_selected_goals,
 )
 from rocq_recovery import (
@@ -360,8 +361,9 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(1)
     if issue := first_error(result):
         hyps = lsp_hypotheses(result["goals"])
+        message = compact_diagnostic_universes(dedup_environment(issue["message"], hyps))
         print(
-            f"{args.file}:{issue['start']}: error: {bounded(dedup_environment(issue['message'], hyps))}",
+            f"{args.file}:{issue['start']}: error: {bounded(message)}",
             file=sys.stderr,
         )
         for hint in diagnostic_hints(issue):
@@ -377,7 +379,10 @@ def run(args: argparse.Namespace) -> None:
                 print(f"  … {omitted} more error(s)", file=sys.stderr)
         raise SystemExit(1)
     for issue in result["diagnostics"][:5]:
-        print(f"{args.file}:{issue['start']}: {issue['severity']}: {bounded(issue['message'])}")
+        print(
+            f"{args.file}:{issue['start']}: {issue['severity']}: "
+            f"{bounded(compact_diagnostic_universes(issue['message']))}"
+        )
     print(f"checked {args.file} (rocq-lsp)")
     if note := admitted_note(result["admitted"]):
         print(note)
