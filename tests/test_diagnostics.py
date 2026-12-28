@@ -1946,3 +1946,172 @@ class DiagnosticHelperTests(unittest.TestCase):
         self.assertIn(f"  {hyp_plain}\n", selected)
         self.assertIn(f"  ⊢ {giant_concl}\n", selected)
         self.assertIn(f"  ⊢ {subgoal2}", selected)
+
+    def test_oversized_universe_inconsistency_selective_compaction_and_type_diff(self):
+        base = [f"HoTT.Basics.Overture.{i}" for i in range(1, 121)]
+        unrelated = " ".join(base)
+        actual_univs = " ".join([*base[:40], "Top.42", *base[40:80], "Top.42", *base[80:]])
+        expected_univs = " ".join([*base[:40], "Top.99", *base[40:]])
+        clause = "(universe inconsistency: Cannot enforce Top.42 <= Top.99 because Top.99 < Top.42)."
+        oversized = (
+            'File "Example.v", line 42, characters 4-10:\n'
+            'Error:\n'
+            f'The term "Carrier@{{{unrelated}}} x" has type '
+            f'"Functor@{{{actual_univs}}} (Type@{{Top.0}}) C" '
+            f'while it is expected to have type '
+            f'"Functor@{{{expected_univs}}} (Type@{{Top.0}}) C"\n'
+            f'{clause}'
+        )
+        self.assertGreater(len(oversized), 980)
+
+        compacted = diag.compact_diagnostic_universes(oversized)
+        self.assertIn('The term "Carrier@{...} x"', compacted)
+        self.assertIn('"Functor@{... Top.42 ...} (Type@{Top.0}) C"', compacted)
+        self.assertIn('"Functor@{... Top.99 ...} (Type@{Top.0}) C"', compacted)
+        self.assertTrue(compacted.endswith(clause))
+        self.assertNotIn("HoTT.Basics.Overture.50", compacted)
+        self.assertLessEqual(len(compacted), 980)
+        # bounded() keeps actual type, expected type, and inconsistency clause intact with no truncation.
+        self.assertEqual(diag.bounded(compacted), compacted)
+
+        # Algebraic tokens referencing a level survive in order while built-in sorts (Set) are not kept.
+        alg_univs = " ".join(["Set", *base[:50], "Top.42+1", *base[50:80], "Top.99", *base[80:]])
+        alg_clause = "(universe inconsistency: Cannot enforce Set <= Top.42 because Top.42 < Top.99 <= Set)."
+        alg_msg = (
+            f'Error: The term "Carrier@{{Set {unrelated}}} x" has type "F@{{{alg_univs}}}" '
+            f'while it is expected to have type "F@{{{expected_univs}}}" {alg_clause}'
+        )
+        self.assertGreater(len(alg_msg), 980)
+        alg_compacted = diag.compact_diagnostic_universes(alg_msg)
+        self.assertIn('"Carrier@{...} x"', alg_compacted)
+        self.assertIn('"F@{... Top.42+1 Top.99 ...}"', alg_compacted)
+        self.assertTrue(alg_compacted.endswith(alg_clause))
+
+        # Exact <=980-char universe inconsistency stays 100% verbatim.
+        short_univs = " ".join(f"u{i}" for i in range(60))
+        short_base = (
+            f'Error: The term "t" has type "F@{{{short_univs}}}" '
+            f'while it is expected to have type "F@{{{short_univs}}}" '
+            '(universe inconsistency: Cannot enforce u1 <= u2 because u2 < u1).'
+        )
+        short_980 = short_base + (" " * (980 - len(short_base)))
+        self.assertEqual(len(short_980), 980)
+        self.assertEqual(diag.compact_diagnostic_universes(short_980), short_980)
+
+        # Oversized pure-universe inconsistency omits noisy type_diff while preserving actual/expected types.
+        d_pure = {"message": oversized}
+        diag.annotate_types(d_pure)
+        self.assertEqual(d_pure["actual_type"], f"Functor@{{{actual_univs}}} (Type@{{Top.0}}) C")
+        self.assertEqual(d_pure["expected_type"], f"Functor@{{{expected_univs}}} (Type@{{Top.0}}) C")
+        self.assertNotIn("type_diff", d_pure)
+
+        # Oversized pure-universe Unable to unify inconsistency also omits type_diff.
+        unify_inc = (
+            f'Error: Unable to unify "Functor@{{{actual_univs}}} C" '
+            f'with "Functor@{{{expected_univs}}} C" {clause}'
+        )
+        self.assertGreater(len(unify_inc), 980)
+        d_unify_inc = {"message": unify_inc}
+        diag.annotate_types(d_unify_inc)
+        self.assertNotIn("type_diff", d_unify_inc)
+
+        # Oversized universe inconsistency with a concise non-universe diff keeps type_diff.
+        same_univs = " ".join(base)
+        non_pure = (
+            f'Error: The term "t" has type "Functor@{{{same_univs}}} nat" '
+            f'while it is expected to have type "Functor@{{{same_univs}}} bool" {clause}'
+        )
+        self.assertGreater(len(non_pure), 980)
+        d_non_pure = {"message": non_pure}
+        diag.annotate_types(d_non_pure)
+        self.assertEqual(d_non_pure["type_diff"], "nat → bool")
+
+    def test_annotate_types_caps_oversized_type_diff_preserving_types(self):
+        # Exact 600-char type_diff stays intact; 601-char diff is omitted while actual/expected survive.
+        left_600 = "A" * 298
+        right_600 = "B" * 299
+        self.assertEqual(len(f"{left_600} → {right_600}"), 600)
+        d_600 = {
+            "message": f'Error: The term "t" has type "F {left_600}" while it is expected to have type "F {right_600}".'
+        }
+        diag.annotate_types(d_600)
+        self.assertEqual(d_600["actual_type"], f"F {left_600}")
+        self.assertEqual(d_600["expected_type"], f"F {right_600}")
+        self.assertEqual(d_600["type_diff"], f"{left_600} → {right_600}")
+
+        left_601 = "A" * 299
+        right_601 = "B" * 299
+        self.assertEqual(len(f"{left_601} → {right_601}"), 601)
+        d_601 = {
+            "message": f'Error: The term "t" has type "F {left_601}" while it is expected to have type "F {right_601}".'
+        }
+        diag.annotate_types(d_601)
+        self.assertEqual(d_601["actual_type"], f"F {left_601}")
+        self.assertEqual(d_601["expected_type"], f"F {right_601}")
+        self.assertNotIn("type_diff", d_601)
+
+        # Oversized unification and iff-apply diffs are omitted while concise diffs and hints stay intact.
+        d_unify_big = {"message": f'Error: Unable to unify "F {left_601}" with "F {right_601}".'}
+        diag.annotate_types(d_unify_big)
+        self.assertNotIn("type_diff", d_unify_big)
+
+        d_cannot_big = {
+            "message": f'Error: Failed (cannot unify "F {left_601}" and "F {right_601}").'
+        }
+        diag.annotate_types(d_cannot_big)
+        self.assertNotIn("type_diff", d_cannot_big)
+
+        d_unify_ok = {"message": f'Error: Unable to unify "F {left_600}" with "F {right_600}".'}
+        diag.annotate_types(d_unify_ok)
+        self.assertEqual(d_unify_ok["type_diff"], f"{left_600} ↔ {right_600}")
+
+        d_iff_big = {
+            "message": (
+                f'Error: Unable to apply lemma of type "F {left_601} <-> Bar" '
+                f'on hypothesis of type "F {right_601}".'
+            )
+        }
+        diag.annotate_types(d_iff_big)
+        self.assertTrue(any("equivalence (<->)" in h for h in d_iff_big.get("hints", ())))
+        self.assertNotIn("type_diff", d_iff_big)
+
+    def test_bounded_output_summarizes_oversized_universe_blocks_only_above_limit(self):
+        head_univs = " ".join(f"HoTT.{i}" for i in range(120))
+        self.assertGreater(len(head_univs), 200)
+        long_8 = " ".join(f"VeryLongModuleName.UniverseLevel{i:02d}" for i in range(8))
+        self.assertGreater(len(long_8), 200)
+        short_10 = " ".join(f"w{i}" for i in range(10))
+        self.assertLessEqual(len(short_10), 200)
+        constraints = "\n".join([
+            f"(* {head_univs} |=",
+            *(f"   HoTT.{i} <= HoTT.{i + 1}" for i in range(138)),
+            "   HoTT.138 <= HoTT.139 *)",
+        ])
+        check_out = (
+            f"@q@{{{head_univs}}}\n"
+            "     : forall (A : Type@{Top.0}),\n"
+            f"       PS@{{u0 u1 u2 u3 u4 u5}} A -> Eight@{{{long_8}}} A -> Short10@{{{short_10}}} A\n"
+            f"{constraints}"
+        )
+        self.assertGreater(len(diag._compact_universe_constraints(check_out)), 1200)
+
+        bounded = diag.bounded_output(check_out)
+        self.assertIn("@q@{HoTT.0 HoTT.1 … (116 more) … HoTT.118 HoTT.119}", bounded)
+        self.assertIn("PS@{u0 u1 u2 u3 u4 u5}", bounded)
+        self.assertIn(f"Eight@{{{long_8}}}", bounded)
+        self.assertIn(f"Short10@{{{short_10}}}", bounded)
+        self.assertIn("… (135 more constraint lines) …", bounded)
+        self.assertNotIn("\n…\n", bounded)
+        self.assertLessEqual(len(bounded), 1200)
+
+        # <=1200-char output stays 100% verbatim even with an oversized >200-char >8-token @{...} block.
+        under_limit = f"@q@{{{head_univs}}}\n     : PS@{{u0 u1 u2 u3 u4 u5}} nat"
+        self.assertLessEqual(len(under_limit), 1200)
+        self.assertEqual(diag.bounded_output(under_limit), under_limit)
+
+        # Output still >1200 chars after summarizing @{...} falls back to outer 720+320 truncation.
+        still_huge = f"@q@{{{head_univs}}}\n     : " + ("X" * 1300) + " TAIL_MARK"
+        bounded_huge = diag.bounded_output(still_huge)
+        self.assertIn("@q@{HoTT.0 HoTT.1 … (116 more) … HoTT.118 HoTT.119}", bounded_huge)
+        self.assertIn("\n…\n", bounded_huge)
+        self.assertTrue(bounded_huge.endswith("TAIL_MARK"))

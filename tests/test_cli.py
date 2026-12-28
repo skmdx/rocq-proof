@@ -494,6 +494,55 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             self.assertIn("\n…\n", blocks[2])
             self.assertTrue(blocks[2].endswith("PRINT_TAIL"))
 
+    def test_probe_emit_summarizes_oversized_head_universes_keeping_signature_and_short_blocks(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            head_univs = " ".join(f"HoTT.{i}" for i in range(120))
+            constraints = "\n".join([
+                f"(* {head_univs} |=",
+                *(f"   HoTT.{i} <= HoTT.{i + 1}" for i in range(138)),
+                "   HoTT.138 <= HoTT.139 *)",
+            ])
+            huge_check = (
+                f"@q@{{{head_univs}}}\n"
+                "     : forall (A : Type@{Top.0}) (B : Type@{Top.1}),\n"
+                "       PS@{u0 u1 u2 u3 u4 u5} A B -> SignatureTail A B\n"
+                f"{constraints}"
+            )
+            under_limit_check = f"@small@{{{head_univs}}}\n     : PS@{{u0 u1 u2 u3 u4 u5}} nat"
+            self.assertLessEqual(len(under_limit_check), 1200)
+
+            job = self._make_job(
+                root,
+                ["Set Printing Universes.", "Check @q.", "Check @small."],
+            )
+
+            def fake_repl(target, script, marker):
+                stdout = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    f"{huge_check}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    f"{under_limit_check}\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(report.outputs, [huge_check, under_limit_check])
+
+            out_buf = io.StringIO()
+            with patch.object(sys, "stdout", out_buf):
+                report.emit()
+            blocks = out_buf.getvalue().strip().split("\n\n")
+            self.assertEqual(len(blocks), 2)
+            self.assertIn("@q@{HoTT.0 HoTT.1 … (116 more) … HoTT.118 HoTT.119}", blocks[0])
+            self.assertIn("PS@{u0 u1 u2 u3 u4 u5} A B -> SignatureTail A B", blocks[0])
+            self.assertIn("… (135 more constraint lines) …", blocks[0])
+            self.assertNotIn("\n…\n", blocks[0])
+            self.assertEqual(blocks[1], under_limit_check)
+
     def test_probe_prefix_error_compacts_verbose_universes(self):
         univs = " ".join(["u", *(f"u{i}" for i in range(229))])
         wrapped = "\n".join(univs[i:i + 72] for i in range(0, len(univs), 72))

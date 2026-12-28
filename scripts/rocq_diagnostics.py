@@ -45,6 +45,14 @@ UNIVERSE_BLOCK_RE = re.compile(r"@\{([^{}]+)\}")
 UNIVERSE_CONSTRAINT_RE = re.compile(
     r"\(\*(?:(?!\*\)|\(\*)[\s\S])*?\|=(?:(?!\*\)|\(\*)[\s\S])*?\*\)"
 )
+MAX_TYPE_DIFF = 600
+_UNIVERSE_INCONSISTENCY_RE = re.compile(r"(?:\(\s*)?universe inconsistency\b[\s\S]*$", re.I)
+_UNIVERSE_NAME_RE = re.compile(rf"{IDENTIFIER}(?:\.[\w']+)*")
+_UNIVERSE_TOKEN_RE = re.compile(r"max\([^()]*\)\S*|\S+")
+_UNIVERSE_SORTS = frozenset({"Set", "Prop", "SProp", "Type"})
+_UNIVERSE_CLAUSE_WORDS = frozenset({
+    "universe", "inconsistency", "cannot", "enforce", "because", "max",
+})
 _SCOPE_ITEM = r"(?:section|module(?: type)?)\s+[^\s,]+"
 UNCLOSED_SCOPE_RE = re.compile(
     rf"The {_SCOPE_ITEM}(?:(?:,\s*{_SCOPE_ITEM})*\s+and\s+{_SCOPE_ITEM}\s+need|\s+needs)\s+to be closed\."
@@ -91,23 +99,67 @@ def _compact_universe_constraints(text: str) -> str:
     return UNIVERSE_CONSTRAINT_RE.sub(shorten, text)
 
 
+def _compact_output_universes(text: str) -> str:
+    """Summarize oversized `@{...}` blocks in command output while keeping short instances verbatim."""
+    if "@{" not in text:
+        return text
+
+    def shorten(match: re.Match[str]) -> str:
+        inner = match[1].strip()
+        tokens = inner.split()
+        if len(inner) > 200 and len(tokens) > 8:
+            return f"@{{{tokens[0]} {tokens[1]} … ({len(tokens) - 4} more) … {tokens[-2]} {tokens[-1]}}}"
+        return match[0]
+
+    return UNIVERSE_BLOCK_RE.sub(shorten, text)
+
+
 def bounded_output(text: str) -> str:
     """Bound command output while keeping leading type signatures ahead of trailing constraints."""
     text = _compact_universe_constraints(text)
+    if len(text) > 1200:
+        text = _compact_output_universes(text)
     if len(text) > 1200:
         return text[:720] + "\n…\n" + text[-320:]
     return text
 
 
-def compact_signature(info: str) -> str:
-    """Collapse verbose `@{...}` universe lists so `bounded()` keeps the type signature."""
+def _referenced_universes(clause: str) -> frozenset[str]:
+    return frozenset(
+        name
+        for name in _UNIVERSE_NAME_RE.findall(clause)
+        if name not in _UNIVERSE_SORTS and name.lower() not in _UNIVERSE_CLAUSE_WORDS
+    )
+
+
+def _compact_universe_blocks(text: str, referenced: frozenset[str] = frozenset()) -> str:
+    """Collapse verbose `@{...}` blocks, keeping any tokens referencing `referenced` levels."""
     def shorten(match: re.Match[str]) -> str:
         inner = match[1].strip()
-        if len(inner) > 40 or len(inner.split()) > 4:
+        tokens = _UNIVERSE_TOKEN_RE.findall(inner) if referenced else inner.split()
+        if len(inner) <= 40 and len(tokens) <= 4:
+            return match[0]
+        if not referenced:
             return "@{...}"
-        return match[0]
+        kept: list[str] = []
+        seen: set[str] = set()
+        for raw_tok in tokens:
+            tok = " ".join(raw_tok.split())
+            if tok not in seen and any(name in referenced for name in _UNIVERSE_NAME_RE.findall(tok)):
+                seen.add(tok)
+                kept.append(tok)
+        if not kept:
+            return "@{...}"
+        if len(kept) == len(tokens):
+            return match[0]
+        return f"@{{... {' '.join(kept)} ...}}"
 
-    return UNIVERSE_BLOCK_RE.sub(shorten, info)
+    return UNIVERSE_BLOCK_RE.sub(shorten, text)
+
+
+def compact_signature(info: str) -> str:
+    """Collapse verbose `@{...}` universe lists so `bounded()` keeps the type signature."""
+    return _compact_universe_blocks(info)
 
 
 def _is_pure_universe_mismatch(actual: str, expected: str) -> bool:
@@ -134,8 +186,13 @@ def _comparison_pairs(message: str) -> list[tuple[str, str]]:
 
 def compact_diagnostic_universes(message: str) -> str:
     """Collapse verbose `@{...}` blocks unless universe levels are the error itself."""
-    if "@{" not in message or "universe inconsistency" in message.lower():
+    if "@{" not in message:
         return message
+    if clause := _UNIVERSE_INCONSISTENCY_RE.search(message):
+        if len(message) <= 980:
+            return message
+        prefix, suffix = message[:clause.start()], clause[0]
+        return _compact_universe_blocks(prefix, _referenced_universes(suffix)) + suffix
     if any(_is_pure_universe_mismatch(a, b) for a, b in _comparison_pairs(message)):
         return message
     return compact_signature(message)
@@ -495,15 +552,23 @@ def find_hypothesis(hypotheses: Sequence[str], name: str) -> str | None:
     return None
 
 
+def _skip_universe_diff(error: str, preserve_universes: bool, actual: str, expected: str) -> bool:
+    return preserve_universes and len(error) > 980 and _is_pure_universe_mismatch(actual, expected)
+
+
 def annotate_types(diagnostic: dict) -> None:
     # Unification errors alone do not assign an expected/actual direction.
     error = diagnostic["message"].rpartition("Error:")[2]
     preserve_universes = "universe inconsistency" in error.lower()
     mismatch = TYPE_MISMATCH_RE.search(error)
     if mismatch:
-        left, right = _compact_diff_pair(*mismatch.groups(), preserve_universes=preserve_universes)
-        diagnostic.update(actual_type=mismatch[1], expected_type=mismatch[2],
-                          type_diff=type_difference(left, right))
+        actual, expected = mismatch.groups()
+        diagnostic.update(actual_type=actual, expected_type=expected)
+        if not _skip_universe_diff(error, preserve_universes, actual, expected):
+            left, right = _compact_diff_pair(actual, expected, preserve_universes=preserve_universes)
+            diff = type_difference(left, right)
+            if len(diff) <= MAX_TYPE_DIFF:
+                diagnostic["type_diff"] = diff
         return
     apply_err = UNABLE_TO_APPLY_RE.search(error)
     if apply_err:
@@ -514,19 +579,26 @@ def annotate_types(diagnostic: dict) -> None:
             )
             if apply_err[2]:
                 hyp_type = " ".join(apply_err[2].split())
-                shared, diff = max(
-                    (_boundary_match(*_compact_diff_pair(hyp_type, side, preserve_universes=preserve_universes))
+                shared, diff, matched_side = max(
+                    ((*_boundary_match(*_compact_diff_pair(hyp_type, side, preserve_universes=preserve_universes)), side)
                      for side in sides),
-                    key=lambda pair: pair[0],
+                    key=lambda item: item[0],
                 )
-                if shared > 0 and diff != "∅ → ∅":
+                if (
+                    shared > 0
+                    and diff != "∅ → ∅"
+                    and len(diff) <= MAX_TYPE_DIFF
+                    and not _skip_universe_diff(error, preserve_universes, hyp_type, matched_side)
+                ):
                     diagnostic["type_diff"] = diff
         return
     for pattern in UNIFY_RES:
         if unify := pattern.search(error):
+            if _skip_universe_diff(error, preserve_universes, unify[1], unify[2]):
+                continue
             left, right = _compact_diff_pair(unify[1], unify[2], preserve_universes=preserve_universes)
             shared, diff = _boundary_match(left, right, arrow=" ↔ ")
-            if shared > 0 and diff != "∅ ↔ ∅":
+            if shared > 0 and diff != "∅ ↔ ∅" and len(diff) <= MAX_TYPE_DIFF:
                 diagnostic["type_diff"] = diff
                 return
 
