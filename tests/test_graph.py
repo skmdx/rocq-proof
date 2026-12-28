@@ -47,24 +47,34 @@ class GraphTest(ProofCLI):
         self.assertNotIn("verified", out)
         self.file.write_text("Time Unset Guard Checking.\n")
         self.assertIn("BYPASS Example.v", self.invoke("verify", ok=False))
-        self.file.write_text("(* Axiom ignored : False. *) Print Assumptions I.\n")
+        self.file.write_text("(* Axiom ignored : False. Print Assumptions I. *) Definition ok := I.\n")
         self.invoke("verify", "Example.v")
 
     def test_legacy_stamp_and_unverified_target_cannot_satisfy_verify(self):
-        self.file.write_text("Axiom missing : False. Print Assumptions missing.\n")
+        self.file.write_text("Axiom missing : False. Theorem bad : False. exact missing. Qed.\n")
         self.invoke("check", "Example.v")
         obj, = self.tmpdir.glob("*/*.vo")
         obj.with_suffix(".verified-v2").write_text("ok\n")
-        out = self.invoke("verify", "Example.v", ok=False)
-        self.assertIn("0 of 1 Print Assumptions checks closed", out)
+        out = self.invoke("verify", "Example.v")
+        self.assertIn("1 built, 0 cached", out)
+        self.assertIn("0 built, 1 cached", self.invoke("verify", "Example.v"))
+        closed = self.invoke("verify", "Example.v", "--closed", "bad", ok=False)
+        self.assertIn("Example.missing", closed)
+        # Even a cached .verified-v3 stamp cannot bypass manual Print Assumptions rejection.
+        self.file.write_text("Print Assumptions I.\n")
+        self.invoke("check", "Example.v")
+        pa_obj = max(self.tmpdir.glob("*/*.vo"), key=lambda p: p.stat().st_mtime_ns)
+        pa_obj.with_suffix(".verified-v3").write_bytes(pa_obj.with_suffix(".compiled").read_bytes())
+        rejected = self.invoke("verify", "Example.v", ok=False)
+        self.assertIn("manual Print Assumptions in source is forbidden (use --closed)", rejected)
 
     def test_verification_matches_the_exact_cached_object(self):
-        self.file.write_text("Print Assumptions I.\n")
-        self.invoke("verify")
+        self.file.write_text("Theorem ok : True. exact I. Qed.\n")
+        self.invoke("verify", "--closed", "Example.v")
         obj, = self.tmpdir.glob("*/*.vo")
         obj.write_bytes(b"replaced object")
-        self.assertIn("1 built", self.invoke("verify"))
-        self.assertIn("1 cached", self.invoke("verify"))
+        self.assertIn("1 built", self.invoke("verify", "--closed", "Example.v"))
+        self.assertIn("1 cached", self.invoke("verify", "--closed", "Example.v"))
 
     def test_reuse_recompiles_corrupt_or_unattested_objects(self):
         self.file.write_text("Definition x := 1.\n")
@@ -205,6 +215,66 @@ class SearchTest(ProofCLI):
         (self.root / "Bad.txt").write_text("Not a proof")
         for path in ("Bad.txt", "Missing.v"):
             self.assertIn(path, self.invoke("outline", path, ok=False))
+
+    def test_outline_directory_exclusions_and_kind_filter(self):
+        proj = self.root / "proj"
+        core = proj / "theories" / "Core"
+        extra = proj / "theories" / "Extra"
+        build_dir = proj / "theories" / "_build"
+        hidden_dir = proj / "theories" / ".hidden"
+        ext_dir = self.root / "ext"
+        empty_dir = self.root / "empty"
+        for d in (core, extra, build_dir, hidden_dir, ext_dir, empty_dir):
+            d.mkdir(parents=True)
+        (proj / "_CoqProject").write_text("-Q theories Demo\n-Q ../ext ExtLib\n")
+        (core / "A.v").write_text(
+            "Definition def_a := 1.\n"
+            "Theorem thm_a : def_a = 1. reflexivity. Qed.\n"
+        )
+        (core / "B.v").write_text(
+            "Corollary cor_b : True. exact I. Qed.\n"
+            "Lemma lem_b : True. exact I. Qed.\n"
+        )
+        (extra / "C.v").write_text("Theorem thm_c : True. exact I. Qed.\n")
+        (build_dir / "Gen.v").write_text("Theorem built_only : True. exact I. Qed.\n")
+        (hidden_dir / "Secret.v").write_text("Theorem hidden_only : True. exact I. Qed.\n")
+        (ext_dir / "External.v").write_text("Theorem ext_only : True. exact I. Qed.\n")
+
+        full = self.invoke("outline", str(proj))
+        lines = full.splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "theories/Core/A.v:1  Demo.Core.A.def_a  Definition def_a",
+                "theories/Core/A.v:2  Demo.Core.A.thm_a  Theorem thm_a : def_a = 1",
+                "theories/Core/B.v:1  Demo.Core.B.cor_b  Corollary cor_b : True",
+                "theories/Core/B.v:2  Demo.Core.B.lem_b  Lemma lem_b : True",
+                "theories/Extra/C.v:1  Demo.Extra.C.thm_c  Theorem thm_c : True",
+            ],
+        )
+        for excluded in ("built_only", "hidden_only", "ext_only"):
+            self.assertNotIn(excluded, full)
+
+        # Subdirectory scopes to files inside it while preserving ancestor _CoqProject logical names.
+        sub = self.invoke("outline", str(core))
+        self.assertIn("Demo.Core.A.thm_a", sub)
+        self.assertIn("Demo.Core.B.cor_b", sub)
+        self.assertNotIn("Demo.Extra.C.thm_c", sub)
+
+        # Repeatable case-insensitive --kind filter.
+        filtered = self.invoke("outline", str(proj), "--kind", "theorem", "--kind", "COROLLARY")
+        self.assertEqual(
+            filtered.splitlines(),
+            [
+                "theories/Core/A.v:2  Demo.Core.A.thm_a  Theorem thm_a : def_a = 1",
+                "theories/Core/B.v:1  Demo.Core.B.cor_b  Corollary cor_b : True",
+                "theories/Extra/C.v:1  Demo.Extra.C.thm_c  Theorem thm_c : True",
+            ],
+        )
+
+        # Empty directory raises ProofError.
+        empty_err = self.invoke("outline", str(empty_dir), ok=False)
+        self.assertIn("no .v sources found", empty_err)
 
     def test_api_preserves_quoted_types_and_skips_proof_declarations(self):
         self.file.write_text(

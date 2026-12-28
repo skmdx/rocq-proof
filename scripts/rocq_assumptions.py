@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from rocq_diagnostics import ProofError, marker_text, qualified_names
 
@@ -49,19 +49,26 @@ def require_safe_context(context: dict[str, list[str]], allowed: list[str]) -> N
         raise ProofError("rocq check rejected unsafe context\n" + "\n".join(errors))
 
 
-def assumptions_allowed(response: str, allowed: set[str]) -> bool:
+def parse_assumptions(response: str) -> list[str] | None:
     if response == "Closed under the global context":
-        return True
-    if not allowed or not response.startswith("Axioms:\n"):
-        return False
+        return []
+    if not response.startswith("Axioms:\n"):
+        return None
     # Types may wrap onto indented lines. Unsafe assumptions have no 'name :'
     # header and must fail even when the constant itself was allowlisted.
     entries = [line for line in response.splitlines()[1:] if line and not line[0].isspace()]
+    names = []
     for entry in entries:
         name, sep, _ = entry.partition(" :")
-        if not sep or name not in allowed:
-            return False
-    return bool(entries)
+        if not sep:
+            return None
+        names.append(name)
+    return names or None
+
+
+def assumptions_allowed(response: str, allowed: set[str]) -> bool:
+    names = parse_assumptions(response)
+    return names is not None and all(name in allowed for name in names)
 
 
 @dataclass
@@ -70,6 +77,7 @@ class AssumptionQueries:
     names: list[str]
     allowed: list[str]
     modules: tuple[str, ...] = ()
+    used_axioms: list[str] = field(default_factory=list, init=False)
 
     def commands(self, *, locate: Iterable[str] = ()) -> str:
         qualified_names(self.names)
@@ -95,6 +103,7 @@ class AssumptionQueries:
         error = responses.pop() if failed else None
 
         spellings = set(self.allowed)
+        canonical: dict[str, str] = {name: name for name in self.allowed}
         candidates: dict[str, set[str]] = {}
         for full, short in re.findall(
             r"(?m)^Constant (\S+)(?:\s+\(shorter name to refer to it in current context is (\S+)\))?$",
@@ -102,17 +111,24 @@ class AssumptionQueries:
         ):
             if full in self.allowed and short:
                 spellings.add(short)
+                canonical[short] = full
             module, _, name = full.rpartition(".")
             if module in self.modules:
                 candidates.setdefault(name, set()).add(full)
 
+        used: set[str] = set()
         failures = []
         for name, response in zip(self.names, responses):
             matches = candidates.get(name, set())
             if len(matches) > 1:
                 failures.append(f"ambiguous {name}: {', '.join(sorted(matches))}")
-            elif not assumptions_allowed(response.strip(), spellings):
-                failures.append(f"{name}: {response.strip()}")
+            else:
+                axioms = parse_assumptions(response.strip())
+                if axioms is None or any(ax not in spellings for ax in axioms):
+                    failures.append(f"{name}: {response.strip()}")
+                else:
+                    used.update(canonical.get(ax, ax) for ax in axioms)
+        self.used_axioms = sorted(used)
         if error is not None:
             # Compilation stops at the first unknown reference. Locate has
             # already reported other missing names in the same batch.
