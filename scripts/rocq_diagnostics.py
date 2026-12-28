@@ -19,6 +19,12 @@ UNIFY_RES = (
 )
 ALREADY_USED_RE = re.compile(rf"(?:The variable\s+)?({IDENTIFIER})\s+is already (?:used|declared)\.")
 ENV_DECL_RE = re.compile(rf"^{IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*(?:\s*,$|\s+:=?(?:\s|$))")
+NAME_LIST_CONT_RE = re.compile(rf"^{IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*\s*,$")
+ENV_BINDING_RE = re.compile(rf"^[ \t]*({IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*)\s+(:=?)(\s+[\s\S]*)$")
+LEADING_ENV_RE = re.compile(r"^(?P<prefix>[ \t]*(?:Error:[ \t]+)?)In environment:?[ \t]*$")
+TRAILING_ENV_SAME_LINE_RE = re.compile(r"^(.*?)(?:[ \t]+|^)in[ \t]+environment:[ \t]*$")
+TRAILING_ENV_IN_RE = re.compile(r"^(.*?)(?:[ \t]+|^)in[ \t]*$")
+TRAILING_ENV_ONLY_RE = re.compile(r"^[ \t]*environment:[ \t]*$")
 TRAILING_ENV_RE = re.compile(r"\s+in environment:.*$")
 
 
@@ -93,7 +99,10 @@ def parse_show_goals(response: str) -> tuple[list[str], list[str]] | None:
     for line in context.splitlines()[1:]:
         if not line.strip():
             continue
-        if hypotheses and line.startswith("    "):
+        if hypotheses and (
+            line.startswith("    ")
+            or (":" not in hypotheses[-1] and hypotheses[-1].endswith(","))
+        ):
             hypotheses[-1] = f"{hypotheses[-1]} {line.strip()}"
         else:
             hypotheses.append(line.strip())
@@ -243,6 +252,178 @@ def annotate_context_hints(diagnostic: dict, hypotheses: Sequence[str]) -> None:
             )
 
 
+@dataclass(frozen=True)
+class _Binding:
+    names: list[str]
+    op: str
+    rhs_tail: str
+    norm_rhs: str
+
+
+def _parse_binding(text: str) -> _Binding | None:
+    """Parse `a, b : T` or `x := v : T` into its names, operator, raw RHS, and normalized RHS."""
+    match = ENV_BINDING_RE.match(text)
+    if not match:
+        return None
+    rhs_norm = " ".join(match[3].split())
+    if not rhs_norm:
+        return None
+    names = [part.strip() for part in match[1].split(",")]
+    return _Binding(names, match[2], match[3], f"{match[2]} {rhs_norm}")
+
+
+def _parse_env_block(
+    lines: Sequence[str], start: int,
+) -> tuple[str, list[tuple[list[str], _Binding]], int]:
+    """Consume contiguous environment declarations starting at `start`."""
+    if start >= len(lines):
+        return "", [], start
+    first = lines[start]
+    indent = first[:len(first) - len(first.lstrip(" \t"))]
+    entries: list[tuple[list[str], _Binding]] = []
+    idx = start
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.startswith(indent):
+            break
+        rest = line[len(indent):]
+        if not rest or rest[0] in " \t" or not ENV_DECL_RE.match(rest):
+            break
+        entry_start = idx
+        raw_lines = [line]
+        idx += 1
+        valid = True
+        while NAME_LIST_CONT_RE.match(rest):
+            if idx >= len(lines) or not lines[idx].startswith(indent):
+                valid = False
+                break
+            next_rest = lines[idx][len(indent):].lstrip(" \t")
+            if not ENV_DECL_RE.match(next_rest):
+                valid = False
+                break
+            raw_lines.append(lines[idx])
+            rest = next_rest
+            idx += 1
+        if not valid:
+            idx = entry_start
+            break
+        while idx < len(lines):
+            cont = lines[idx]
+            if not cont.strip() or not cont.startswith(indent):
+                break
+            if len(cont) <= len(indent) or cont[len(indent)] not in " \t":
+                break
+            raw_lines.append(cont)
+            idx += 1
+        parsed = _parse_binding("\n".join(raw_lines))
+        if parsed is None:
+            idx = entry_start
+            break
+        entries.append((raw_lines, parsed))
+    return indent, entries, idx
+
+
+def _filter_env_entries(
+    indent: str,
+    entries: Sequence[tuple[list[str], _Binding]],
+    displayed: set[tuple[str, str]],
+) -> tuple[list[str], bool]:
+    kept: list[str] = []
+    removed = False
+    for raw_lines, binding in entries:
+        remaining = [name for name in binding.names if (name, binding.norm_rhs) not in displayed]
+        if len(remaining) == len(binding.names):
+            kept.extend(raw_lines)
+        elif remaining:
+            removed = True
+            kept.append(f"{indent}{', '.join(remaining)} {binding.op}{binding.rhs_tail}")
+        else:
+            removed = True
+    return kept, removed
+
+
+def _match_trailing_env(lines: Sequence[str], idx: int) -> tuple[str, list[str], int] | None:
+    line = lines[idx]
+    if match := TRAILING_ENV_SAME_LINE_RE.match(line):
+        return match[1].rstrip(), [line], idx + 1
+    if (
+        idx + 1 < len(lines)
+        and TRAILING_ENV_ONLY_RE.match(lines[idx + 1])
+        and (match := TRAILING_ENV_IN_RE.match(line))
+    ):
+        return match[1].rstrip(), [line, lines[idx + 1]], idx + 2
+    return None
+
+
+def dedup_environment(message: str, hypotheses: Sequence[str]) -> str:
+    """Drop environment bindings already displayed in the focused goal hypotheses."""
+    if not hypotheses:
+        return message
+    displayed: set[tuple[str, str]] = set()
+    for hyp in hypotheses:
+        if binding := _parse_binding(hyp):
+            displayed.update((name, binding.norm_rhs) for name in binding.names)
+    if not displayed:
+        return message
+
+    lines = message.splitlines()
+    out: list[str] = []
+    changed = False
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if match := LEADING_ENV_RE.match(line):
+            indent, entries, end = _parse_env_block(lines, idx + 1)
+            if entries:
+                kept, removed = _filter_env_entries(indent, entries, displayed)
+                if removed:
+                    if kept:
+                        changed = True
+                        out.append(line)
+                        out.extend(kept)
+                        idx = end
+                        continue
+                    body_idx = end
+                    while body_idx < len(lines) and not lines[body_idx].strip():
+                        body_idx += 1
+                    if body_idx < len(lines):
+                        changed = True
+                        prefix = match.group("prefix")
+                        if prefix.strip():
+                            out.append(f"{prefix}{lines[body_idx]}")
+                            idx = body_idx + 1
+                        else:
+                            idx = body_idx
+                        continue
+            out.extend(lines[idx:end])
+            idx = end
+            continue
+
+        trailing = _match_trailing_env(lines, idx)
+        if trailing is not None:
+            trimmed, header_lines, decl_start = trailing
+            indent, entries, end = _parse_env_block(lines, decl_start)
+            if entries:
+                kept, removed = _filter_env_entries(indent, entries, displayed)
+                if removed:
+                    changed = True
+                    if kept:
+                        out.extend(header_lines)
+                        out.extend(kept)
+                    elif trimmed:
+                        out.append(trimmed)
+                    idx = end
+                    continue
+            out.extend(lines[idx:end])
+            idx = end
+            continue
+
+        out.append(line)
+        idx += 1
+
+    return "\n".join(out).rstrip("\r\n") if changed else message
+
+
 def _strip_environment(message: str) -> str:
     """Drop Rocq's leading `In environment` context listing, preserving the error body."""
     lines = message.lstrip("\r\n").splitlines()
@@ -357,8 +538,10 @@ class Report:
             if self.goals:
                 err(show_goals(self.goals, self.existentials))
         else:
+            parsed_goals = parse_show_goals(self.goals) if self.goals else None
+            hypotheses = parsed_goals[0] if parsed_goals else ()
             for diagnostic in self.diagnostics:
-                err(bounded(diagnostic["message"]))
+                err(bounded(dedup_environment(diagnostic["message"], hypotheses)))
                 for hint in diagnostic_hints(diagnostic):
                     err(bounded(hint))
             if self.command:

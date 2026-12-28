@@ -533,3 +533,80 @@ class SessionTest(ProofCLI):
         )
         self.assertIn("checked Main.v (rocq-lsp)", self.invoke("check", str(main)))
         self.assertEqual(list(proj.glob("*.vo")), [])
+
+    def test_lsp_primary_error_dedups_environment_and_keeps_inner_binders(self):
+        a_binders = " ".join(f"a{i}" for i in range(1, 26))
+        b_binders = " ".join(f"b{i}" for i in range(1, 26))
+        self.file.write_text(
+            f"Lemma big ({a_binders} : nat) ({b_binders} : bool)\n"
+            "  (H1 : forall x y : nat, x + y = y + x)\n"
+            "  (H2 : forall x y z : nat, (x + y) + z = x + (y + z)) : option (list nat).\n"
+            "Proof.\n"
+            "  pose (k := fun x : nat => x + 1).\n"
+            "  exact (@None (list bool)).\n"
+            "Qed.\n"
+        )
+        big = self.invoke("check", "Example.v", ok=False)
+        err_part, goal_part = big.split("1 focused goal(s)", 1)
+        self.assertNotIn("In environment", err_part)
+        self.assertNotIn("…", err_part)
+        self.assertNotIn("a25", err_part)
+        self.assertIn("type diff: bool → nat", err_part)
+        self.assertIn("a25 : nat", goal_part)
+        self.assertIn("b25 : bool", goal_part)
+        self.assertIn("k := fun x : nat => x + 1 : nat -> nat", goal_part)
+
+        self.file.write_text(
+            "Definition h (A : Type) (x : A) := x.\n"
+            f"Lemma ev ({a_binders} : nat) : nat.\n"
+            "Proof.\n  exact (h _ _).\nQed.\n"
+        )
+        evar = self.invoke("check", "Example.v", ok=False)
+        evar_err, evar_goal = evar.split("1 focused goal(s)", 1)
+        self.assertNotIn("In environment", evar_err)
+        self.assertNotIn("a25", evar_err)
+        self.assertIn("Could not find an instance for the following existential variables:", evar_err)
+        self.assertIn("a25 : nat", evar_goal)
+
+        self.file.write_text(
+            f"Lemma ph ({a_binders} : nat) : nat.\n"
+            "Proof.\n  exact _.\nQed.\n"
+        )
+        ph = self.invoke("check", "Example.v", ok=False)
+        ph_err, ph_goal = ph.split("1 focused goal(s)", 1)
+        self.assertIn('Cannot infer this placeholder of type "nat"', ph_err)
+        self.assertNotIn("environment:", ph_err)
+        self.assertNotIn("a25", ph_err)
+        self.assertIn("a25 : nat", ph_goal)
+
+        self.file.write_text(
+            f"Lemma ph_in ({a_binders} : nat) : nat.\n"
+            "Proof.\n  pose (f := fun (i : nat) => i + _).\n  exact 0.\nQed.\n"
+        )
+        ph_in = self.invoke("check", "Example.v", ok=False)
+        ph_in_err, ph_in_goal = ph_in.split("1 focused goal(s)", 1)
+        self.assertIn("environment:", ph_in_err)
+        self.assertIn("i : nat", ph_in_err)
+        self.assertNotIn("a25", ph_in_err)
+        self.assertIn("a25 : nat", ph_in_goal)
+
+        self.file.write_text(
+            f"Lemma inner ({a_binders} : nat) : bool -> nat.\n"
+            "Proof.\n  exact (fun (z : bool) => let w := 0 in (true : nat)).\nQed.\n"
+        )
+        inner = self.invoke("check", "Example.v", ok=False)
+        inner_err, inner_goal = inner.split("1 focused goal(s)", 1)
+        self.assertIn("In environment", inner_err)
+        self.assertIn("z : bool", inner_err)
+        self.assertIn("w := 0 : nat", inner_err)
+        self.assertIn("type diff: bool → nat", inner_err)
+        self.assertNotIn("a25", inner_err)
+        self.assertIn("a25 : nat", inner_goal)
+
+        self.file.write_text("Definition outside (a b : nat) : nat := true.\n")
+        outside = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("no open proof", outside)
+        self.assertIn("In environment", outside)
+        self.assertIn("a : nat", outside)
+        self.assertIn("b : nat", outside)
+        self.assertIn("type diff: bool → nat", outside)

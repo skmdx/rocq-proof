@@ -1,6 +1,7 @@
 """Compiler failures, prefix replay and tactic isolation against installed Rocq."""
 
 import importlib
+import io
 import re
 import sys
 import unittest
@@ -368,6 +369,82 @@ class DiagnosticTests(ProofCLI):
         self.assertIn("Example.v:3:0", probe_err)
         self.assertIn("rocq-proof:", probe_err)
         self.assertLess(probe_err.index("Example.v:3:0"), probe_err.index("rocq-proof:"))
+
+    def test_batch_primary_error_dedups_environment_and_keeps_inner_binders(self):
+        a_binders = " ".join(f"a{i}" for i in range(1, 26))
+        b_binders = " ".join(f"b{i}" for i in range(1, 26))
+        self.file.write_text(
+            f"Lemma big ({a_binders} : nat) ({b_binders} : bool)\n"
+            "  (H1 : forall x y : nat, x + y = y + x)\n"
+            "  (H2 : forall x y z : nat, (x + y) + z = x + (y + z)) : option (list nat).\n"
+            "Proof.\n"
+            "  pose (k := fun x : nat => x + 1).\n"
+            "  exact (@None (list bool)).\n"
+            "Qed.\n"
+        )
+        big = self.invoke("check", "Example.v", "--slow", ok=False)
+        err_part, goal_part = big.split("1 focused goal(s)", 1)
+        self.assertNotIn("In environment", err_part)
+        self.assertNotIn("…", err_part)
+        self.assertNotIn("a25", err_part)
+        self.assertIn("type diff: bool → nat", err_part)
+        self.assertIn("a25 : nat", goal_part)
+        self.assertIn("b25 : bool", goal_part)
+        self.assertIn("k := fun x : nat => x + 1 : nat -> nat", goal_part)
+
+        self.file.write_text(
+            "Definition h (A : Type) (x : A) := x.\n"
+            f"Lemma ev ({a_binders} : nat) : nat.\n"
+            "Proof.\n  exact (h _ _).\nQed.\n"
+        )
+        evar = self.invoke("check", "Example.v", ok=False)
+        evar_err, evar_goal = evar.split("1 focused goal(s)", 1)
+        self.assertNotIn("In environment", evar_err)
+        self.assertNotIn("a25", evar_err)
+        self.assertIn("Could not find an instance for the following existential variables:", evar_err)
+        self.assertIn("a25 : nat", evar_goal)
+
+        self.file.write_text(
+            f"Lemma ph ({a_binders} : nat) : nat.\n"
+            "Proof.\n  exact _.\nQed.\n"
+        )
+        ph = self.invoke("check", "Example.v", ok=False)
+        ph_err, ph_goal = ph.split("1 focused goal(s)", 1)
+        self.assertIn('Cannot infer this placeholder of type "nat"', ph_err)
+        self.assertNotIn("environment:", ph_err)
+        self.assertNotIn("a25", ph_err)
+        self.assertIn("a25 : nat", ph_goal)
+
+        self.file.write_text(
+            f"Lemma ph_in ({a_binders} : nat) : nat.\n"
+            "Proof.\n  pose (f := fun (i : nat) => i + _).\n  exact 0.\nQed.\n"
+        )
+        ph_in = self.invoke("check", "Example.v", ok=False)
+        ph_in_err, ph_in_goal = ph_in.split("1 focused goal(s)", 1)
+        self.assertIn("environment:", ph_in_err)
+        self.assertIn("i : nat", ph_in_err)
+        self.assertNotIn("a25", ph_in_err)
+        self.assertIn("a25 : nat", ph_in_goal)
+
+        self.file.write_text(
+            f"Lemma inner ({a_binders} : nat) : bool -> nat.\n"
+            "Proof.\n  exact (fun (z : bool) => let w := 0 in (true : nat)).\nQed.\n"
+        )
+        inner = self.invoke("check", "Example.v", ok=False)
+        inner_err, inner_goal = inner.split("1 focused goal(s)", 1)
+        self.assertIn("In environment", inner_err)
+        self.assertIn("z : bool", inner_err)
+        self.assertIn("w := 0 : nat", inner_err)
+        self.assertIn("type diff: bool → nat", inner_err)
+        self.assertNotIn("a25", inner_err)
+        self.assertIn("a25 : nat", inner_goal)
+
+        self.file.write_text("Definition outside (a b : nat) : nat := true.\n")
+        outside = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("In environment", outside)
+        self.assertIn("a : nat", outside)
+        self.assertIn("b : nat", outside)
+        self.assertIn("type diff: bool → nat", outside)
 
 
 class DiagnosticHelperTests(unittest.TestCase):
@@ -891,3 +968,191 @@ class DiagnosticHelperTests(unittest.TestCase):
         self.assertFalse(recovery.should_attach_signature("g", let_hyp, showing_goals=True))
         self.assertTrue(recovery.should_attach_signature("Nat.pred", global_sig, showing_goals=True))
         self.assertFalse(recovery.should_attach_signature("missing", diag.marker_text("missing"), showing_goals=False))
+
+    def test_dedup_environment_and_report_emit_display_dedup(self):
+        # Empty hypotheses leave messages untouched.
+        raw_leading = 'In environment\na, b : nat\nThe term "true" has type "bool" while it is expected to have type "nat".'
+        self.assertEqual(diag.dedup_environment(raw_leading, ()), raw_leading)
+        raw_trailing = 'Cannot infer this placeholder of type "nat" in\nenvironment:\na, b : nat'
+        self.assertEqual(diag.dedup_environment(raw_trailing, []), raw_trailing)
+
+        # Wrapped multi-line names, multi-line types, let bindings, and batch headers.
+        hyps = [
+            ", ".join(f"a{i}" for i in range(1, 21)) + " : nat",
+            "H : forall x y : nat, x + y = y + x",
+            "k := fun x : nat => x + 1 : nat -> nat",
+        ]
+        lsp_msg = (
+            "In environment\n"
+            "a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17,\n"
+            "a18, a19, a20 : nat\n"
+            "H :\n"
+            "  forall x y : nat,\n"
+            "  x + y = y + x\n"
+            "k :=\n"
+            "  fun x : nat => x + 1\n"
+            "  : nat -> nat\n"
+            'The term "true" has type "bool" while it is expected to have type "nat".'
+        )
+        self.assertEqual(
+            diag.dedup_environment(lsp_msg, hyps),
+            'The term "true" has type "bool" while it is expected to have type "nat".',
+        )
+
+        batch_msg = 'File "Example.v", line 5, characters 8-12:\nError:\n' + lsp_msg
+        self.assertEqual(
+            diag.dedup_environment(batch_msg, hyps),
+            'File "Example.v", line 5, characters 8-12:\nError:\n'
+            'The term "true" has type "bool" while it is expected to have type "nat".',
+        )
+
+        batch_same_line = (
+            'File "Example.v", line 4, characters 8-9:\n'
+            "Error: In environment\n"
+            "a1, a2 : nat\n"
+            'Unable to unify "a1 = a2" with "a2 = a1".'
+        )
+        self.assertEqual(
+            diag.dedup_environment(batch_same_line, ["a1, a2 : nat"]),
+            'File "Example.v", line 4, characters 8-9:\n'
+            'Error: Unable to unify "a1 = a2" with "a2 = a1".',
+        )
+
+        colon_msg = (
+            "In environment:\n"
+            "a1, a2 : nat\n"
+            "Could not find an instance for the following existential variables:\n"
+            "?x : nat"
+        )
+        self.assertEqual(
+            diag.dedup_environment(colon_msg, ["a1 : nat", "a2 : nat"]),
+            "Could not find an instance for the following existential variables:\n?x : nat",
+        )
+
+        # Partial group filtering, extra inner binders, and shadowed binders with differing type/value.
+        shadow_msg = (
+            "In environment\n"
+            "a1, a2, i : nat\n"
+            "a3 : bool\n"
+            "k := fun x : nat => x + 2 : nat -> nat\n"
+            "k2 : nat\n"
+            "z : bool\n"
+            "w := 0 : nat\n"
+            'The term "true" has type "bool" while it is expected to have type "nat".'
+        )
+        self.assertEqual(
+            diag.dedup_environment(shadow_msg, [*hyps, "k2 := 1 : nat"]),
+            "In environment\n"
+            "i : nat\n"
+            "a3 : bool\n"
+            "k := fun x : nat => x + 2 : nat -> nat\n"
+            "k2 : nat\n"
+            "z : bool\n"
+            "w := 0 : nat\n"
+            'The term "true" has type "bool" while it is expected to have type "nat".',
+        )
+
+        # Mid-message In environment (recursive definition) keeps inner f and n, drops goal hyps.
+        rec_msg = (
+            "Recursive definition of f is ill-formed.\n"
+            "In environment\n"
+            "a1, a2 : nat\n"
+            "f : nat -> nat\n"
+            "n : nat\n"
+            'Recursive call to f has principal argument equal to "n".'
+        )
+        self.assertEqual(
+            diag.dedup_environment(rec_msg, ["a1, a2 : nat"]),
+            "Recursive definition of f is ill-formed.\n"
+            "In environment\n"
+            "f : nat -> nat\n"
+            "n : nat\n"
+            'Recursive call to f has principal argument equal to "n".',
+        )
+
+        # Trailing `in environment:` variants (same line, split `in\nenvironment:`, own line, multi-bullet).
+        self.assertEqual(
+            diag.dedup_environment(raw_trailing, ["a, b : nat"]),
+            'Cannot infer this placeholder of type "nat"',
+        )
+        self.assertEqual(
+            diag.dedup_environment('Could not find an instance for "C nat" in environment:\na, b : nat\n', ["a, b : nat"]),
+            'Could not find an instance for "C nat"',
+        )
+        self.assertEqual(
+            diag.dedup_environment('Cannot infer this placeholder of type "0 = 0"\nin environment:\na, b : nat', ["a, b : nat"]),
+            'Cannot infer this placeholder of type "0 = 0"',
+        )
+        self.assertEqual(
+            diag.dedup_environment(
+                'Cannot infer this placeholder of type "nat" in\nenvironment:\na, b, i : nat',
+                ["a, b : nat"],
+            ),
+            'Cannot infer this placeholder of type "nat" in\nenvironment:\ni : nat',
+        )
+        multi_bullet = (
+            "More precisely:\n"
+            '- ?n: Cannot infer this placeholder of type "nat" in\n'
+            "  environment:\n"
+            "  a, b, i : nat\n"
+            '- ?m: Cannot infer this placeholder of type "bool" in\n'
+            "  environment:\n"
+            "  a, b : nat"
+        )
+        self.assertEqual(
+            diag.dedup_environment(multi_bullet, ["a, b : nat"]),
+            "More precisely:\n"
+            '- ?n: Cannot infer this placeholder of type "nat" in\n'
+            "  environment:\n"
+            "  i : nat\n"
+            '- ?m: Cannot infer this placeholder of type "bool"',
+        )
+
+        # Leading In environment with no trailing error body is not erased.
+        self.assertEqual(diag.dedup_environment("In environment\nx : nat", ["x : nat"]), "In environment\nx : nat")
+
+        # parse_show_goals joins wrapped grouped hypothesis lines.
+        wrapped_show = (
+            "1 goal\n  \n"
+            "  a1, a2, a3,\n"
+            "  a4, a5 : nat\n"
+            "  k :=\n"
+            "    1 + 2 : nat\n"
+            "  ============================\n"
+            "  nat\n"
+        )
+        self.assertEqual(
+            diag.parse_show_goals(wrapped_show),
+            (["a1, a2, a3, a4, a5 : nat", "k := 1 + 2 : nat"], ["nat"]),
+        )
+
+        # Report.emit() deduplicates at display time without mutating diagnostic['message'] and avoids truncation.
+        many_names = ", ".join(f"h{i}" for i in range(1, 200))
+        huge_msg = (
+            'File "Example.v", line 5, characters 8-12:\nError:\nIn environment\n'
+            f"{many_names} : nat\n"
+            'The term "true" has type "bool" while it is expected to have type "nat".'
+        )
+        self.assertGreater(len(huge_msg), 980)
+        diagnostic = {"severity": "error", "message": huge_msg}
+        diag.annotate_types(diagnostic)
+        report = diag.Report(
+            mode="check",
+            file="Example.v",
+            diagnostics=[diagnostic],
+            goals=f"1 goal\n  \n  {many_names} : nat\n  ============================\n  nat\n",
+        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            report.emit()
+        self.assertEqual(diagnostic["message"], huge_msg)
+        self.assertNotIn("In environment", err_buf.getvalue())
+        self.assertNotIn("…", err_buf.getvalue())
+        self.assertIn('The term "true" has type "bool"', err_buf.getvalue())
+        self.assertIn("type diff: bool → nat", err_buf.getvalue())
+
+        no_goal_report = diag.Report(mode="check", file="Example.v", diagnostics=[{"severity": "error", "message": raw_leading}])
+        out_buf2, err_buf2 = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out_buf2), patch.object(sys, "stderr", err_buf2):
+            no_goal_report.emit()
+        self.assertIn("In environment", err_buf2.getvalue())

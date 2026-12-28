@@ -18,7 +18,8 @@ from pathlib import Path
 import rocq_proof as proof
 from rocq_diagnostics import (
     ProofError, Report, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
-    concise_error, diagnostic_hints, format_pending_proof, render_goals, render_selected_goals,
+    concise_error, dedup_environment, diagnostic_hints, format_pending_proof, render_goals,
+    render_selected_goals,
 )
 from rocq_recovery import (
     count_admitted, pending_proof_name, should_attach_signature, source_hints, subsequent_errors,
@@ -346,7 +347,11 @@ def run(args: argparse.Namespace) -> None:
         print(focused_goals(result["goals"]), file=sys.stderr)
         raise SystemExit(1)
     if issue := first_error(result):
-        print(f"{args.file}:{issue['start']}: error: {bounded(issue['message'])}", file=sys.stderr)
+        hyps = lsp_hypotheses(result["goals"])
+        print(
+            f"{args.file}:{issue['start']}: error: {bounded(dedup_environment(issue['message'], hyps))}",
+            file=sys.stderr,
+        )
         for hint in diagnostic_hints(issue):
             print(bounded(hint), file=sys.stderr)
         if "signature_error" in result:
