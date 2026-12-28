@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, Sentence, annotate_context_hints,
-    byte_offset, excerpt, marker_text, parse_show_goals,
+    byte_offset, compact_signature, excerpt, marker_text, parse_show_goals,
 )
 from rocq_source import (
     DECLARATION_RE, PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end,
@@ -316,20 +316,6 @@ def should_attach_signature(name: str, info: str, *, showing_goals: bool) -> boo
     ):
         return False
     return True
-
-
-UNIVERSE_BLOCK_RE = re.compile(r"@\{([^{}]+)\}")
-
-
-def compact_signature(info: str) -> str:
-    """Collapse verbose `@{...}` universe lists so `bounded()` keeps the type signature."""
-    def shorten(match: re.Match[str]) -> str:
-        inner = match[1].strip()
-        if len(inner) > 40 or len(inner.split()) > 4:
-            return "@{...}"
-        return match[0]
-
-    return UNIVERSE_BLOCK_RE.sub(shorten, info)
 
 
 def explain(project: "Project", target: Path, staged: list[Path], data: bytes, offset: int,

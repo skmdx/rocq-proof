@@ -778,6 +778,51 @@ class AboutUnitTest(unittest.TestCase):
                     proof.normalize_paths(args)
                 self.assertEqual(str(ctx.exception), "expected FILE.v[:LINE|:end]")
 
+    def test_describe_compacts_universes_unless_requested(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            univs = " ".join(["u", *(f"u{i}" for i in range(201))])
+            big_output = (
+                f"big@{{{univs}}} : forall (A : Type) (x : A), A = x\n"
+                "(* u u0 <= u200 |= *)\n"
+                "big is universe polymorphic\n"
+                "Expands to: Constant HoTT.big"
+            )
+            abbr_output = (
+                f"Notation BigAbbr@{{{univs}}} A := (A -> A)\n"
+                "Expands to: Notation HoTT.BigAbbr"
+            )
+            short_output = "small@{u u0} : nat\nExpands to: Constant HoTT.small"
+
+            def fake_query_each(target, commands):
+                prefix = [""] if commands[0] == "Set Printing Universes." else []
+                body = commands[1:] if prefix else commands
+                if body == ["Check @big. About big.", "Check @small. About small."]:
+                    return [*prefix, big_output, short_output]
+                if body == ["Check @BigAbbr. About BigAbbr."]:
+                    raise diagnostics.ProofError("Error: Abbreviation is not applied enough.")
+                if body == ["About BigAbbr."]:
+                    return [*prefix, abbr_output]
+                raise AssertionError(f"unexpected commands: {commands}")
+
+            job.query_each = fake_query_each
+            compacted = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small"], universes=False))
+            self.assertEqual(compacted[0][0], "big")
+            self.assertIn("big@{...} : forall (A : Type) (x : A), A = x", compacted[0][1])
+            self.assertNotIn("u200", compacted[0][1].splitlines()[0])
+            self.assertEqual(compacted[1], ("small", short_output))
+
+            abbr_compacted = list(stdlib.describe(job, Path("Ctx.v"), ["BigAbbr"], universes=False))
+            self.assertIn("Notation BigAbbr@{...} A := (A -> A)", abbr_compacted[0][1])
+            self.assertNotIn("u200", abbr_compacted[0][1])
+
+            verbatim = list(stdlib.describe(job, Path("Ctx.v"), ["big", "small"], universes=True))
+            self.assertEqual(verbatim[0], ("big", big_output))
+            self.assertIn("u200", verbatim[0][1])
+            abbr_verbatim = list(stdlib.describe(job, Path("Ctx.v"), ["BigAbbr"], universes=True))
+            self.assertEqual(abbr_verbatim[0], ("BigAbbr", abbr_output))
+
 
 class AboutTest(ProofCLI):
     def test_project_source_then_cached_and_prefix(self):
@@ -1055,3 +1100,17 @@ class AboutTest(ProofCLI):
         self.assertIn('Example.v:3  Infix "@@" := plus (at level 50)', about_not)
         about_abbr = self.invoke("about", "Arr")
         self.assertIn("Example.v:4  Notation Arr n := (n + 1) (source)", about_abbr)
+
+    def test_about_compacts_long_universe_list_unless_universes_flag(self):
+        univs = " ".join(f"u{i}" for i in range(10))
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            f"Definition poly@{{{univs}}} (A : Type@{{u0}}) (x : A) : A := x.\n"
+        )
+        compact_out = self.invoke("about", "poly", "--in", "Example.v:end")
+        self.assertIn("poly@{...} : forall A : Type, A -> A", compact_out)
+        self.assertNotIn("u9", compact_out)
+
+        full_out = self.invoke("about", "poly", "--in", "Example.v:end", "--universes")
+        self.assertIn(f"poly@{{{univs}}}", full_out)
+        self.assertIn("|=", full_out)

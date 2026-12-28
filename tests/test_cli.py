@@ -432,6 +432,42 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             self.assertIn("nat\n     : Set", rendered)
             self.assertIn("bool\n     : Set", rendered)
 
+    def test_probe_prefix_error_compacts_verbose_universes(self):
+        univs = " ".join(["u", *(f"u{i}" for i in range(229))])
+        wrapped = "\n".join(univs[i:i + 72] for i in range(0, len(univs), 72))
+        prefix_err = (
+            'File "./Example.v", line 3, characters 0-12:\n'
+            f'Error: In term big@{{{wrapped}}} applied to true,\n'
+            'cannot unify nat with bool.\n'
+        )
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Check nat."])
+            job._run_repl = lambda target, script, marker, timeout=None: subprocess.CompletedProcess(
+                ["rocq"], 1, stdout=prefix_err,
+            )
+            with self.assertRaises(diagnostics.ProofError) as q_ctx:
+                job.query(Path("Example.v"), ["Show."], "RocqProofMarker")
+            q_msg = str(q_ctx.exception)
+            self.assertIn("big@{...}", q_msg)
+            self.assertIn("cannot unify nat with bool.", diagnostics.bounded(q_msg))
+            self.assertNotIn("u200", q_msg)
+
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as cmd_ctx:
+                job._probe_commands(Path("Example.v"), report)
+            cmd_msg = str(cmd_ctx.exception)
+            self.assertIn("big@{...}", cmd_msg)
+            self.assertIn("cannot unify nat with bool.", diagnostics.bounded(cmd_msg))
+            self.assertNotIn("u200", cmd_msg)
+
+            job._run_repl = lambda target, script, marker, timeout=None: subprocess.CompletedProcess(
+                ["rocq"], 1, stdout="   ",
+            )
+            with self.assertRaises(diagnostics.ProofError) as empty_ctx:
+                job.query(Path("Example.v"), ["Show."], "RocqProofMarker")
+            self.assertEqual(str(empty_ctx.exception), "prefix failed")
+
 
 class RocqProofTest(ProofCLI):
     def test_removed_commands_have_no_aliases(self):
@@ -1202,6 +1238,104 @@ class RocqProofTest(ProofCLI):
         self.assertIn("10/10 files at 100-130 LOC", out_text)
         self.assertIn("FRAGMENTATION WARNING: near-floor clustering", out_text)
         self.assertIn("FRAGMENTATION WARNING: deep serial chain", out_text)
+
+    def test_batch_unclosed_scope_check_slow_and_probe(self):
+        self.file.write_text("Module Foo.\nDefinition x := 1.\n")
+        check_out = self.invoke("check", "Example.v", "--slow", ok=False)
+        self.assertIn("Error: The module Foo needs to be closed.", check_out)
+        self.assertIn("Example.v:3:0: check failed", check_out)
+        self.assertIn("profile:", check_out)
+        self.assertNotIn("no source position in diagnostic", check_out)
+
+        probe_out = self.invoke("probe", "Example.v", "-e", "Check x.")
+        self.assertIn("Error: The module Foo needs to be closed.", probe_out)
+        self.assertIn("Example.v:3:0", probe_out)
+        self.assertIn("x\n     : nat", probe_out)
+        self.assertNotIn("no source position in diagnostic", probe_out)
+
+        self.file.write_text("Section S.\nDefinition x := 1.\n")
+        sec_closed = self.invoke("check", "Example.v", "--closed", "x", ok=False)
+        self.assertIn("Error: The section S needs to be closed.", sec_closed)
+        self.assertIn("Example.v:3:0: check failed", sec_closed)
+        self.assertNotIn("assumption query failed", sec_closed)
+
+        self.file.write_text("Module M.\nSection S.\nDefinition z := 3.\n")
+        nested_out = self.invoke("check", "Example.v", "--slow", ok=False)
+        self.assertIn("Error: The section S and module M need to be closed.", nested_out)
+        self.assertIn("Example.v:4:0: check failed", nested_out)
+        self.assertNotIn("no source position in diagnostic", nested_out)
+
+    def test_broken_pipe_exits_cleanly_and_cleans_workspace(self):
+        # Large output (> 64KB pipe buffer) forces BrokenPipeError mid-stream inside main().
+        big = self.root / "Big.v"
+        big.write_text("".join(f"Definition d{i} : nat := {i}.\n" for i in range(2500)))
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.Popen(
+                [sys.executable, TOOL, "outline", "Big.v"],
+                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            first_line = proc.stdout.readline().decode()
+            proc.stdout.close()
+            stderr = proc.stderr.read().decode()
+            proc.stderr.close()
+            rc = proc.wait()
+            self.assertIn("Big.v:1", first_line)
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(stderr, "")
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # Workspace-creating command (search) with > 64KB output forces BrokenPipeError
+        # inside TemporaryDirectory and must still clean SCRATCH_DIR with zero stderr.
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.Popen(
+                [sys.executable, TOOL, "search", "d", "--in", "Big.v", "--limit", "5000"],
+                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            first_line = proc.stdout.readline().decode()
+            proc.stdout.close()
+            stderr = proc.stderr.read().decode()
+            proc.stderr.close()
+            rc = proc.wait()
+            self.assertIn("Big.v:", first_line)
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(stderr, "")
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # Small buffered output from check also cleans SCRATCH_DIR without stderr noise.
+        self.file.write_text("Lemma ok : True. exact I. Qed.\n")
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.Popen(
+                [sys.executable, TOOL, "check", "Example.v"],
+                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            proc.stdout.close()
+            stderr = proc.stderr.read().decode()
+            proc.stderr.close()
+            rc = proc.wait()
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(stderr, "")
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # run_file lets BrokenPipeError propagate rather than turning it into output.error.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            (tree / "Example.v").write_text("Lemma ok : True. exact I. Qed.\n")
+            args = types.SimpleNamespace(
+                mode="check", root=tree, maps=[], file=Path("Example.v"),
+                closed=[], closed_all=False, allow_axiom=[], allow_kernel_axiom=[],
+                slow=None, rebuild=False, timeout=30.0, jobs=1,
+            )
+            job = proof.Project(tree, tree / "cache", args)
+            job.prepare = lambda _target: None
+            job.check = lambda *_a: (_ for _ in ()).throw(BrokenPipeError(32, "Broken pipe"))
+            with self.assertRaises(BrokenPipeError):
+                proof.run_file(job, [Path("Example.v")])
 
 
 def _build_noinit_extlib(ext: Path, logical: str = "ExtLib",
@@ -2152,6 +2286,7 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
         four = "four@{u u0 u1 u2} : nat"
         five = "five@{u u0 u1 u2 u3} : nat"
         wide = "wide@{VeryLongModuleName.universe_alpha VeryLongModuleName.universe_beta} : nat"
+        self.assertIs(diagnostics.compact_signature, recovery.compact_signature)
         self.assertEqual(recovery.compact_signature(short), short)
         self.assertEqual(recovery.compact_signature(four), four)
         self.assertEqual(recovery.compact_signature(five), "five@{...} : nat")

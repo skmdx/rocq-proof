@@ -31,8 +31,9 @@ from rocq_source import (
 )
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
-    clean_command_error, excerpt, failure_offset, format_axioms, location, marker_text,
-    parse_show_goals, qualified_names, read_trials, render_selected_goals, trace, trial_commands,
+    clean_command_error, compact_signature, excerpt, failure_offset, format_axioms,
+    is_eof_diagnostic, location, marker_text, parse_show_goals, qualified_names, read_trials,
+    render_selected_goals, trace, trial_commands,
 )
 
 
@@ -790,7 +791,7 @@ class Project:
             raw, failed, timed_out = f"{error.output}\ntimeout after {limit}s", True, True
         _, sep, after = raw.partition(marker_text(marker))
         if not sep:
-            raise ProofError(raw.strip() or "prefix failed")
+            raise ProofError(compact_signature(raw.strip()) or "prefix failed")
         if steps:
             return read_trials(after, steps, marker, failed, timed_out)
         if failed:
@@ -834,13 +835,13 @@ class Project:
         if result.returncode:
             source = data
             if names:
-                # Hide generated queries. Unfinished proofs are reported at
-                # EOF and need the position in the original source.
+                # Hide generated queries. EOF diagnostics (pending proofs, unclosed
+                # scopes) need the position in the original source.
                 before, sep, checks = result.log.partition(marker_text(queries.marker))
                 if sep:
                     last = checks.rsplit(marker_text(queries.marker + "Next"), 1)[-1]
                     result = Compilation(result.returncode, before + last, result.spans, result.timeout)
-                if "pending proofs in file" not in result.log:
+                if not is_eof_diagnostic(result.log):
                     source = (self.tree / target).read_bytes()
             pending = "pending proofs in file" in result.log
             offset = failure_offset(source, result, output)
@@ -930,7 +931,7 @@ class Project:
 
                 _, sep, after = raw.partition(marker_text(marker))
                 if not sep:
-                    raise ProofError(raw.strip() or "prefix failed")
+                    raise ProofError(compact_signature(raw.strip()) or "prefix failed")
 
                 evars_marker = marker_text(marker + "Evars")
                 if remaining_tactics and evars_marker in after:
@@ -1354,6 +1355,8 @@ def run_file(job: Project, staged: list[Path]) -> None:
         else:
             path.write_bytes(data)
             job.probe(target, data, output)
+    except BrokenPipeError:
+        raise
     except (OSError, ProofError, UnicodeError) as error:
         output.error = str(error)
     output.emit()
@@ -1429,6 +1432,14 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        try:
+            main()
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        sys.exit(0)
     except (OSError, ProofError, UnicodeError) as e:
         sys.exit(f"rocq-proof: {e}")
