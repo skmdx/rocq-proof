@@ -42,6 +42,9 @@ _TOP_LEVEL_SCAN_RE = re.compile(
 _BINDER_OPENS = ("(", "[", "{")
 _CLOSE_FOR = {"(": ")", "[": "]", "{": "}", "@{": "}"}
 UNIVERSE_BLOCK_RE = re.compile(r"@\{([^{}]+)\}")
+UNIVERSE_CONSTRAINT_RE = re.compile(
+    r"\(\*(?:(?!\*\)|\(\*)[\s\S])*?\|=(?:(?!\*\)|\(\*)[\s\S])*?\*\)"
+)
 _SCOPE_ITEM = r"(?:section|module(?: type)?)\s+[^\s,]+"
 UNCLOSED_SCOPE_RE = re.compile(
     rf"The {_SCOPE_ITEM}(?:(?:,\s*{_SCOPE_ITEM})*\s+and\s+{_SCOPE_ITEM}\s+need|\s+needs)\s+to be closed\."
@@ -66,6 +69,33 @@ def bounded(text: str) -> str:
     """Keep both ends so long contexts cannot push errors out of the report."""
     if len(text) > 980:
         return text[:300] + "\n…\n" + text[-640:]
+    return text
+
+
+def _compact_universe_constraints(text: str) -> str:
+    """Summarize oversized Rocq `(* ... |= ... *)` universe-constraint comments."""
+    if "|=" not in text or "(*" not in text:
+        return text
+
+    def shorten(match: re.Match[str]) -> str:
+        block = match[0]
+        lines = block.splitlines()
+        if len(lines) <= 6 and len(block) <= 320:
+            return block
+        if len(lines) > 6:
+            head = [_compact_span(line, 240, 120, 80) for line in lines[:3]]
+            tail = [_compact_span(line, 240, 120, 80) for line in lines[-2:]]
+            return "\n".join([*head, f"  … ({len(lines) - 5} more constraint lines) …", *tail])
+        return _compact_span(block, 280, 140, 100)
+
+    return UNIVERSE_CONSTRAINT_RE.sub(shorten, text)
+
+
+def bounded_output(text: str) -> str:
+    """Bound command output while keeping leading type signatures ahead of trailing constraints."""
+    text = _compact_universe_constraints(text)
+    if len(text) > 1200:
+        return text[:720] + "\n…\n" + text[-320:]
     return text
 
 
@@ -125,6 +155,7 @@ def _compact_span(text: str, limit: int, head: int, tail: int) -> str:
 
 def _compact_hypothesis(hyp: str) -> str:
     """Keep focused-goal hypotheses bounded without dropping names or types."""
+    hyp = compact_signature(hyp)
     match = ENV_BINDING_RE.match(hyp)
     if match and match[2] == ":=" and (parts := _split_let_rhs(match[3])) is not None:
         body, typ = parts
@@ -143,16 +174,16 @@ def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
     lines = [f"{len(conclusions)} focused goal(s)"]
     if conclusions:
         lines.extend(f"  {_compact_hypothesis(hyp)}" for hyp in hypotheses)
-        lines.append(f"  ⊢ {conclusions[0]}")
+        lines.append(f"  ⊢ {_compact_span(compact_signature(conclusions[0]), 1200, 560, 560)}")
     for index, goal in enumerate(conclusions[1:10], 2):
-        lines.append(f"subgoal {index}: ⊢ {bounded(goal)}")
+        lines.append(f"subgoal {index}: ⊢ {_compact_span(compact_signature(goal), 240, 110, 110)}")
     if len(conclusions) > 10:
         lines.append(f"… {len(conclusions)-10} more (probe with --goal N)")
     for label, items in (("stack", stack), ("shelf", shelf), ("given up", given_up)):
         if items:
             lines.append(f"{label} ({len(items)}):")
             for item in items[:5]:
-                lines.append(f"  ⊢ {bounded(' '.join(item.split()))}")
+                lines.append(f"  ⊢ {_compact_span(compact_signature(' '.join(item.split())), 240, 110, 110)}")
             if len(items) > 5:
                 lines.append(f"  … {len(items) - 5} more")
     return "\n".join(lines)
@@ -204,7 +235,7 @@ def parse_show_goals(response: str) -> tuple[list[str], list[str]] | None:
 
 
 def show_goals(response: str, existentials: str | None = None) -> str:
-    """Normalize Rocq Show output without truncating the first goal."""
+    """Normalize Rocq Show output with bounded context and goals."""
     shelf, given_up = parse_existentials(existentials) if existentials else ([], [])
     parsed = parse_show_goals(response)
     if parsed is None:
@@ -1023,7 +1054,7 @@ class Report:
                 print(f"{self.file}:{self.at}")
             if self.goals:
                 print(show_goals(self.goals, self.existentials))
-        if blocks := [bounded(text) for text in self.outputs if text]:
+        if blocks := [bounded_output(text) for text in self.outputs if text]:
             print("\n\n".join(blocks))
         for i, step in enumerate(self.steps, 1):
             print(f"try {i} {step.status}: {bounded(step.tactic)}")
