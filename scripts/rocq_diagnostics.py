@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 
 IDENTIFIER = r"[^\W\d][\w']*"
 TYPE_TOKEN_RE = re.compile(r"@\{|\?[\w']+|[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
+TYPE_MISMATCH_RE = re.compile(
+    r'has type\s+"([^"]+)"\s+while it is expected to have type\s+"([^"]+)"'
+)
 UNABLE_TO_APPLY_RE = re.compile(
     r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
 )
@@ -75,6 +78,43 @@ def compact_signature(info: str) -> str:
         return match[0]
 
     return UNIVERSE_BLOCK_RE.sub(shorten, info)
+
+
+def _is_pure_universe_mismatch(actual: str, expected: str) -> bool:
+    """Return True when two terms differ only inside universe blocks that compact away."""
+    if " ".join(actual.split()) == " ".join(expected.split()):
+        return False
+    return " ".join(compact_signature(actual).split()) == " ".join(compact_signature(expected).split())
+
+
+def _comparison_pairs(message: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for pattern in (TYPE_MISMATCH_RE, *UNIFY_RES):
+        for match in pattern.finditer(message):
+            pairs.append((match[1], match[2]))
+    for match in UNABLE_TO_APPLY_RE.finditer(message):
+        if match[2]:
+            lemma_type = " ".join(match[1].split())
+            hyp_type = " ".join(match[2].split())
+            pairs.append((lemma_type, hyp_type))
+            if sides := _iff_sides(lemma_type):
+                pairs.extend((hyp_type, side) for side in sides)
+    return pairs
+
+
+def compact_diagnostic_universes(message: str) -> str:
+    """Collapse verbose `@{...}` blocks unless universe levels are the error itself."""
+    if "@{" not in message or "universe inconsistency" in message.lower():
+        return message
+    if any(_is_pure_universe_mismatch(a, b) for a, b in _comparison_pairs(message)):
+        return message
+    return compact_signature(message)
+
+
+def _compact_diff_pair(actual: str, expected: str, *, preserve_universes: bool) -> tuple[str, str]:
+    if preserve_universes or _is_pure_universe_mismatch(actual, expected):
+        return actual, expected
+    return compact_signature(actual), compact_signature(expected)
 
 
 def _compact_span(text: str, limit: int, head: int, tail: int) -> str:
@@ -175,10 +215,14 @@ def show_goals(response: str, existentials: str | None = None) -> str:
     return render_goals(hypotheses, conclusions, shelf=shelf, given_up=given_up)
 
 
-def _delimiter_imbalance(tokens: Sequence[re.Match[str]]) -> tuple[bool, bool]:
-    """Return (has_unmatched_close, has_unmatched_open) for `()[]{}` in `tokens`."""
+_PREFIX_STOP = frozenset({"(", "[", "{", "@{", "->", "<->", ",", ";", ":", "=>", ":="})
+_SUFFIX_STOP = frozenset({")", "]", "}", ",", ";", "->", "<->"})
+
+
+def _delimiter_imbalance(tokens: Sequence[re.Match[str]]) -> tuple[int, int]:
+    """Return (unmatched_close_count, unmatched_open_count) for `()[]{}` in `tokens`."""
     stack: list[str] = []
-    unmatched_close = False
+    unmatched_close = 0
     for tok in tokens:
         ch = tok[0]
         if ch in _CLOSE_FOR:
@@ -187,8 +231,8 @@ def _delimiter_imbalance(tokens: Sequence[re.Match[str]]) -> tuple[bool, bool]:
             if stack and stack[-1] == ch:
                 stack.pop()
             else:
-                unmatched_close = True
-    return unmatched_close, bool(stack)
+                unmatched_close += 1
+    return unmatched_close, len(stack)
 
 
 def _is_infix_op(tok: str) -> bool:
@@ -197,15 +241,80 @@ def _is_infix_op(tok: str) -> bool:
     )
 
 
-def _dangling_suffix(
+def _dangling_edge(
     part_l: Sequence[re.Match[str]],
     part_r: Sequence[re.Match[str]],
+    index: int,
 ) -> bool:
     if not part_l and not part_r:
         return False
     if part_l and part_r and all(_is_infix_op(t[0]) for t in part_l) and all(_is_infix_op(t[0]) for t in part_r):
         return False
-    return bool((part_l and _is_infix_op(part_l[-1][0])) or (part_r and _is_infix_op(part_r[-1][0])))
+    return bool((part_l and _is_infix_op(part_l[index][0])) or (part_r and _is_infix_op(part_r[index][0])))
+
+
+def _dangling_suffix(
+    part_l: Sequence[re.Match[str]],
+    part_r: Sequence[re.Match[str]],
+) -> bool:
+    return _dangling_edge(part_l, part_r, -1)
+
+
+def _dangling_prefix(
+    part_l: Sequence[re.Match[str]],
+    part_r: Sequence[re.Match[str]],
+) -> bool:
+    return _dangling_edge(part_l, part_r, 0)
+
+
+def _has_top_level_infix(tokens: Sequence[re.Match[str]]) -> bool:
+    depth = 0
+    for tok in tokens:
+        ch = tok[0]
+        if ch in _CLOSE_FOR:
+            depth += 1
+        elif ch in (")", "]", "}"):
+            if depth > 0:
+                depth -= 1
+        elif depth == 0 and _is_infix_op(ch):
+            return True
+    return False
+
+
+def _backoff_start_to_boundary(
+    tokens: Sequence[re.Match[str]], start: int, *, initial_depth: int = 0, min_steps: int = 0,
+) -> int:
+    depth = initial_depth
+    steps = 0
+    while start > 0:
+        tok = tokens[start - 1][0]
+        if depth == 0 and steps >= min_steps and tok in _PREFIX_STOP:
+            break
+        if tok in (")", "]", "}"):
+            depth += 1
+        elif tok in _CLOSE_FOR and depth > 0:
+            depth -= 1
+        start -= 1
+        steps += 1
+    return start
+
+
+def _backoff_end_to_boundary(
+    tokens: Sequence[re.Match[str]], end: int, *, initial_depth: int = 0, min_steps: int = 0,
+) -> int:
+    depth = initial_depth
+    steps = 0
+    while end > 0:
+        tok = tokens[-end][0]
+        if depth == 0 and steps >= min_steps and tok in _SUFFIX_STOP:
+            break
+        if tok in _CLOSE_FOR:
+            depth += 1
+        elif tok in (")", "]", "}") and depth > 0:
+            depth -= 1
+        end -= 1
+        steps += 1
+    return end
 
 
 def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tuple[int, str]:
@@ -222,6 +331,12 @@ def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tupl
         part_r = right[start:len(right) - end]
         l_close, l_open = _delimiter_imbalance(part_l)
         r_close, r_open = _delimiter_imbalance(part_r)
+        if bool(part_l) != bool(part_r) and _has_top_level_infix(part_l or part_r):
+            new_start = _backoff_start_to_boundary(left, start, initial_depth=l_close or r_close)
+            new_end = _backoff_end_to_boundary(left, end, initial_depth=l_open or r_open)
+            if new_start != start or new_end != end:
+                start, end = new_start, new_end
+                continue
         if (l_close or r_close) and start > 0:
             start -= 1
             continue
@@ -229,7 +344,10 @@ def _boundary_match(actual: str, expected: str, *, arrow: str = " → ") -> tupl
             end -= 1
             continue
         if end > 0 and _dangling_suffix(part_l, part_r):
-            end -= 1
+            end = _backoff_end_to_boundary(left, end, min_steps=1)
+            continue
+        if start > 0 and _dangling_prefix(part_l, part_r):
+            start = _backoff_start_to_boundary(left, start, min_steps=1)
             continue
         break
 
@@ -349,10 +467,12 @@ def find_hypothesis(hypotheses: Sequence[str], name: str) -> str | None:
 def annotate_types(diagnostic: dict) -> None:
     # Unification errors alone do not assign an expected/actual direction.
     error = diagnostic["message"].rpartition("Error:")[2]
-    mismatch = re.search(r'has type\s+"([^"]+)"\s+while it is expected to have type\s+"([^"]+)"', error)
+    preserve_universes = "universe inconsistency" in error.lower()
+    mismatch = TYPE_MISMATCH_RE.search(error)
     if mismatch:
+        left, right = _compact_diff_pair(*mismatch.groups(), preserve_universes=preserve_universes)
         diagnostic.update(actual_type=mismatch[1], expected_type=mismatch[2],
-                          type_diff=type_difference(*mismatch.groups()))
+                          type_diff=type_difference(left, right))
         return
     apply_err = UNABLE_TO_APPLY_RE.search(error)
     if apply_err:
@@ -363,14 +483,18 @@ def annotate_types(diagnostic: dict) -> None:
             )
             if apply_err[2]:
                 hyp_type = " ".join(apply_err[2].split())
-                shared, diff = max((_boundary_match(hyp_type, side) for side in sides),
-                                   key=lambda pair: pair[0])
+                shared, diff = max(
+                    (_boundary_match(*_compact_diff_pair(hyp_type, side, preserve_universes=preserve_universes))
+                     for side in sides),
+                    key=lambda pair: pair[0],
+                )
                 if shared > 0 and diff != "∅ → ∅":
                     diagnostic["type_diff"] = diff
         return
     for pattern in UNIFY_RES:
         if unify := pattern.search(error):
-            shared, diff = _boundary_match(unify[1], unify[2], arrow=" ↔ ")
+            left, right = _compact_diff_pair(unify[1], unify[2], preserve_universes=preserve_universes)
+            shared, diff = _boundary_match(left, right, arrow=" ↔ ")
             if shared > 0 and diff != "∅ ↔ ∅":
                 diagnostic["type_diff"] = diff
                 return
@@ -779,6 +903,7 @@ def concise_error(message: str) -> str:
     """Collapse a diagnostic message to one bounded line for multi-error summaries."""
     text = " ".join(_strip_environment(message).split())
     text = TRAILING_ENV_RE.sub("", text)
+    text = compact_diagnostic_universes(text)
     if len(text) > 180:
         return text[:60] + " … " + text[-115:]
     return text
@@ -885,7 +1010,7 @@ class Report:
             parsed_goals = parse_show_goals(self.goals) if self.goals else None
             hypotheses = parsed_goals[0] if parsed_goals else ()
             for diagnostic in self.diagnostics:
-                err(bounded(dedup_environment(diagnostic["message"], hypotheses)))
+                err(bounded(compact_diagnostic_universes(dedup_environment(diagnostic["message"], hypotheses))))
                 for hint in diagnostic_hints(diagnostic):
                     err(bounded(hint))
             if self.command:
@@ -1068,24 +1193,31 @@ def pending_goals(existentials: str) -> int:
     return len(shelf) + len(given_up)
 
 
-def clean_command_error(raw: str, marker: str) -> str:
+def clean_command_error(raw: str, marker: str, *, compact_universes: bool = True) -> str:
     """Strip internal synthetic query file locations from a Rocq command/trial error."""
     loc_re = re.compile(rf'^File "\./{re.escape(marker)}\.v",[^\n]*:\n?', re.MULTILINE)
     matches = list(loc_re.finditer(raw))
     tail = raw[matches[-1].end():] if matches else raw
     if match := ERROR_RE.search(tail):
         tail = match.group()
-    return loc_re.sub("", tail).strip() or "command failed"
+    cleaned = loc_re.sub("", tail).strip()
+    if not cleaned:
+        return "command failed"
+    return compact_diagnostic_universes(cleaned) if compact_universes else cleaned
 
 
-def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, timeout: bool) -> tuple[str, list[Step]]:
+def read_trials(
+    text: str, steps: Sequence[Trial], marker: str, failed: bool, timeout: bool,
+    *, compact_universes: bool = True,
+) -> tuple[str, list[Step]]:
     """Recover complete trials and the interrupted trial, leaving later ones for a new batch."""
     body, end, tail = text.partition(marker_text(marker + "End"))
     prefix, *blocks = body.split(marker_text(marker + "Step"))
     if not blocks or (end and failed):
         raw = (tail or text).strip()
         raise ProofError(
-            clean_command_error(raw, marker) if raw else "trial batch failed before the first tactic"
+            clean_command_error(raw, marker, compact_universes=compact_universes)
+            if raw else "trial batch failed before the first tactic"
         )
     if not failed and (not end or len(blocks) != len(steps)):
         raise ProofError("incomplete trial output")
@@ -1100,7 +1232,10 @@ def read_trials(text: str, steps: Sequence[Trial], marker: str, failed: bool, ti
             if timeout:
                 results.append(Step(tactic, "timeout", message=block.strip()))
             else:
-                results.append(Step(tactic, "failed", message=clean_command_error(block, marker)))
+                results.append(Step(
+                    tactic, "failed",
+                    message=clean_command_error(block, marker, compact_universes=compact_universes),
+                ))
             continue
         messages, sep, state = block.partition(marker_text(marker + "Goals"))
         goals, evars, remaining = state.partition(marker_text(marker + "Evars"))

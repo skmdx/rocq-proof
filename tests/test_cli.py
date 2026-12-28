@@ -468,6 +468,87 @@ class ProbeCommandsUnitTest(unittest.TestCase):
                 job.query(Path("Example.v"), ["Show."], "RocqProofMarker")
             self.assertEqual(str(empty_ctx.exception), "prefix failed")
 
+    def test_probe_commands_compacts_universes_unless_printing_enabled(self):
+        univs = " ".join(["u", *(f"u{i}" for i in range(60))])
+        univs2 = " ".join(["v", *(f"v{i}" for i in range(60))])
+        about_out = f"big@{{{univs}}} : forall A : Type, A -> A"
+        bad_err = (
+            f'Error: The term "x" has type "Foo@{{{univs}}} nat" '
+            f'while it is expected to have type "Foo@{{{univs2}}} bool".'
+        )
+        inconsistency_err = (
+            f'Error: Universe inconsistency: Cannot enforce u50 < v50 in Foo@{{{univs}}}.'
+        )
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+
+            # Default probe -e (and comment/string decoys) compacts outputs and non-universe errors.
+            for cmds in (
+                ["About big.", "Check bad."],
+                ["(* Set Printing Universes. *) About big.", 'Check "Set Printing All.".'],
+            ):
+                with self.subTest(compact_cmds=cmds):
+                    job = self._make_job(root, cmds)
+                    def fake_repl_compact(target, script, marker):
+                        stdout = (
+                            f"{diagnostics.marker_text(marker)}\n"
+                            f"{about_out}\n"
+                            f"{diagnostics.marker_text(marker + 'Next')}\n"
+                            f'File "./{marker}.v", line 2, characters 0-5:\n'
+                            f"{bad_err}\n"
+                        )
+                        return subprocess.CompletedProcess(["rocq"], 1, stdout=stdout)
+                    job._run_repl = fake_repl_compact
+                    report = diagnostics.Report("probe", "Example.v")
+                    with self.assertRaises(diagnostics.ProofError) as ctx:
+                        job._probe_commands(Path("Example.v"), report)
+                    self.assertEqual(report.outputs, ["big@{...} : forall A : Type, A -> A"])
+                    self.assertIn("Foo@{...} nat", str(ctx.exception))
+                    self.assertNotIn("u50", str(ctx.exception))
+
+            # Explicit Set Printing Universes / All (with optional Local/Global) keeps outputs & errors verbatim.
+            for enable_cmd in (
+                "Set Printing Universes.",
+                "Local Set Printing Universes.",
+                "Global Set Printing All.",
+            ):
+                with self.subTest(enable_cmd=enable_cmd):
+                    job = self._make_job(root, [enable_cmd, "About big.", "Check bad."])
+                    def fake_repl_keep(target, script, marker):
+                        stdout = (
+                            f"{diagnostics.marker_text(marker)}\n"
+                            f"{diagnostics.marker_text(marker + 'Next')}\n"
+                            f"{about_out}\n"
+                            f"{diagnostics.marker_text(marker + 'Next')}\n"
+                            f'File "./{marker}.v", line 3, characters 0-5:\n'
+                            f"{bad_err}\n"
+                        )
+                        return subprocess.CompletedProcess(["rocq"], 1, stdout=stdout)
+                    job._run_repl = fake_repl_keep
+                    report = diagnostics.Report("probe", "Example.v")
+                    with self.assertRaises(diagnostics.ProofError) as ctx:
+                        job._probe_commands(Path("Example.v"), report)
+                    self.assertEqual(report.outputs, [about_out])
+                    self.assertIn("u50", str(ctx.exception))
+                    self.assertNotIn("@{...}", str(ctx.exception))
+
+            # Universe inconsistency errors stay verbatim even without Set Printing Universes.
+            job = self._make_job(root, ["Check bad."])
+            job._run_repl = lambda target, script, marker: subprocess.CompletedProcess(
+                ["rocq"], 1,
+                stdout=(
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f'File "./{marker}.v", line 2, characters 0-5:\n'
+                    f"{inconsistency_err}\n"
+                ),
+            )
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as inc_ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertIn("u50", str(inc_ctx.exception))
+            self.assertNotIn("@{...}", str(inc_ctx.exception))
+
 
 class RocqProofTest(ProofCLI):
     def test_removed_commands_have_no_aliases(self):
@@ -776,6 +857,46 @@ class RocqProofTest(ProofCLI):
         chk = self.invoke("check", "Example.v", ok=False)
         self.assertIn("signature: poly6@{...} :", chk)
         self.assertNotIn("u4", chk)
+
+        # probe -e compacts verbose @{...} outputs/errors unless Set Printing Universes/All is enabled.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            f"Definition poly6 {params} (x : A0) : A0 := x.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), nat -> Type.\n"
+        )
+        probe_compact = self.invoke("probe", "Example.v:end", "-e", "About poly6.")
+        self.assertIn("poly6@{...}", probe_compact)
+        self.assertNotIn("u4", probe_compact)
+
+        probe_comment = self.invoke(
+            "probe", "Example.v:end", "-e", "(* Set Printing Universes. *) About poly6.",
+        )
+        self.assertIn("poly6@{...}", probe_comment)
+        self.assertNotIn("u4", probe_comment)
+
+        for flag_cmd in ("Set Printing Universes.", "Local Set Printing All."):
+            with self.subTest(flag_cmd=flag_cmd):
+                probe_full = self.invoke(
+                    "probe", "Example.v:end", "-e", flag_cmd, "-e", "About poly6.",
+                )
+                self.assertIn("poly6@{", probe_full)
+                self.assertIn("u4", probe_full)
+                self.assertNotIn("@{...}", probe_full)
+
+        # Command error universes compact by default when file sets printing, and stay verbatim with -e flag.
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            "Set Printing Universes.\n"
+            "Parameter Poly : forall (A0 A1 A2 A3 A4 : Type), nat -> Type.\n"
+        )
+        bad_check = "Check (fun (H : Poly nat nat nat nat nat 0) => (H : Poly nat nat nat nat nat 1))."
+        err_compact = self.invoke("probe", "Example.v:end", "-e", bad_check, ok=False)
+        self.assertIn("Poly@{...}", err_compact)
+        err_full = self.invoke(
+            "probe", "Example.v:end", "-e", "Set Printing Universes.", "-e", bad_check, ok=False,
+        )
+        self.assertIn("Poly@{", err_full)
+        self.assertNotIn("@{...}", err_full)
 
     def test_manual_print_assumptions_forbidden_everywhere(self):
         # Comments and string literals containing Print Assumptions are ignored everywhere.
