@@ -5,7 +5,7 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 
 # Rocq の証明と検証
 
-[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーとキャッシュはすべて `$SCRATCH_DIR` / `$TMPDIR`（`tempfile.gettempdir()`）配下のみに作り、チェックアウトや `/tmp` は汚さない。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R`・`-arg`（`-noinit`・`-indices-matter` 等）を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。`outline`・`about`・`search`・`check`・`probe`・`verify` では `-Q DIR LOGICAL`・`-R DIR LOGICAL`・`--arg FLAG` を追加指定できる（プロジェクト外のビルド済みライブラリを使うために `.v` を `$SCRATCH_DIR` へ手動コピーして仮 `_CoqProject` を作る必要はない。`export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'` または CLI の `-Q` を直接渡せばコピーなしで読み取り専用参照し、外部 `.vo` 更新でキャッシュと `rocq-lsp` セッションを自動更新する）。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。対象パスを渡さない `about`・`search`・`verify`・`stop` では `--root DIR` でルートを指定できる。
+[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーとキャッシュはすべて `$SCRATCH_DIR` / `$TMPDIR`（`tempfile.gettempdir()`）配下のみに作り、チェックアウトや `/tmp` は汚さない。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R`・`-arg`（`-noinit`・`-indices-matter` 等）を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。`outline`・`about`・`search`・`check`・`probe`・`verify` では `-Q DIR LOGICAL`・`-R DIR LOGICAL`・`--arg FLAG` を追加指定できる（プロジェクト外のビルド済みライブラリを使うために `.v` を `$SCRATCH_DIR` へ手動コピーして仮 `_CoqProject` を作る必要はない。`export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'` または CLI の `-Q` を直接渡せばコピーなしで読み取り専用参照し、外部 `.vo` 更新でキャッシュと `rocq-lsp` セッションを自動更新する）。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。`about`・`search`・`check`・`probe`・`verify`・`stop` では `--root DIR` でルートを指定できる（`--root` 配下のファイルはルート相対でも CWD 相対でも受け付ける）。
 
 ## 証明に使うものを探す
 
@@ -31,7 +31,7 @@ rocq-proof probe File.v:42:2 --try 'rewrite H' --try 'now rewrite <- H'
 rocq-proof probe File.v:42 -e 'Check @eq_trans.' -e 'Show.'
 ```
 
-`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる（未閉じコメント・文字列の途中で切る位置はエラーとする）。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行し（手動 `Print Assumptions` は禁止）、途中でエラーが起きても成功済みコマンドの状態と出力を保ったまま残りを継続し、失敗した `-e` のみエラー報告して非ゼロ終了する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクに対応。列指定なしの `:LINE --try` は先頭の証明 bullet `-`/`+`/`*`/`{` を自動で超えて試行する）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
+`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる（未閉じコメント・文字列の途中で切る位置はエラーとする）。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行し（手動 `Print Assumptions` は禁止）、出力はコマンドごとに独立して上限切り詰めを行う。途中でエラーが起きても成功済みコマンドの状態と出力を保ったまま残りを継続し、失敗した `-e` のみエラー報告して非ゼロ終了する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクに対応。列指定なしの `:LINE --try` は先頭の証明 bullet `-`/`+`/`*`/`{` を自動で超えて試行する）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
 
 Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。重い証明の打ち切りには外部シェルからの強制終了ではなく `--timeout SEC` を使うと、タイムアウト時の直前完了文と停止文を確実に取得できる。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
 
@@ -47,10 +47,10 @@ rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v Demo.Main.s
 
 全体の `verify` は、まず公理などの仮定・`Admitted`・検査回避・ソース内 `Print Assumptions` を検出する。`--entry FILE.v ...` は指定した入口からの到達性、`--no-section-vars [PREFIX ...]` は全体または指定パス以下のセクション変数も検査する。違反時はビルド前に終了する。規模・証明の重複候補・ファイル分割の警告は見直しの目安にする。
 
-合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベルの Theorem・Corollary または指定名の仮定を調べ、`--closed-all` はファイル（またはディレクトリ配下）の全宣言（`Definition`・`Lemma`・`Local` 宣言・`Record`/構成子/射影・帰納原理等を含む）を一括検査して実際に依存した公理一覧を `(axioms: <none>|...)` として表示する（`--closed FILE.v` で Theorem・Corollary が無ければ失敗し、トップレベルの `Lemma`・`Proposition`・`Fact`・`Remark` 候補をヒント表示する）。定理の実依存まで許可する公理には `--allow-axiom Full.Name ...`、外部ライブラリの未使用公理を `rocq check` 側のみで許可し `--closed`/`--closed-all` での実依存は禁止したい場合は `--allow-kernel-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
+合格後は並列ビルドし、`rocq check -silent -o` で公理、type-in-type、危険な再帰、正値性、書換え規則の禁止、Set の可述性を検査する。`--closed` はファイル内のトップレベル（`Section` 内を含む）の Theorem・Corollary または指定名の仮定を調べ、`--closed-all` はファイル（またはディレクトリ配下）の全宣言（`Definition`・`Lemma`・`Local` 宣言・`Record`/構成子/射影・帰納原理等を含む）を一括検査して実際に依存した公理一覧を `(axioms: <none>|...)` として表示する（`--closed FILE.v` で Theorem・Corollary が無ければ失敗し、トップレベルの `Lemma`・`Proposition`・`Fact`・`Remark` 候補をヒント表示する）。定理の実依存まで許可する公理には `--allow-axiom Full.Name ...`、外部ライブラリの未使用公理を `rocq check` 側のみで許可し `--closed`/`--closed-all` での実依存は禁止したい場合は `--allow-kernel-axiom Full.Name ...` を使う。独立した失敗は最大 10 件表示し、依存先の失敗で未検査のモジュールを `BLOCKED` と示す。
 
 ### CI と計測
 
 - `verify --static` は Rocq を起動せずソースだけを監査し、違反時は終了コード 1 を返す。`--json` を加えると標準出力に `files`、`total_loc`、`largest_files`（各要素は `file` と `loc`）、`critical_path_depth` などを出す。依存関係はソースの Require から推定する。
-- `check` と `verify` はキャッシュを再利用する。`--rebuild` で再コンパイルし、`verify --slow [N]` で遅いモジュールを既定 5 件表示する。`verify --export-vo DIR` は成功後に相対パスを保ってオブジェクトを出力する。
+- `check` と `verify` はキャッシュを再利用し、期限切れ・容量超過エントリを自動で間引く（手動削除には `rocq-proof clean` / `rocq-proof clean --max-age-days N` を使う）。`--rebuild` で再コンパイルし、`verify --slow [N]` で遅いモジュールを既定 5 件表示する。`verify --export-vo DIR` は成功後に相対パスを保ってオブジェクトを出力する。
 - `ROCQ_PROOF_FLAGS` は全サブコマンド共通で前置する `-Q`/`-R`/`--arg`（例: `export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'`）、`ROCQ_PROOF_JOBS` は並列数（既定は CPU 数と 8 の小さい方）、`ROCQ_PROOF_TIMEOUT` は 1 回の起動あたりの秒数（既定 120、0 は無制限）。各コマンドの `--timeout SEC` および `verify -j N` が優先される。
