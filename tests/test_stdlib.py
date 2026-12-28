@@ -38,6 +38,48 @@ class SearchParsingTest(unittest.TestCase):
         self.assertEqual(checks, [])
         self.assertEqual(command, f"Search {items[0]} {items[1]}.")
 
+    def test_space_containing_query_wrapping_and_quoted_preservation(self):
+        self.assertEqual(
+            stdlib.search_command(["IsHSet nat"], None),
+            (True, ["Check (IsHSet nat)."], "Search (IsHSet nat)."),
+        )
+        self.assertEqual(
+            stdlib.search_command(["list nat"], None),
+            (True, ["Check (list nat)."], "Search (list nat)."),
+        )
+        self.assertEqual(
+            stdlib.search_command(["(list nat)"], None),
+            (True, ["Check (list nat)."], "Search (list nat)."),
+        )
+        self.assertEqual(
+            stdlib.search_command(["MyPred ?x"], None),
+            (True, [], "Search (MyPred ?x)."),
+        )
+        self.assertEqual(
+            stdlib.search_command(["MyPred", "nat"], None),
+            (False, [], 'Search "MyPred" "nat".'),
+        )
+        self.assertEqual(
+            stdlib.search_command(['"foo bar"'], None),
+            (False, [], 'Search "foo bar".'),
+        )
+        self.assertEqual(
+            stdlib.search_command(['"a" ++ "b"'], None),
+            (True, ['Check ("a" ++ "b").'], 'Search ("a" ++ "b").'),
+        )
+        self.assertEqual(
+            stdlib.search_command(["MyWrap _"], "ExtLib.ExtMod"),
+            (True, ["Check (MyWrap _)."], "Search (MyWrap _) inside ExtLib.ExtMod."),
+        )
+
+    def test_noinit_prelude_uses_require_import(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            args = types.SimpleNamespace(coq_args=("-noinit",))
+            job = types.SimpleNamespace(tree=root, coqlib=root / "no-coqlib", args=args)
+            env = stdlib.prelude(job, module="ExtLib.ExtMod")
+            self.assertIn("Require Import ExtLib.ExtMod.\n", (root / env).read_text())
+
     def test_parse_libraries_handles_noinit_empty_list(self):
         self.assertEqual(stdlib.parse_libraries("Loaded library files: none"), set())
         self.assertEqual(stdlib.parse_libraries("Loaded library files:\n"), set())
@@ -541,6 +583,47 @@ class StdlibTest(ProofCLI):
             self.assertIn("== (Nat.divide _ (fact _)) ==\nFile.v  fact_div_self : ", out)
             self.assertIn("== (_ <= fact _) ==\nStdlib.Arith.Factorial  fact_le : ", out)
 
+    def test_space_containing_queries_standard_prefix_and_multi_arg(self):
+        std_out = self.invoke("search", "list nat", "--limit", "5")
+        self.assertIn("list nat", std_out)
+        self.assertIn("Stdlib.", std_out)
+
+        std_batch = self.invoke("search", "-q", "list nat", "-q", "add_succ", "--limit", "3")
+        self.assertIn("== list nat ==\n", std_batch)
+        self.assertIn("list nat", std_batch)
+        self.assertIn("== add_succ ==\n", std_batch)
+        self.assertIn("add_succ", std_batch)
+
+        self.file.write_text(
+            "Notation MyPred A := (A -> Prop).\n"
+            "Lemma my_pred_nat_ok : MyPred nat -> Prop.\n"
+            "Proof. exact (fun _ => True). Qed.\n"
+            "Definition MyPred_nat_name : nat := 0.\n"
+            "Definition sample_list : list nat := nil.\n"
+        )
+        pred_out = self.invoke("search", "MyPred nat", "--in", "Example.v:end")
+        self.assertIn("Example.v  my_pred_nat_ok :", pred_out)
+        self.assertNotIn("MyPred_nat_name", pred_out)
+
+        multi_out = self.invoke("search", "MyPred", "nat", "--in", "Example.v:end")
+        self.assertIn("Example.v  MyPred_nat_name :", multi_out)
+        self.assertNotIn("my_pred_nat_ok", multi_out)
+
+        batch_out = self.invoke(
+            "search", "-q", "MyPred nat", "-q", "list nat", "-q", "MyPred", "nat",
+            "--in", "Example.v:end",
+        )
+        sections = batch_out.strip().split("\n\n")
+        self.assertEqual(len(sections), 3, batch_out)
+        self.assertTrue(sections[0].startswith("== MyPred nat ==\n"))
+        self.assertIn("Example.v  my_pred_nat_ok :", sections[0])
+        self.assertNotIn("MyPred_nat_name", sections[0])
+        self.assertTrue(sections[1].startswith("== list nat ==\n"))
+        self.assertIn("Example.v  sample_list : list nat", sections[1])
+        self.assertTrue(sections[2].startswith("== MyPred nat ==\n"))
+        self.assertIn("Example.v  MyPred_nat_name :", sections[2])
+        self.assertNotIn("my_pred_nat_ok", sections[2])
+
 
 class AboutUnitTest(unittest.TestCase):
     def _make_job(self, root: Path):
@@ -602,6 +685,8 @@ class AboutUnitTest(unittest.TestCase):
                 calls.append(list(commands))
                 if commands == ["Set Printing Universes.", "Check @short_id. About short_id.", "Print Libraries."]:
                     raise diagnostics.ProofError("Error: The reference short_id was not found.")
+                if commands == ["Set Printing Universes.", "About short_id.", "Print Libraries."]:
+                    return ["", "short_id not a defined object.", "Loaded library files:\nStdlib.Demo"]
                 if commands == ['Locate "short_id".']:
                     return ["Unknown notation"]
                 if commands == ["Locate short_id."]:
@@ -622,6 +707,59 @@ class AboutUnitTest(unittest.TestCase):
             ])
             self.assertEqual(results[0][0], "Stdlib.Demo.short_id")
             self.assertIn("Type@{u}", results[0][1])
+
+    def test_describe_abbreviation_fallback_standard_universes_and_fallthrough(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root)
+            calls = []
+
+            def fake_query_each(target, commands):
+                calls.append(list(commands))
+                if any("Check @MyPred." in c for c in commands):
+                    raise diagnostics.ProofError("Error: Abbreviation is not applied enough.")
+                if commands == ["Set Printing Universes.", "About MyPred.", "Print Libraries."]:
+                    return [
+                        "",
+                        "Notation MyPred A := (A -> Prop)\nExpands to: Notation Stdlib.Demo.MyPred",
+                        "Loaded library files:\nStdlib.Demo",
+                    ]
+                if commands == ["About MyPred."]:
+                    return ["Notation MyPred A := (A -> Prop)\nExpands to: Notation Local.MyPred"]
+                if any("Check @missing." in c for c in commands):
+                    raise diagnostics.ProofError("Error: The reference missing was not found.")
+                if commands == ["Set Printing Universes.", "About missing.", "Print Libraries."]:
+                    return ["", "missing not a defined object.", "Loaded library files:\nStdlib.Demo"]
+                if commands == ['Locate "missing".']:
+                    return ["Unknown notation"]
+                if commands == ["Locate missing."]:
+                    return ["No object of basename missing"]
+                if commands == ["Check @mod. About mod."]:
+                    raise diagnostics.ProofError("Error: Syntax error")
+                if commands == ["About mod."]:
+                    raise diagnostics.ProofError("Error: Syntax error")
+                if commands == ['Locate "mod".']:
+                    return ['Notation "x mod y" := (Nat.modulo x y) : nat_scope']
+                raise AssertionError(f"unexpected commands: {commands}")
+
+            job.query_each = fake_query_each
+            results = list(stdlib.describe(job, Path("Ctx.v"), ["MyPred", "missing"],
+                                           standard=True, universes=True))
+            self.assertEqual(results[0][0], "MyPred")
+            self.assertIn("Notation MyPred A := (A -> Prop)", results[0][1])
+            self.assertIn("Require Import Stdlib.Demo.", results[0][1])
+            self.assertEqual(results[1], ("missing", None))
+            self.assertIn(["Set Printing Universes.", "About MyPred.", "Print Libraries."], calls)
+
+            local_res = list(stdlib.describe(job, Path("Ctx.v"), ["MyPred"],
+                                             standard=False, universes=False))
+            self.assertEqual(local_res, [
+                ("MyPred", "Notation MyPred A := (A -> Prop)\nExpands to: Notation Local.MyPred"),
+            ])
+
+            mod_res = list(stdlib.describe(job, Path("Ctx.v"), ["mod"],
+                                           standard=False, universes=False))
+            self.assertEqual(mod_res, [('mod', 'Notation "x mod y" := (Nat.modulo x y) : nat_scope')])
 
     def test_about_in_parsing_validation(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
@@ -732,6 +870,58 @@ class AboutTest(ProofCLI):
         self.assertIn("Type@{", in_line)
         self.assertRegex(in_line, r"\bA\s*:\s*Type@\{")
 
+    def test_about_parameterized_abbreviations_in_file_and_project(self):
+        sub = self.root / "sub"
+        sub.mkdir()
+        (sub / "_CoqProject").write_text("-Q . Demo\n")
+        base = sub / "Base.v"
+        base.write_text(
+            "Notation MyPred A := (A -> Prop).\n"
+            "Notation MyWrap x := (S x).\n"
+        )
+        main = sub / "Main.v"
+        main.write_text("From Demo Require Import Base.\n")
+
+        # Uncompiled project module falls back to source declaration.
+        src_out = self.invoke("about", "MyPred", "--root", "sub")
+        self.assertIn("Base.v:1  Notation MyPred A := (A -> Prop) (source)", src_out)
+
+        # Compiled project module resolves abbreviations via About fallback, with and without --universes.
+        self.invoke("check", str(base))
+        for extra in ((), ("--universes",)):
+            with self.subTest(mode="project", extra=extra):
+                proj_out = self.invoke("about", *extra, "MyPred", "MyWrap", "--root", "sub")
+                self.assertIn("Base.v:1  Demo.Base.MyPred", proj_out)
+                self.assertIn("Notation Base.MyPred A := (A -> Prop)", proj_out)
+                self.assertIn("Expands to: Notation Demo.Base.MyPred", proj_out)
+                self.assertIn("Base.v:2  Demo.Base.MyWrap", proj_out)
+                self.assertIn("Notation Base.MyWrap x := (S x)", proj_out)
+                self.assertIn("Expands to: Notation Demo.Base.MyWrap", proj_out)
+                self.assertNotIn("(source)", proj_out)
+
+                missing_proj = self.invoke(
+                    "about", *extra, "MyPred", "RocqProofMissingAbbrev", "--root", "sub", ok=False,
+                )
+                self.assertIn("Notation Base.MyPred A := (A -> Prop)", missing_proj)
+                self.assertIn("RocqProofMissingAbbrev: not found", missing_proj)
+
+            with self.subTest(mode="in_end", extra=extra):
+                in_out = self.invoke("about", *extra, "MyPred", "MyWrap", "--in", f"{base}:end")
+                self.assertIn("Notation MyPred A := (A -> Prop)", in_out)
+                self.assertIn("Expands to: Notation Demo.Base.MyPred", in_out)
+                self.assertIn("Notation MyWrap x := (S x)", in_out)
+                self.assertIn("Expands to: Notation Demo.Base.MyWrap", in_out)
+
+                imported_out = self.invoke("about", *extra, "MyPred", "MyWrap", "--in", f"{main}:end")
+                self.assertIn("Expands to: Notation Demo.Base.MyPred", imported_out)
+                self.assertIn("Expands to: Notation Demo.Base.MyWrap", imported_out)
+
+                missing_in = self.invoke(
+                    "about", *extra, "MyPred", "RocqProofMissingAbbrev", "--in", f"{base}:end", ok=False,
+                )
+                self.assertIn("Notation MyPred A := (A -> Prop)", missing_in)
+                self.assertIn("RocqProofMissingAbbrev: not found", missing_in)
+
     def test_noinit_about_and_search_with_external_lib(self):
         import subprocess
 
@@ -742,10 +932,13 @@ class AboutTest(ProofCLI):
             'Global Set Default Proof Mode "Classic".\n'
             "Inductive Unit : Type := tt : Unit.\n"
             "Inductive paths {A : Type} (a : A) : forall _ : A, Type := idpath : paths a a.\n"
+            'Notation "x === y" := (paths x y) (at level 70).\n'
         )
         (ext / "ExtMod.v").write_text(
             "From ExtLib Require Export ExtBase.\n"
             "Definition id_unit (x : Unit) : Unit := x.\n"
+            "Notation MyWrap x := (id_unit x).\n"
+            "Lemma id_unit_eq (x : Unit) : MyWrap x === x. Proof. exact (idpath x). Qed.\n"
         )
         for name in ("ExtBase.v", "ExtMod.v"):
             subprocess.run(
@@ -771,10 +964,11 @@ class AboutTest(ProofCLI):
         pure = proj / "Pure.v"
         pure.write_text("Inductive Solo : Type := solo : Solo.\nDefinition my_solo : Solo := solo.\n")
 
-        # about --in works under -noinit with external lib.
-        about_out = self.invoke("about", "id_unit", "local_tt", "--in", f"{main}:end")
+        # about --in works under -noinit with external lib, including abbreviations.
+        about_out = self.invoke("about", "id_unit", "local_tt", "MyWrap", "--in", f"{main}:end")
         self.assertIn("Expands to: Constant ExtLib.ExtMod.id_unit", about_out)
         self.assertIn("Expands to: Constant Demo.Main.local_tt", about_out)
+        self.assertIn("Expands to: Notation ExtLib.ExtMod.MyWrap", about_out)
 
         # about without --in under -noinit does not fail loading Stdlib.
         no_nat = self.invoke("about", "nat", "--root", str(proj), ok=False)
@@ -795,9 +989,13 @@ class AboutTest(ProofCLI):
         pure_search = self.invoke("search", "my_solo", "--in", f"{pure}:end")
         self.assertIn("Pure.v  my_solo : Solo", pure_search)
 
-        # search --in MODULE under -noinit loads the external module directly.
+        # search --in MODULE under -noinit imports notations and abbreviations from the module.
         mod_search = self.invoke("search", "id_unit", "--in", "ExtLib.ExtMod", "--root", str(proj))
-        self.assertIn("ExtLib.ExtMod  ExtMod.id_unit :", mod_search)
+        self.assertIn("ExtLib.ExtMod  id_unit :", mod_search)
+        notation_search = self.invoke("search", "(_ === _)", "--in", "ExtLib.ExtMod", "--root", str(proj))
+        self.assertIn("ExtLib.ExtMod  id_unit_eq :", notation_search)
+        wrap_search = self.invoke("search", "MyWrap _", "--in", "ExtLib.ExtMod", "--root", str(proj))
+        self.assertIn("ExtLib.ExtMod  id_unit_eq :", wrap_search)
 
         # Works identically via CLI flags without _CoqProject.
         (proj / "_CoqProject").unlink()
@@ -807,8 +1005,16 @@ class AboutTest(ProofCLI):
             self.invoke("search", "id_unit", "--in", f"{main}:end", *cli_flags),
         )
         self.assertIn(
-            "ExtLib.ExtMod  ExtMod.id_unit :",
+            "ExtLib.ExtMod  id_unit :",
             self.invoke("search", "id_unit", "--in", "ExtLib.ExtMod", "--root", str(proj), *cli_flags),
+        )
+        self.assertIn(
+            "ExtLib.ExtMod  id_unit_eq :",
+            self.invoke("search", "(_ === _)", "--in", "ExtLib.ExtMod", "--root", str(proj), *cli_flags),
+        )
+        self.assertIn(
+            "ExtLib.ExtMod  id_unit_eq :",
+            self.invoke("search", "MyWrap _", "--in", "ExtLib.ExtMod", "--root", str(proj), *cli_flags),
         )
         self.assertIn(
             "Expands to: Constant ExtLib.ExtMod.id_unit",

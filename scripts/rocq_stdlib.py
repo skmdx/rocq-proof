@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 NAME = re.compile(rf"{IDENTIFIER}(?:\.{IDENTIFIER})*")
+STRING_LITERAL = re.compile(r'"(?:[^"]|"")*"')
 ERROR = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 GLOB_DECL = re.compile(r"^(mod|def|prf|ind|constr|scheme) \d+:\d+ <> ([\w']+)$", re.MULTILINE)
 SOFT_SEARCH_ERROR = re.compile(
@@ -60,7 +61,12 @@ def search_command(queries: list[str], module: str | None) -> tuple[bool, list[s
         if depth:
             raise ProofError("unbalanced parentheses in search query")
         # Names containing underscores also need substring Search, e.g. add_succ.
-        pattern = code.startswith("(") or any(op in code for op in ("_", "->", "=", "?"))
+        quoted = bool(STRING_LITERAL.fullmatch(code))
+        pattern = (
+            code.startswith("(")
+            or any(op in code for op in ("_", "->", "=", "?"))
+            or (not quoted and any(ch.isspace() for ch in code))
+        )
         semantic |= pattern
         if NAME.fullmatch(item) and item != "_":
             item = f'"{item}"'
@@ -83,7 +89,7 @@ def prelude(job: "Project", *, inspect: bool = False, module: str | None = None)
     lines = ['Set Warnings "-all".', "Set Printing Width 100000."]
     if _has_noinit(job):
         if module:
-            lines.append(f"Require {module}.")
+            lines.append(f"Require Import {module}.")
         return environment(job, lines)
     if (job.coqlib / "user-contrib/Stdlib/All/All.vo").is_file():
         lines.append("From Stdlib.All Require All.")
@@ -404,17 +410,29 @@ def locate(target: str) -> str:
     return f'Locate "{notation}".'
 
 
+def _is_quoted_notation(item: dict) -> bool:
+    return item["kind"] == "Infix" or (
+        item["kind"] == "Notation" and item["statement"].startswith('Notation "')
+    )
+
+
 def describe(job: "Project", context: Path, targets: list[str], *,
              standard: bool = False, universes: bool = False):
     """Load one prefix per batch. Isolate a failing name if Rocq aborts the query."""
+    def run(body: list[str]) -> tuple[list[str], set[str]]:
+        commands = ["Set Printing Universes.", *body] if universes else list(body)
+        if standard:
+            commands.append("Print Libraries.")
+        answers = query(job, context, commands)
+        if universes:
+            answers = answers[1:]
+        libraries = parse_libraries(answers.pop()) if standard else set()
+        return answers, libraries
+
     commands = [f"Check @{name}. About {name}." if NAME.fullmatch(name) else locate(name)
                 for name in targets]
-    if universes:
-        commands.insert(0, "Set Printing Universes.")
-    if standard:
-        commands.append("Print Libraries.")
     try:
-        answers = query(job, context, commands)
+        answers, libraries = run(commands)
     except RocqTimeout:
         raise
     except ProofError as error:
@@ -425,6 +443,20 @@ def describe(job: "Project", context: Path, targets: list[str], *,
         name = targets[0]
         if not NAME.fullmatch(name):
             raise
+        # Parameterized abbreviations fail `Check @name.` ("not applied enough")
+        # but succeed with `About name.` alone.
+        try:
+            (info,), libraries = run([f"About {name}."])
+        except RocqTimeout:
+            raise
+        except ProofError:
+            info, libraries = "", set()
+        if info and "not a defined object" not in info:
+            if standard and (match := re.search(r"^Expands to: \w+ (\S+)", info, re.M)):
+                if library := _find_library(match[1], libraries):
+                    info += f"\nRequire Import {library}."
+            yield name, info
+            return
         # Alphanumeric notation (mod) can be a syntax error after @.
         notation, = query(job, context, [locate(name)])
         if "Unknown notation" not in notation:
@@ -439,9 +471,6 @@ def describe(job: "Project", context: Path, targets: list[str], *,
                 return
         yield name, None
         return
-    if universes:
-        answers = answers[1:]
-    libraries = set(answers.pop().split()) if standard else set()
     for name, info in zip(targets, answers, strict=True):
         if "Unknown notation" in info:
             yield name, None
@@ -466,7 +495,7 @@ def about(job: "Project", staged: list[Path]) -> None:
     local_notation = set()
     for target in args.targets:
         ident = NAME.fullmatch(target)
-        hits = [item for item in items if ident and item["kind"] not in ("Notation", "Infix")
+        hits = [item for item in items if ident and not _is_quoted_notation(item)
                 and ("." + item["name"]).endswith("." + target)]
         if hits:
             for hit in hits:
@@ -474,7 +503,7 @@ def about(job: "Project", staged: list[Path]) -> None:
             continue
         symbol = target.strip('"').strip("_ ")
         for item in items:
-            if item["kind"] in ("Notation", "Infix"):
+            if _is_quoted_notation(item):
                 pattern = item["statement"].partition('"')[2].partition('"')[0]
                 if symbol in pattern.split():
                     print(f"{item['file']}:{item['line']}  {item['statement']}")
