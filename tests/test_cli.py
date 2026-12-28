@@ -20,6 +20,7 @@ with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     diagnostics = importlib.import_module("rocq_diagnostics")
     lsp = importlib.import_module("rocq_lsp")
     proof = importlib.import_module("rocq_proof")
+    recovery = importlib.import_module("rocq_recovery")
     source = importlib.import_module("rocq_source")
 
 
@@ -332,7 +333,7 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             root = Path(ws)
             job = self._make_job(root, ["Check nat.", "do 10000000 idtac.", "Check bool."])
 
-            def fake_prefix_timeout(target, script, marker):
+            def fake_prefix_timeout(target, script, marker, timeout=None):
                 raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", b"")
 
             job._run_repl = fake_prefix_timeout
@@ -666,6 +667,79 @@ class RocqProofTest(ProofCLI):
         self.assertIn("bool", cmd_out)
         self.assertIn("-e 2 (do 10000000 idtac.): timeout after 1.0s", cmd_out)
         self.assertNotIn("RocqProof", cmd_out)
+
+    def test_cli_check_timeout_explain_budget_skip_and_fast_prefix_recovery(self):
+        # Fast prefix before a hung tactic still recovers goals within capped explain budget.
+        self.file.write_text(
+            "Ltac loop := idtac; loop.\n"
+            "Goal True /\\ nat = nat.\n"
+            "Proof.\n"
+            "  split.\n"
+            "  - exact I.\n"
+            "  - loop.\n"
+        )
+        fast_out = self.invoke("check", "Example.v", "--slow", "--timeout", "2", ok=False)
+        self.assertIn("timeout during compile", fast_out)
+        self.assertIn("nat = nat", fast_out)
+        self.assertIn("command: loop.", fast_out)
+        self.assertNotIn("explanation unavailable: skipped:", fast_out)
+
+        # Sub-second timeout leaves explain budget < 1.0s, skipping repl while keeping command/slow.
+        skip_out = self.invoke("check", "Example.v", "--slow", "--timeout", "0.5", ok=False)
+        self.assertIn("timeout during compile", skip_out)
+        self.assertIn("command: loop.", skip_out)
+        self.assertIn("explanation unavailable: skipped: prefix took ", skip_out)
+        self.assertIn("(budget 0.5s)", skip_out)
+
+    def test_probe_e_requires_sibling_project_module_and_isolates_missing_require(self):
+        src = self.root / "src"
+        src.mkdir()
+        (self.root / "_CoqProject").write_text("-Q src Demo\n")
+        (src / "FileB.v").write_text("Definition val := 42.\n")
+        file_a = src / "FileA.v"
+        file_a.write_text("Definition a := 0.\n")
+
+        # (a) Unbuilt FileB.v is built on demand, then reused from cache on the second run.
+        for run in ("unbuilt", "cached"):
+            with self.subTest(run=run):
+                out = self.invoke(
+                    "probe", "src/FileA.v:end",
+                    "-e", "From Demo Require Import FileB.",
+                    "-e", "Check FileB.val.",
+                )
+                self.assertRegex(out, r"val\s*:\s*nat")
+                self.assertEqual(file_a.read_text(), "Definition a := 0.\n")
+
+        # (b) Unknown or malformed Require in -e never crashes dependencies() and isolates -e 1.
+        for bad_cmd in ("Require NoSuchMod.", "From Demo Require Import."):
+            with self.subTest(bad_cmd=bad_cmd):
+                err_out = self.invoke(
+                    "probe", "src/FileA.v:end",
+                    "-e", bad_cmd,
+                    "-e", "Check nat.",
+                    ok=False,
+                )
+                self.assertIn(f"-e 1 ({bad_cmd}): Error:", err_out)
+                self.assertRegex(err_out, r"nat\s*:\s*Set")
+                self.assertNotIn("RocqProof", err_out)
+
+    def test_about_universes_stays_uncompacted_while_check_signature_compacts(self):
+        params = " ".join(f"(A{i} : Type)" for i in range(6))
+        (self.root / "Other.v").write_text("Definition poly6 := 0.\n")
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            f"Definition poly6 {params} (x : A0) : A0 := x.\n"
+            "Definition bad := poly6 0.\n"
+        )
+        out = self.invoke("about", "poly6", "--in", "Example.v:3", "--universes")
+        self.assertIn("poly6@{", out)
+        self.assertIn("u4", out)
+        self.assertNotIn("@{...}", out)
+
+        # Ambiguous name across Example.v and Other.v forces explain() to run About poly6.
+        chk = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: poly6@{...} :", chk)
+        self.assertNotIn("u4", chk)
 
     def test_manual_print_assumptions_forbidden_everywhere(self):
         # Comments and string literals containing Print Assumptions are ignored everywhere.
@@ -1899,6 +1973,229 @@ class CachePruneUnitTest(unittest.TestCase):
             self.assertEqual(removed4, 1)
             self.assertFalse(mk_new.exists())
             self.assertTrue(cache.is_dir())
+
+
+class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
+    def _make_check_job(self, root: Path, *, timeout: float | None = 30.0, slow: int | None = 5):
+        args = types.SimpleNamespace(
+            mode="check", root=root, maps=[], file=Path("Example.v"),
+            closed=[], closed_all=False, allow_axiom=[], allow_kernel_axiom=[],
+            slow=slow, rebuild=False, timeout=timeout, jobs=1,
+        )
+        return proof.Project(root, root / "cache", args)
+
+    def test_timeout_override_flows_through_run_query_and_query_each(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_check_job(root, timeout=30.0)
+            seen: list[float | None] = []
+
+            def fake_subproc(cmd, **kw):
+                seen.append(kw["timeout"])
+                marker = Path(cmd[-1]).stem
+                out = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    "ok\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=out)
+
+            with patch.object(subprocess, "run", side_effect=fake_subproc):
+                job.query_each(Path("Example.v"), ["Show."])
+                job.query_each(Path("Example.v"), ["Show."], timeout=7.5)
+                job.query_each(Path("Example.v"), ["Show."], timeout=None)
+            self.assertEqual(seen, [30.0, 7.5, None])
+
+            with patch.object(
+                subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["rocq", "repl"], 7.5, output=b""),
+            ):
+                with self.assertRaises(diagnostics.RocqTimeout) as ctx:
+                    job.query_each(Path("Example.v"), ["Show."], timeout=7.5)
+            self.assertEqual(str(ctx.exception), "timeout after 7.5s while loading prefix Example.v")
+
+    def test_check_explain_budget_skip_and_cap_paths(self):
+        src_text = (
+            "Definition helper (x : nat) : nat := x.\n"
+            "Goal True.\n"
+            "Proof.\n"
+            "  exact (helper true).\n"
+            "Qed.\n"
+        )
+        data = src_text.encode()
+        def_end = src_text.index("Goal")
+        goal_end = src_text.index("Proof.")
+        proof_end = src_text.index("  exact")
+        err_log = (
+            'File "./Example.v", line 4, characters 16-20:\n'
+            'Error:\n'
+            'The term "true" has type "bool" while it is expected to have type "nat".\n'
+        )
+        timeout_log = (
+            "last completed: Proof.\n"
+            "timeout after 30.0s: rocq compile Example.v\n"
+        )
+
+        # (a) Slow non-timeout compile error near timeout skips explain cleanly while keeping
+        # source_hints, output.slow, and output.command intact.
+        for label, limit, elapsed, prefix_secs, expected_err in (
+            ("budget_below_1s", 12.0, 11.4, 10.5, "skipped: prefix took 10.5s (budget 0.6s)"),
+            ("prefix_exceeds_85pct", 45.0, 42.8, 42.0, "skipped: prefix took 42.0s (budget 2.2s)"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+                root = Path(ws)
+                target = Path("Example.v")
+                (root / target).write_bytes(data)
+                job = self._make_check_job(root, timeout=limit, slow=5)
+                now = [100.0]
+                spans = [
+                    diagnostics.Sentence(0, def_end, 0.1),
+                    diagnostics.Sentence(def_end, goal_end, 0.1),
+                    diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.2),
+                ]
+
+                def fake_compile(_target):
+                    now[0] += elapsed
+                    return diagnostics.Compilation(1, err_log, spans, timeout=False)
+
+                called = []
+                job.compile_check = fake_compile
+                job.query_each = lambda *a, **kw: called.append((a, kw))
+                report = diagnostics.Report("check", str(target), profile={})
+                with patch.object(proof.time, "monotonic", side_effect=lambda: now[0]):
+                    with self.assertRaises(diagnostics.ProofError):
+                        job.check(target, data, [target], report)
+                self.assertEqual(called, [])
+                self.assertEqual(report.explanation_error, expected_err)
+                self.assertTrue(report.slow)
+                self.assertEqual(report.command, "exact (helper true).")
+                self.assertIn("Example.helper", report.diagnostics[-1].get("signature", ""))
+
+        # (b) Compile timeout with heavy prefix skips explain cleanly.
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            target = Path("Example.v")
+            (root / target).write_bytes(data)
+            job = self._make_check_job(root, timeout=30.0, slow=5)
+            spans = [
+                diagnostics.Sentence(0, def_end, 0.5),
+                diagnostics.Sentence(def_end, goal_end, 0.5),
+                diagnostics.Sentence(goal_end, proof_end, 8.0),
+            ]
+            called = []
+            job.compile_check = lambda _t: diagnostics.Compilation(124, timeout_log, spans, timeout=True)
+            job.query_each = lambda *a, **kw: called.append((a, kw))
+            report = diagnostics.Report("check", str(target), profile={})
+            with self.assertRaises(diagnostics.ProofError):
+                job.check(target, data, [target], report)
+            self.assertEqual(called, [])
+            self.assertEqual(report.explanation_error, "skipped: prefix took 9.0s (budget 10.0s)")
+            self.assertTrue(report.slow)
+            self.assertEqual(report.command, "exact (helper true).")
+
+        # (c) Compile timeout with fast prefix runs explain with timeout capped at min(timeout, 10s)
+        # and recovers goals; unlimited timeout (None) stays unlimited even with a slow prefix.
+        for label, limit, prefix_secs, expected_timeout in (
+            ("capped_at_10s", 30.0, 0.2, 10.0),
+            ("respects_smaller_timeout", 4.0, 0.2, 4.0),
+            ("unlimited_never_skips", None, 50.0, None),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+                root = Path(ws)
+                target = Path("Example.v")
+                (root / target).write_bytes(data)
+                job = self._make_check_job(root, timeout=limit, slow=5)
+                spans = [
+                    diagnostics.Sentence(0, def_end, 0.05),
+                    diagnostics.Sentence(def_end, goal_end, 0.05),
+                    diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.1),
+                ]
+                seen_timeouts: list[float | None] = []
+
+                def fake_query_each(_target, commands, timeout=None):
+                    seen_timeouts.append(timeout)
+                    self.assertEqual(commands, ["Show Conjectures.", "Show."])
+                    return ["Unnamed_thm", "1 goal\n\n============================\nTrue"]
+
+                job.compile_check = lambda _t: diagnostics.Compilation(124, timeout_log, spans, timeout=True)
+                job.query_each = fake_query_each
+                report = diagnostics.Report("check", str(target), profile={})
+                with self.assertRaises(diagnostics.ProofError):
+                    job.check(target, data, [target], report)
+                self.assertEqual(seen_timeouts, [expected_timeout])
+                self.assertIsNone(report.explanation_error)
+                self.assertIn("True", report.goals or "")
+
+    def test_extract_requires_handles_comments_strings_and_malformed_inputs(self):
+        commands = [
+            "(* From Fake Require Import Commented. *) From Demo Require Import FileB. Check FileB.val.",
+            'Check "Require Import InString.". Time From Demo.Sub Require Export FileC(x) FileD.',
+            "Require Import -(coercions) Demo.FileE.",
+            "Require NoSuchMod.",
+            "From Demo Require Import.",
+            "Require Export.",
+            'Require "bad".',
+            "Import LocalMod.",
+        ]
+        self.assertEqual(
+            proof._extract_requires(commands),
+            [
+                "From Demo Require Import FileB.",
+                "From Demo.Sub Require Export FileC(x) FileD.",
+                "Require Import -(coercions) Demo.FileE.",
+                "Require NoSuchMod.",
+            ],
+        )
+
+    def test_compact_signature_and_explain_keep_type_under_bounded(self):
+        # Short universe lists stay verbatim; >4 names or >40 chars collapse to @{...}.
+        short = "small@{u u0} : forall A : Type, A -> A"
+        four = "four@{u u0 u1 u2} : nat"
+        five = "five@{u u0 u1 u2 u3} : nat"
+        wide = "wide@{VeryLongModuleName.universe_alpha VeryLongModuleName.universe_beta} : nat"
+        self.assertEqual(recovery.compact_signature(short), short)
+        self.assertEqual(recovery.compact_signature(four), four)
+        self.assertEqual(recovery.compact_signature(five), "five@{...} : nat")
+        self.assertEqual(recovery.compact_signature(wide), "wide@{...} : nat")
+
+        # 230 wrapped universe variables (1400+ chars) would otherwise completely erase the type in bounded().
+        univs = " ".join(["u", *(f"u{i}" for i in range(229))])
+        wrapped = "\n".join(univs[i:i + 72] for i in range(0, len(univs), 72))
+        huge_about = (
+            f"big@{{{wrapped}}} :\n"
+            "forall (A : Type) (x : A), A = x\n\n"
+            "big is universe polymorphic\n"
+            "Arguments big A%_type_scope x\n"
+            "Expands to: Constant HoTT.big\n"
+        )
+        compacted = recovery.compact_signature(huge_about)
+        self.assertIn("big@{...} :\nforall (A : Type) (x : A), A = x", compacted)
+        self.assertNotIn("u200", compacted)
+        bounded_sig = diagnostics.bounded("signature: " + compacted)
+        self.assertIn("big@{...} :\nforall (A : Type) (x : A), A = x", bounded_sig)
+
+        # End-to-end through explain() + Report.emit() verifies the emitted signature keeps the type.
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            target = Path("Example.v")
+            data = b"Definition bad := big true.\n"
+            (root / target).write_bytes(data)
+            job = self._make_check_job(root, timeout=30.0, slow=None)
+            job.query_each = lambda _target, commands, timeout=None: [huge_about]
+            report = diagnostics.Report("check", str(target), error=f"{target}:1:18: check failed")
+            report.diagnostics.append({
+                "severity": "error",
+                "start": "1:18",
+                "message": 'Error: Illegal application: The term "big" of type ... cannot be applied.',
+            })
+            result = diagnostics.Compilation(1, report.diagnostics[0]["message"], [], timeout=False)
+            recovery.explain(job, target, [target], data, 0, result, report)
+            err_buf = io.StringIO()
+            with patch.object(sys, "stderr", err_buf):
+                report.emit()
+            rendered = err_buf.getvalue()
+            self.assertIn("signature: big@{...} :", rendered)
+            self.assertIn("forall (A : Type) (x : A), A = x", rendered)
+            self.assertNotIn("u200", rendered)
 
 
 if __name__ == "__main__":

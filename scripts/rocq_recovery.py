@@ -318,13 +318,31 @@ def should_attach_signature(name: str, info: str, *, showing_goals: bool) -> boo
     return True
 
 
+UNIVERSE_BLOCK_RE = re.compile(r"@\{([^{}]+)\}")
+
+
+def compact_signature(info: str) -> str:
+    """Collapse verbose `@{...}` universe lists so `bounded()` keeps the type signature."""
+    def shorten(match: re.Match[str]) -> str:
+        inner = match[1].strip()
+        if len(inner) > 40 or len(inner.split()) > 4:
+            return "@{...}"
+        return match[0]
+
+    return UNIVERSE_BLOCK_RE.sub(shorten, info)
+
+
 def explain(project: "Project", target: Path, staged: list[Path], data: bytes, offset: int,
-            result: Compilation, output: Report) -> None:
+            result: Compilation, output: Report,
+            explain_timeout: float | None = None, prefix_time: float = 0.0) -> None:
     diagnostic = output.diagnostics[-1]
     try:
         about = None if output.pending_proof else source_hints(diagnostic, data, project.tree, staged, project.args.maps)
         goals = output.pending_proof or in_proof(data, result, offset)
         if not goals and not about:
+            return
+        if explain_timeout is not None and (explain_timeout < 1.0 or prefix_time >= explain_timeout * 0.85):
+            output.explanation_error = f"skipped: prefix took {prefix_time:.1f}s (budget {explain_timeout:.1f}s)"
             return
         commands = [f"About {about}."] if about else []
         show_evars = goals and (output.pending_proof or bool(EXISTENTIAL_ERROR_RE.search(diagnostic["message"])))
@@ -334,7 +352,7 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
                 commands.append("Show Existentials.")
         (project.tree / target).write_bytes(data[:offset])
         with output.phase("explain"):
-            answers = project.query_each(target, commands)
+            answers = project.query_each(target, commands, timeout=explain_timeout)
         info = answers.pop(0) if about else None
         if goals:
             output.proof, output.goals = answers[:2]
@@ -345,7 +363,7 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
                 if parsed:
                     annotate_context_hints(diagnostic, parsed[0])
         if about and info is not None and should_attach_signature(about, info, showing_goals=bool(output.goals)):
-            diagnostic["signature"] = info
+            diagnostic["signature"] = compact_signature(info)
     except (OSError, ProofError, UnicodeError) as error:
         output.explanation_error = str(error)
 

@@ -26,11 +26,11 @@ from rocq_assumptions import (
 )
 from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
-    kernel_declaration_names, lemma_names, library_name, parse_trial, probe_offset,
+    SENTENCE_END, kernel_declaration_names, lemma_names, library_name, parse_trial, probe_offset,
     selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
-    Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
+    IDENTIFIER, Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
     clean_command_error, excerpt, failure_offset, format_axioms, location, marker_text,
     parse_show_goals, qualified_names, read_trials, render_selected_goals, trace, trial_commands,
 )
@@ -44,8 +44,23 @@ def project_path(path: Path) -> Path:
 
 DEFAULT_TIMEOUT = 120.0
 
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
 PRINT_ASSUMPTIONS_RE = re.compile(r"\bPrint\s+Assumptions\b")
 LINE_OR_END_RE = re.compile(r"end|[1-9][0-9]*")
+QUALID = rf"{IDENTIFIER}(?:\.{IDENTIFIER})*"
+MOD_QUALID = rf"(?!(?:Import|Export)\b){QUALID}"
+REQUIRE_SENTENCE_RE = re.compile(
+    rf"^(?:(?:Time|Timeout\s+\d+|#\[[^\]]*\])\s+)*"
+    rf"(?P<stmt>(?:From\s+{QUALID}\s+)?Require"
+    rf"(?:\s+(?:Import|Export)(?:\s+-?\([^()]*\))?)?"
+    rf"(?:\s+{MOD_QUALID}(?:\s*\([^()]*\))?)+\s*\.)$"
+)
 # Earlier stamps did not identify which object passed the assumptions audit.
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
@@ -70,6 +85,20 @@ def _reject_print_assumptions_commands(commands: Iterable[str]) -> None:
 def _short_command(command: str, limit: int = 60) -> str:
     compact = " ".join(command.split())
     return compact if len(compact) <= limit else compact[:limit - 1] + "…"
+
+
+def _extract_requires(commands: Iterable[str]) -> list[str]:
+    """Extract top-level Require sentences from probe -e commands for rocq dep."""
+    requires: list[str] = []
+    for command in commands:
+        masked = strip_comments_and_strings(command)
+        start = 0
+        for end in SENTENCE_END.finditer(masked):
+            sentence = masked[start:end.end()].strip()
+            start = end.end()
+            if match := REQUIRE_SENTENCE_RE.match(sentence):
+                requires.append(match["stmt"])
+    return requires
 
 
 def default_jobs() -> int:
@@ -361,15 +390,16 @@ class Project:
             raise ProofError("rocq is not on PATH")
         return rocq
 
-    def run(self, *args: str, allow_failure: bool = False, label: str | None = None) -> subprocess.CompletedProcess:
-        timeout = self.args.timeout
+    def run(self, *args: str, allow_failure: bool = False, label: str | None = None,
+            timeout: float | None | _Unset = _UNSET) -> subprocess.CompletedProcess:
+        limit = self.args.timeout if isinstance(timeout, _Unset) else timeout
         try:
             result = subprocess.run([self.rocq, *args], cwd=self.tree, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=timeout)
+                                    timeout=limit)
         except subprocess.TimeoutExpired as error:
             target = args[-1] if label is None else label
-            message = f"timeout after {timeout}s: rocq {args[0]} {target}"
+            message = f"timeout after {limit}s: rocq {args[0]} {target}"
             raise RocqTimeout(message, error.stdout or b"") from error
         if result.returncode and not allow_failure:
             raise ProofError(result.stdout.strip() or f"rocq {args[0]} exited {result.returncode}")
@@ -381,7 +411,7 @@ class Project:
         # trigger a Rocq dep -sort Sys_error anomaly when .v sources are absent,
         # and external libraries cannot depend on local project sources.
         target_args = [str(t) for t in targets]
-        order = self.run("dep", "-sort", *self.local_flags, *target_args).stdout.split()
+        order = self.run("dep", "-sort", "-w", "-module-not-found", *self.local_flags, *target_args).stdout.split()
         paths = [
             project_path(Path(item))
             for item in order
@@ -581,8 +611,10 @@ class Project:
         data = path.read_bytes()
         if at is not None:
             data = data[:probe_offset(data, at, advance_bullet=advance_bullet)]
-        # Only rocq dep needs a terminator after a trailing proof bullet.
-        path.write_bytes(data + b"\nShow.\n")
+        # Only rocq dep needs a terminator after a trailing proof bullet; also append
+        # Require sentences from probe -e so prepare() builds referenced project modules.
+        extra = "".join(f"{stmt}\n" for stmt in _extract_requires(getattr(self.args, "commands", ())))
+        path.write_bytes(data + f"\nShow.\n{extra}".encode())
         return data
 
     def prepare(self, target: Path) -> None:
@@ -728,31 +760,34 @@ class Project:
         print(f"verified {len(graph)} modules: {self.built} built, {self.reused} cached "
               f"({time.monotonic() - start:.2f}s)")
 
-    def _run_repl(self, target: Path, script: list[str], marker: str) -> subprocess.CompletedProcess:
+    def _run_repl(self, target: Path, script: list[str], marker: str,
+                  timeout: float | None | _Unset = _UNSET) -> subprocess.CompletedProcess:
         query = self.tree / f"{marker}.v"
         query.write_text("\n".join(script) + "\n")
         # Bare filenames can resolve to a library source (e.g. Syntax.v).
         return self.run("repl", "-q", "-batch", *self.compile_flags, "-topfile", str(target),
                         "-l", f"./{target}", "-l", f"./{query.name}",
-                        allow_failure=True, label=f"prefix {target}")
+                        allow_failure=True, label=f"prefix {target}", timeout=timeout)
 
     def query(self, target: Path, lines: list[str], marker: str,
-              steps: list[Trial] | None = None) -> tuple[str, list[Step]]:
+              steps: list[Trial] | None = None,
+              timeout: float | None | _Unset = _UNSET) -> tuple[str, list[Step]]:
         """Load the prefix once, separating its output from the query responses."""
+        limit = self.args.timeout if isinstance(timeout, _Unset) else timeout
         script = [f"About {marker}.", *lines, *trial_commands(steps or [], marker)]
         timed_out = False
         try:
-            result = self._run_repl(target, script, marker)
+            result = self._run_repl(target, script, marker, timeout=timeout)
             raw, failed = result.stdout, bool(result.returncode)
         except RocqTimeout as error:
             if marker_text(marker) not in error.output:
                 raise RocqTimeout(
-                    f"timeout after {self.args.timeout}s while loading prefix {target}",
+                    f"timeout after {limit}s while loading prefix {target}",
                     error.output.encode(),
                 ) from error
             if not steps or marker_text(marker + "Step") not in error.output:
                 raise
-            raw, failed, timed_out = f"{error.output}\ntimeout after {self.args.timeout}s", True, True
+            raw, failed, timed_out = f"{error.output}\ntimeout after {limit}s", True, True
         _, sep, after = raw.partition(marker_text(marker))
         if not sep:
             raise ProofError(raw.strip() or "prefix failed")
@@ -762,11 +797,12 @@ class Project:
             raise ProofError(after.strip() or "query failed")
         return after.strip(), []
 
-    def query_each(self, target: Path, commands: list[str]) -> list[str]:
+    def query_each(self, target: Path, commands: list[str],
+                   timeout: float | None | _Unset = _UNSET) -> list[str]:
         """Keep individual responses separate, including empty and multiline ones."""
         marker = new_marker()
         lines = f"\nAbout {marker}Next.\n".join(commands)
-        text, _ = self.query(target, [lines], marker)
+        text, _ = self.query(target, [lines], marker, timeout=timeout)
         responses = text.split(marker_text(marker + "Next"))
         if len(responses) != len(commands):
             raise ProofError("missing response separator in Rocq query")
@@ -782,8 +818,10 @@ class Project:
             with (self.tree / target).open("ab") as handle:
                 handle.write(f"\n{queries.commands()}".encode())
         phase = "compile_with_assumptions" if names else "compile"
+        compile_start = time.monotonic()
         with output.phase(phase):
             result = self.compile_check(target)
+        compile_elapsed = time.monotonic() - compile_start
         if result.timeout:
             output.timeout_phase = phase
         output.target_reused = self.target_reused
@@ -811,7 +849,15 @@ class Project:
                 raise ProofError("assumption query failed")
             output.at = location(data, offset)
             output.pending_proof = pending
-            explain(self, target, staged, data, offset, result, output)
+            prefix_time = sum(s.seconds for s in result.spans if s.end <= offset)
+            if self.args.timeout is None:
+                explain_timeout = None
+            elif result.timeout:
+                explain_timeout = min(self.args.timeout, 10.0)
+            else:
+                explain_timeout = max(0.0, self.args.timeout - compile_elapsed)
+            explain(self, target, staged, data, offset, result, output,
+                    explain_timeout=explain_timeout, prefix_time=prefix_time)
             if pending and not output.proof:
                 output.proof = pending_proof_name(data)
             raise ProofError(f"{target}:{output.at}: check failed")
