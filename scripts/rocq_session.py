@@ -20,7 +20,10 @@ from rocq_diagnostics import (
     ProofError, Report, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
     concise_error, diagnostic_hints, format_pending_proof, render_goals, render_selected_goals,
 )
-from rocq_recovery import count_admitted, pending_proof_name, source_hints, subsequent_errors, timeout_context
+from rocq_recovery import (
+    count_admitted, pending_proof_name, should_attach_signature, source_hints, subsequent_errors,
+    timeout_context,
+)
 from rocq_rpc import Document, deadline, open_document
 from rocq_source import probe_offset
 
@@ -150,7 +153,8 @@ class Session:
                             point = proof.failure_offset(data, failure, Report("check", str(target)))
                             (tree / target).write_bytes(data[:point])
                             info, = project.query_each(target, [f"About {name}."])
-                            if info != proof.marker_text(name):
+                            showing_goals = bool(result["goals"] and result["goals"]["goals"])
+                            if should_attach_signature(name, info, showing_goals=showing_goals):
                                 issue["signature"] = info
                         except ProofError as error:
                             result["signature_error"] = str(error)

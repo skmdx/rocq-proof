@@ -3,6 +3,7 @@
 import difflib
 import heapq
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,7 +13,8 @@ from rocq_diagnostics import (
     byte_offset, excerpt, marker_text, parse_show_goals,
 )
 from rocq_source import (
-    PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end, strip_comments_and_strings,
+    DECLARATION_RE, PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end,
+    strip_comments_and_strings,
 )
 
 if TYPE_CHECKING:
@@ -51,6 +53,10 @@ RESERVED_KEYWORDS = frozenset({
 })
 
 
+NO_PROOF_EDITING = "Command not supported (No proof-editing in progress)."
+MISSING_REF_RE = re.compile(rf"The (?:reference|variable)\s+({NAME})\s+was not found\b")
+
+
 @dataclass(frozen=True)
 class ProofSpan:
     start: int
@@ -59,12 +65,28 @@ class ProofSpan:
     closed: bool
 
 
-def scan_proofs(data: bytes) -> tuple[list[ProofSpan], int]:
-    """Return (proof byte spans, Admitted count) via comment-safe sentence scanning."""
+@dataclass(frozen=True)
+class DeclSpan:
+    start: int
+    end: int
+    names: tuple[str, ...]
+
+
+def _decl_names(scopes: list[tuple[str, str]], identifier: str) -> tuple[str, ...]:
+    if identifier.startswith('"') or any(kind == "Module Type" for kind, _ in scopes):
+        return ()
+    modules = [module for kind, module in scopes if kind == "Module" and module]
+    return (identifier, *(".".join([*modules[i:], identifier]) for i in range(len(modules))))
+
+
+def _scan_structure(data: bytes) -> tuple[list[ProofSpan], list[DeclSpan], int]:
+    """Return (proof spans, declaration spans, Admitted count) via comment-safe scanning."""
     source = data.decode()
     masked = strip_comments_and_strings(source)
-    spans: list[ProofSpan] = []
-    stack: list[tuple[int, str | None]] = []
+    proof_spans: list[ProofSpan] = []
+    decl_spans: list[DeclSpan] = []
+    proof_stack: list[tuple[int, str | None, tuple[str, ...]]] = []
+    scopes: list[tuple[str, str]] = []
     admitted = 0
     prev_char = prev_byte = 0
     for end in SENTENCE_END.finditer(masked):
@@ -72,33 +94,67 @@ def scan_proofs(data: bytes) -> tuple[list[ProofSpan], int]:
         end_char = end.end()
         end_byte = prev_byte + len(source[prev_char:end_char].encode())
         prev_char, prev_byte = end_char, end_byte
-        sentence = SENTENCE_PREFIX.sub("", masked[begin_char:end.end()].lstrip("} \t\r\n").rstrip())
+        sentence = SENTENCE_PREFIX.sub("", masked[begin_char:end_char].lstrip("} \t\r\n").rstrip())
         if not sentence:
             continue
         if match := PROOF_END.match(sentence):
             if match[0].strip() == "Admitted":
                 admitted += 1
-            if stack:
-                open_start, open_name = stack.pop()
-                spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+            if proof_stack:
+                open_start, open_name, open_names = proof_stack.pop()
+                proof_spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+                if open_names:
+                    decl_spans.append(DeclSpan(open_start, end_byte, open_names))
             continue
         if PROOF_START.match(sentence):
-            if not stack:
-                stack.append((begin_byte, None))
+            if not proof_stack:
+                proof_stack.append((begin_byte, None, ()))
             continue
         if re.match(r"Proof\b", sentence):  # `Proof <term>.` closes immediately.
-            if stack:
-                open_start, open_name = stack.pop()
-                spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+            if proof_stack:
+                open_start, open_name, open_names = proof_stack.pop()
+                proof_spans.append(ProofSpan(open_start, end_byte, open_name, closed=True))
+                if open_names:
+                    decl_spans.append(DeclSpan(open_start, end_byte, open_names))
             continue
         if PROOF_OPEN_ANON.match(sentence):
-            stack.append((begin_byte, None))
-        elif decl := PROOF_OPEN_DECL.match(sentence):
+            proof_stack.append((begin_byte, None, ()))
+            continue
+        decl_names: tuple[str, ...] = ()
+        if not proof_stack and (decl_match := DECLARATION_RE.match(masked, begin_char, end.start())):
+            kind, identifier = decl_match.groups()
+            if kind == "End":
+                if scopes:
+                    scopes.pop()
+                continue
+            if kind == "Section":
+                scopes.append((kind, ""))
+                continue
+            if kind.startswith("Module"):
+                statement = masked[decl_match.start("kind"):end.start()]
+                if ":=" not in statement:
+                    scopes.append((kind, identifier))
+                elif names := _decl_names(scopes, identifier):
+                    decl_spans.append(DeclSpan(begin_byte, end_byte, names))
+                continue
+            decl_names = _decl_names(scopes, identifier)
+        if decl := PROOF_OPEN_DECL.match(sentence):
             if signature_end(sentence) == len(sentence):
-                stack.append((begin_byte, decl[1]))
-    while stack:
-        open_start, open_name = stack.pop()
-        spans.append(ProofSpan(open_start, len(data), open_name, closed=False))
+                proof_stack.append((begin_byte, decl[1], decl_names))
+                continue
+        if decl_names:
+            decl_spans.append(DeclSpan(begin_byte, end_byte, decl_names))
+    while proof_stack:
+        open_start, open_name, open_names = proof_stack.pop()
+        proof_spans.append(ProofSpan(open_start, len(data), open_name, closed=False))
+        if open_names:
+            decl_spans.append(DeclSpan(open_start, len(data), open_names))
+    return proof_spans, decl_spans, admitted
+
+
+def scan_proofs(data: bytes) -> tuple[list[ProofSpan], int]:
+    """Return (proof byte spans, Admitted count) via comment-safe sentence scanning."""
+    spans, _, admitted = _scan_structure(data)
     return spans, admitted
 
 
@@ -113,7 +169,7 @@ def pending_proof_name(data: bytes) -> str | None:
     return None
 
 
-def _enclosing_proof(spans: list[ProofSpan], offset: int) -> int | None:
+def _enclosing_span(spans: Sequence[ProofSpan | DeclSpan], offset: int) -> int | None:
     best = best_width = None
     for idx, span in enumerate(spans):
         if span.start <= offset < span.end:
@@ -126,25 +182,37 @@ def _enclosing_proof(spans: list[ProofSpan], offset: int) -> int | None:
 def subsequent_errors(data: bytes, diagnostics: list[dict], *, limit: int = 4) -> tuple[list[dict], int]:
     """Return (up to `limit` subsequent independent errors, omitted count).
 
-    Once a proof span has an error, its proof state is corrupted for the rest of
-    that proof, so later errors in the same proof span are suppressed as cascading.
+    Suppresses cascading errors within an already-errored proof span,
+    no-proof-editing errors after an earlier error, and missing-reference
+    errors naming a top-level declaration whose span already errored.
     """
     errors = [issue for issue in diagnostics if issue["severity"] == "error"]
     if len(errors) <= 1:
         return [], 0
-    spans, _ = scan_proofs(data)
+    proof_spans, decl_spans, _ = _scan_structure(data)
     errored_proofs: set[int] = set()
-    first_proof = _enclosing_proof(spans, byte_offset(data, errors[0]["start"]))
-    if first_proof is not None:
-        errored_proofs.add(first_proof)
+    errored_decls: set[str] = set()
+
+    def mark(offset: int) -> None:
+        if (proof_idx := _enclosing_span(proof_spans, offset)) is not None:
+            errored_proofs.add(proof_idx)
+        if (decl_idx := _enclosing_span(decl_spans, offset)) is not None:
+            errored_decls.update(decl_spans[decl_idx].names)
+
+    mark(byte_offset(data, errors[0]["start"]))
     independent: list[dict] = []
     for issue in errors[1:]:
-        proof_idx = _enclosing_proof(spans, byte_offset(data, issue["start"]))
-        if proof_idx is not None:
-            if proof_idx in errored_proofs:
-                continue
-            errored_proofs.add(proof_idx)
-        independent.append(issue)
+        offset = byte_offset(data, issue["start"])
+        proof_idx = _enclosing_span(proof_spans, offset)
+        message = issue["message"]
+        suppressed = (
+            (proof_idx is not None and proof_idx in errored_proofs)
+            or NO_PROOF_EDITING in message
+            or bool((missing := MISSING_REF_RE.search(message)) and missing[1] in errored_decls)
+        )
+        mark(offset)
+        if not suppressed:
+            independent.append(issue)
     return independent[:limit], max(0, len(independent) - limit)
 
 
@@ -236,6 +304,18 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
     return name
 
 
+def should_attach_signature(name: str, info: str, *, showing_goals: bool) -> bool:
+    """Keep `About` output unless missing or already printed as a local goal hypothesis."""
+    if info == marker_text(name):
+        return False
+    if showing_goals and (
+        "Hypothesis of the goal context." in info
+        or "Constant (let in) of the goal context." in info
+    ):
+        return False
+    return True
+
+
 def explain(project: "Project", target: Path, staged: list[Path], data: bytes, offset: int,
             result: Compilation, output: Report) -> None:
     diagnostic = output.diagnostics[-1]
@@ -253,10 +333,7 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
         (project.tree / target).write_bytes(data[:offset])
         with output.phase("explain"):
             answers = project.query_each(target, commands)
-        if about:
-            info = answers.pop(0)
-            if info != marker_text(about):
-                diagnostic["signature"] = info
+        info = answers.pop(0) if about else None
         if goals:
             output.proof, output.goals = answers[:2]
             if show_evars:
@@ -265,6 +342,8 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
                 parsed = parse_show_goals(output.goals)
                 if parsed:
                     annotate_context_hints(diagnostic, parsed[0])
+        if about and info is not None and should_attach_signature(about, info, showing_goals=bool(output.goals)):
+            diagnostic["signature"] = info
     except (OSError, ProofError, UnicodeError) as error:
         output.explanation_error = str(error)
 
