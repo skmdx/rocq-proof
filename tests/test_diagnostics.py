@@ -1501,3 +1501,71 @@ class DiagnosticHelperTests(unittest.TestCase):
         with self.assertRaises(diag.ProofError) as ctx:
             diag.read_trials("   ", steps, marker, failed=True, timeout=False)
         self.assertEqual(str(ctx.exception), "trial batch failed before the first tactic")
+
+    def test_failure_offset_handles_unclosed_scopes_at_eof(self):
+        data = b"Module Foo.\nDefinition x := 1.\n"
+        eof = diag.location(data, len(data))
+        messages = (
+            "Error: The section S needs to be closed.",
+            "Error: The module Foo needs to be closed.",
+            "Error: The module type T needs to be closed.",
+            "Error: The section S and module Foo need to be closed.",
+            "Error: The section C, module B and module A need to be closed.",
+            "Error: The section S and module type T need to be closed.",
+        )
+        for message in messages:
+            with self.subTest(message=message):
+                self.assertTrue(diag.is_eof_diagnostic(message))
+                report = diag.Report("check", "Example.v")
+                result = diag.Compilation(1, message + "\n", [])
+                self.assertEqual(diag.failure_offset(data, result, report), len(data))
+                self.assertEqual(report.diagnostics[-1]["start"], eof)
+                self.assertEqual(report.diagnostics[-1]["end"], eof)
+
+        self.assertTrue(diag.is_eof_diagnostic("Error: There are pending proofs in file Example.v: L."))
+        unknown = "Error: Unexpected positionless failure."
+        self.assertFalse(diag.is_eof_diagnostic(unknown))
+        with self.assertRaises(diag.ProofError) as ctx:
+            diag.failure_offset(data, diag.Compilation(1, unknown, []), diag.Report("check", "Example.v"))
+        self.assertEqual(str(ctx.exception), "no source position in diagnostic; use probe FILE.v:LINE[:BYTE]")
+
+    def test_type_difference_preserves_universe_instance_delimiters(self):
+        self.assertEqual(
+            diag.type_difference("BiInv@{U1 U2} (A = B)", "BiInv@{U3 U4} ?A"),
+            "@{U1 U2} (A = B) → @{U3 U4} ?A",
+        )
+        self.assertEqual(
+            diag.type_difference("BiInv@{U1 U2} A", "BiInv@{U3 U4} B"),
+            "@{U1 U2} A → @{U3 U4} B",
+        )
+        self.assertEqual(
+            diag.type_difference("BiInv@{U1 U2} A", "BiInv@{U1 U3} B"),
+            "@{U1 U2} A → @{U1 U3} B",
+        )
+        self.assertEqual(
+            diag.type_difference("f A@{U1 U2}", "f B@{U3 U2}"),
+            "A@{U1 U2} → B@{U3 U2}",
+        )
+        self.assertEqual(
+            diag.type_difference("Type@{u}", "Type@{v} -> Type@{v}"),
+            "@{u} → @{v} -> Type@{v}",
+        )
+        self.assertEqual(
+            diag.type_difference("BiInv@{U1 U2} A", "BiInv@{U1 U3} A"),
+            "U2 → U3",
+        )
+        # Universe levels inside @{...} stay distinct from bound term variables and let-binding colons.
+        self.assertEqual(
+            diag.dedup_environment(
+                "In environment\nH : forall (u : Type), Foo@{u} u\nError body.",
+                ["H : forall (v : Type), Foo@{u} v"],
+            ),
+            "Error body.",
+        )
+        self.assertEqual(
+            diag.dedup_environment(
+                "In environment\nh := (Foo@{u v}) : Type@{u}\nError body.",
+                ["h := Foo@{u v} : Type@{u}"],
+            ),
+            "Error body.",
+        )

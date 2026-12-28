@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 
 IDENTIFIER = r"[^\W\d][\w']*"
-TYPE_TOKEN_RE = re.compile(r"\?[\w']+|[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
+TYPE_TOKEN_RE = re.compile(r"@\{|\?[\w']+|[\w']+(?:\.[\w']+)*|<->|->|=>|:=|\S")
 UNABLE_TO_APPLY_RE = re.compile(
     r'Unable to apply lemma of type\s+"([^"]+)"(?:\s+on hypothesis of type\s+"([^"]+)")?'
 )
@@ -28,15 +28,21 @@ TRAILING_ENV_ONLY_RE = re.compile(r"^[ \t]*environment:[ \t]*$")
 TRAILING_ENV_RE = re.compile(r"\s+in environment:.*$")
 ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 _ALPHA_TOKEN_RE = re.compile(
-    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|<->|->|=>|:=|\S'
+    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|@\{{|<->|->|=>|:=|\S'
 )
 _BARE_IDENT_RE = re.compile(rf"^{IDENTIFIER}$")
 _BINDER_TERMINATORS = {"forall": ",", "exists": ",", "fun": "=>"}
 _HEADER_TERMINATORS = {**_BINDER_TERMINATORS, "let": ":=", "fix": ":=", "cofix": ":="}
 _TOP_LEVEL_SCAN_RE = re.compile(
-    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|:{{2,}}=?|:=|:>|<:|=>|[,;:()\[\]{{}}]'
+    rf'"(?:""|[^"])*"|{IDENTIFIER}(?:\.{IDENTIFIER})*|@\{{|:{{2,}}=?|:=|:>|<:|=>|[,;:()\[\]{{}}]'
 )
-_CLOSE_FOR = {"(": ")", "[": "]", "{": "}"}
+_BINDER_OPENS = ("(", "[", "{")
+_CLOSE_FOR = {"(": ")", "[": "]", "{": "}", "@{": "}"}
+UNIVERSE_BLOCK_RE = re.compile(r"@\{([^{}]+)\}")
+_SCOPE_ITEM = r"(?:section|module(?: type)?)\s+[^\s,]+"
+UNCLOSED_SCOPE_RE = re.compile(
+    rf"The {_SCOPE_ITEM}(?:(?:,\s*{_SCOPE_ITEM})*\s+and\s+{_SCOPE_ITEM}\s+need|\s+needs)\s+to be closed\."
+)
 _NON_BINDER_KEYWORDS = frozenset({
     "forall", "fun", "exists", "let", "in", "match", "with", "end",
     "if", "then", "else", "fix", "cofix", "as", "return", "where", "struct",
@@ -58,6 +64,17 @@ def bounded(text: str) -> str:
     if len(text) > 980:
         return text[:300] + "\n…\n" + text[-640:]
     return text
+
+
+def compact_signature(info: str) -> str:
+    """Collapse verbose `@{...}` universe lists so `bounded()` keeps the type signature."""
+    def shorten(match: re.Match[str]) -> str:
+        inner = match[1].strip()
+        if len(inner) > 40 or len(inner.split()) > 4:
+            return "@{...}"
+        return match[0]
+
+    return UNIVERSE_BLOCK_RE.sub(shorten, info)
 
 
 def _compact_span(text: str, limit: int, head: int, tail: int) -> str:
@@ -448,12 +465,12 @@ def _parse_binders(
     while i < end and tokens[i] != terminator:
         tok = tokens[i]
         backtick = False
-        if tok == "`" and i + 1 < end and tokens[i + 1] in _CLOSE_FOR:
+        if tok == "`" and i + 1 < end and tokens[i + 1] in _BINDER_OPENS:
             out.append(tok)
             i += 1
             tok = tokens[i]
             backtick = True
-        if tok in _CLOSE_FOR:
+        if tok in _BINDER_OPENS:
             close_idx = _find_matching(tokens, i, end)
             if close_idx is None:
                 return None
@@ -541,7 +558,7 @@ def _canon_expr(
         if tok in _CLOSE_FOR:
             close_idx = _find_matching(tokens, i, end)
             if close_idx is not None:
-                if tok == "(" and i > start and tokens[i - 1] == "." and close_idx == i + 2:
+                if tok == "@{" or (tok == "(" and i > start and tokens[i - 1] == "." and close_idx == i + 2):
                     out.extend(tokens[i:close_idx + 1])
                 else:
                     inner_stop = frozenset({","}) if tok == "(" else frozenset({";"})
@@ -960,6 +977,10 @@ def trace(output: str) -> tuple[str, list[Sentence]]:
     return "\n".join(line for line in output.splitlines() if not timing.match(line)), spans
 
 
+def is_eof_diagnostic(log: str) -> bool:
+    return "pending proofs in file" in log or bool(UNCLOSED_SCOPE_RE.search(log))
+
+
 def failure_offset(data: bytes, result: Compilation, output: Report) -> int:
     """Use Rocq's sentence boundaries, including on a truncated -time stream."""
     diagnostic = {"severity": "error", "message": result.log.strip()}
@@ -972,6 +993,10 @@ def failure_offset(data: bytes, result: Compilation, output: Report) -> int:
             raise ProofError("timeout before the first completed sentence")
         offset = result.spans[-1].end
     elif "pending proofs in file" in result.log:
+        return len(data)
+    elif UNCLOSED_SCOPE_RE.search(result.log):
+        eof = location(data, len(data))
+        diagnostic.update(start=eof, end=eof)
         return len(data)
     else:
         sites = re.findall(r'File "[^"]+", line (\d+), characters (\d+)-(\d+):', result.log)

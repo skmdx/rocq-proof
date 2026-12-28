@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rocq_diagnostics import IDENTIFIER, ProofError, RocqTimeout, qualified_names
+from rocq_diagnostics import IDENTIFIER, ProofError, RocqTimeout, compact_signature, qualified_names
 from rocq_source import SENTENCE_END, candidates, library_name, strip_comments_and_strings
 
 if TYPE_CHECKING:
@@ -421,6 +421,8 @@ def describe(job: "Project", context: Path, targets: list[str], *,
         if universes:
             answers = answers[1:]
         libraries = parse_libraries(answers.pop()) if standard else set()
+        if not universes:
+            answers = [compact_signature(answer) for answer in answers]
         return answers, libraries
 
     commands = [f"Check @{name}. About {name}." if NAME.fullmatch(name) else locate(name)
