@@ -12,7 +12,7 @@ from rocq_source import SENTENCE_END, VERNAC_MODS, library_name, strip_comments_
 COMMAND = re.compile(
     rf"\s*{VERNAC_MODS}(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}"
     r"(?P<kind>Axioms?|Parameters?|Conjectures?|Admitted|Variables?|Hypothes[ie]s|Context|"
-    r"Unset\s+(?:Guard|Positivity|Universe)\s+Checking|Module|Section|End|"
+    r"Unset\s+(?:Guard|Positivity|Universe)\s+Checking|Print\s+Assumptions|Module|Section|End|"
     r"(?:From\s+(?P<prefix>[\w'.]+)\s+)?Require|Ltac)\b"
 )
 BYPASS = re.compile(r"#\[[^\]]*bypass_check[^\]]*\]")
@@ -98,6 +98,8 @@ def scan(text: str, src: Path, modules: dict[str, Path], args: argparse.Namespac
                 scopes.pop()
         elif kind.startswith("Unset"):
             record(violations, "BYPASS", pos)
+        elif kind.startswith("Print"):
+            record(violations, "PRINT_ASSUMPTIONS", pos)
         elif kind.startswith(("Variable", "Hypothes", "Context")):
             if forbid:
                 record(violations, "FORBIDDEN SECTION VAR", pos)

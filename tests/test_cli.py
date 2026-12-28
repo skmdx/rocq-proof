@@ -16,6 +16,7 @@ from proof_cli import ProofCLI, TOOL
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     assumptions = importlib.import_module("rocq_assumptions")
     diagnostics = importlib.import_module("rocq_diagnostics")
+    lsp = importlib.import_module("rocq_lsp")
     proof = importlib.import_module("rocq_proof")
     source = importlib.import_module("rocq_source")
 
@@ -35,6 +36,47 @@ class KernelContextTest(unittest.TestCase):
                        clean.replace("not allowed", "allowed"), clean.split("\n", 1)[1]):
             with self.subTest(log=broken), self.assertRaises(assumptions.ProofError):
                 assumptions.require_safe_context(assumptions.parse_kernel_context(broken), [])
+
+    def test_assumption_queries_collect_canonical_sorted_used_axioms(self):
+        marker = "RocqProofTestMarker"
+        q = assumptions.AssumptionQueries(
+            marker,
+            ["Demo.M.t1", "Demo.M.t2", "Demo.M.t3"],
+            ["Demo.Base.used_b", "Demo.Base.used_a", "Demo.Base.unused"],
+            ("Demo.M",),
+        )
+        log = (
+            f"{diagnostics.marker_text(marker)}\n"
+            "Constant Demo.Base.used_b\n"
+            "  (shorter name to refer to it in current context is Base.used_b)\n"
+            "Constant Demo.Base.used_a\n"
+            "  (shorter name to refer to it in current context is used_a)\n"
+            "Constant Demo.Base.unused\n"
+            "  (shorter name to refer to it in current context is unused)\n"
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+            "Closed under the global context\n"
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+            "Axioms:\n"
+            "Base.used_b : True\n"
+            "used_a : forall x : nat,\n"
+            "  x = x\n"
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+            "Axioms:\n"
+            "Base.used_b : True\n"
+        )
+        _, failures = q.parse(log)
+        self.assertEqual(failures, [])
+        self.assertEqual(q.used_axioms, ["Demo.Base.used_a", "Demo.Base.used_b"])
+
+        q_clean = assumptions.AssumptionQueries(marker, ["Demo.M.t1"], ["Demo.Base.unused"], ("Demo.M",))
+        clean_log = (
+            f"{diagnostics.marker_text(marker)}\n"
+            f"{diagnostics.marker_text(marker + 'Next')}\n"
+            "Closed under the global context\n"
+        )
+        _, failures = q_clean.parse(clean_log)
+        self.assertEqual(failures, [])
+        self.assertEqual(q_clean.used_axioms, [])
 
 
 class ProbeCommandsUnitTest(unittest.TestCase):
@@ -193,6 +235,79 @@ class ProbeCommandsUnitTest(unittest.TestCase):
                 "-e 2 (Check bad1.): Error: bad1 not found.\n-e 4 (Check bad2.): Error: bad2 not found.",
             )
 
+    def test_timeout_reporting_never_leaks_synthetic_query_filename(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Check nat.", "do 10000000 idtac.", "Check bool."])
+
+            def fake_prefix_timeout(target, script, marker):
+                raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", b"")
+
+            job._run_repl = fake_prefix_timeout
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.RocqTimeout) as prefix_ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(str(prefix_ctx.exception), "timeout after 30.0s while loading prefix Example.v")
+            self.assertNotIn("RocqProof", str(prefix_ctx.exception))
+
+            with self.assertRaises(diagnostics.RocqTimeout) as query_ctx:
+                job.query(Path("Example.v"), ["Show."], "RocqProofDeadBeef")
+            self.assertEqual(str(query_ctx.exception), "timeout after 30.0s while loading prefix Example.v")
+            self.assertNotIn("RocqProof", str(query_ctx.exception))
+
+            # A -e command timeout after the start marker reports the command cleanly and continues.
+            calls = 0
+
+            def fake_cmd_timeout(target, script, marker):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    out = (
+                        f"{diagnostics.marker_text(marker)}\n"
+                        "nat\n     : Set\n"
+                        f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    ).encode()
+                    raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
+                return subprocess.CompletedProcess(
+                    ["rocq"], 0,
+                    stdout=f"{diagnostics.marker_text(marker)}\nbool\n     : Set\n",
+                )
+
+            job._run_repl = fake_cmd_timeout
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as cmd_ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(str(cmd_ctx.exception), "-e 2 (do 10000000 idtac.): timeout after 30.0s")
+            self.assertEqual(report.output, "nat\n     : Set\n\nbool\n     : Set")
+            self.assertNotIn("RocqProof", str(cmd_ctx.exception))
+
+            # Project.run honors explicit label and defaults to args[-1].
+            with patch.object(
+                subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["rocq", "repl"], 30.0, output=b""),
+            ):
+                with self.assertRaises(diagnostics.RocqTimeout) as labeled:
+                    job.run("repl", "-l", "./RocqProof1234.v", label="prefix Example.v")
+                self.assertEqual(str(labeled.exception), "timeout after 30.0s: rocq repl prefix Example.v")
+                with self.assertRaises(diagnostics.RocqTimeout) as default_lbl:
+                    job.run("compile", "Example.v")
+                self.assertEqual(str(default_lbl.exception), "timeout after 30.0s: rocq compile Example.v")
+
+    def test_probe_commands_rejects_print_assumptions_before_repl(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_job(root, ["Check nat.", "Time Print (* c *) Assumptions I."])
+            called = []
+            job._run_repl = lambda *a, **kw: called.append(a)
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(called, [])
+            self.assertEqual(
+                str(ctx.exception),
+                "manual Print Assumptions in probe -e is forbidden (use `check --closed` or `verify --closed`)",
+            )
+
 
 class RocqProofTest(ProofCLI):
     def test_removed_commands_have_no_aliases(self):
@@ -203,7 +318,7 @@ class RocqProofTest(ProofCLI):
     def test_removed_options_are_rejected(self):
         self.file.write_text("Goal True. exact I. Qed.\n")
         for mode, target, flags in [
-            ("check", "Example.v", "--lsp --profile --format --reuse --explain --no-explain -v --timeout"),
+            ("check", "Example.v", "--lsp --profile --format --reuse --explain --no-explain -v"),
             ("verify", ".", "--kernel --strict --keep-going --max-errors --no-timeout --zip -Q -R --no-coqproject"),
             ("probe", "Example.v", "--at --step --about"),
             ("search", "foo", "--name --type --stdlib --outside --open --import --include-all --api"),
@@ -390,20 +505,105 @@ class RocqProofTest(ProofCLI):
         for limit in ("-1", "inf", "nan", "invalid"):
             self.env["ROCQ_PROOF_TIMEOUT"] = limit
             self.assertIn("timeout", self.invoke("check", "Example.v", ok=False).lower())
+        # --timeout overrides ROCQ_PROOF_TIMEOUT across all Rocq subcommands.
+        self.env["ROCQ_PROOF_TIMEOUT"] = "invalid"
+        self.invoke("check", "Example.v", "--timeout", "0")
+        self.invoke("probe", "Example.v:end", "--timeout", "0")
+        self.invoke("about", "nat", "--timeout", "0")
+        self.invoke("search", "add_succ", "--limit", "1", "--timeout", "0")
+        self.assertIn("timeout", self.invoke("check", "Example.v", "--timeout", "-1", ok=False).lower())
+        self.assertIn("--timeout", self.invoke("outline", "Example.v", "--timeout", "1", ok=False))
         self.env["ROCQ_PROOF_JOBS"] = "0"
         self.assertIn("jobs", self.invoke("verify", "--timeout", "0", ok=False))
         self.invoke("verify", "--timeout", "0", "-j", "1")
 
-    def test_consecutive_print_assumptions(self):
+    def test_cli_timeout_on_check_and_probe_without_temp_leak(self):
+        self.env["ROCQ_PROOF_TIMEOUT"] = "120"
+        self.file.write_text("Goal True.\nProof.\ndo 10000000 idtac.\n")
+        chk = self.invoke("check", "Example.v", "--timeout", "1", ok=False)
+        self.assertIn("timeout during compile", chk)
+        self.assertNotIn("RocqProof", chk)
+
+        # Prefix timeout in probe (with and without -e) reports clean prefix message.
+        for extra in ((), ("-e", "Check nat.")):
+            with self.subTest(extra=extra):
+                out = self.invoke("probe", "Example.v:end", "--timeout", "1", *extra, ok=False)
+                self.assertIn("timeout after 1.0s while loading prefix Example.v", out)
+                self.assertNotIn("RocqProof", out)
+
+        # Command timeout in probe -e still attributes to -e k without leaking temp paths.
+        self.file.write_text("Goal True.\nProof.\n")
+        cmd_out = self.invoke(
+            "probe", "Example.v:end", "--timeout", "1",
+            "-e", "Check nat.", "-e", "do 10000000 idtac.", "-e", "Check bool.",
+            ok=False,
+        )
+        self.assertIn("nat", cmd_out)
+        self.assertIn("bool", cmd_out)
+        self.assertIn("-e 2 (do 10000000 idtac.): timeout after 1.0s", cmd_out)
+        self.assertNotIn("RocqProof", cmd_out)
+
+    def test_manual_print_assumptions_forbidden_everywhere(self):
+        # Comments and string literals containing Print Assumptions are ignored everywhere.
         self.file.write_text(
-            "  Print Assumptions eq_refl. Print Assumptions I.\n"
-            "(* a comment *) Print Assumptions Nat.add.\n"
+            '(* Print Assumptions I. (* Print Assumptions eq_refl. *) *)\n'
+            'From Stdlib Require Import String.\n'
+            'Local Open Scope string_scope.\n'
+            'Definition note := "Print Assumptions I.".\n'
+            'Theorem clean : True. exact I. Qed.\n'
         )
         self.assertIn("verified 1 module", self.invoke("verify"))
-        self.file.write_text(
-            "Axiom missing : True. Print Assumptions I. Print Assumptions missing.\n"
+        self.assertIn("verified 1 module", self.invoke("verify", "Example.v"))
+        ok_probe = self.invoke(
+            "probe", "Example.v:end",
+            "-e", "(* Print Assumptions I. *) Check nat.",
+            "-e", 'Check "Print Assumptions I.".',
         )
-        self.assertIn("1 of 2 Print Assumptions checks closed", self.invoke("verify", "Example.v", ok=False))
+        self.assertIn("nat", ok_probe)
+
+        # Full verify (including --static/--json) flags PRINT_ASSUMPTIONS violations.
+        self.file.write_text(
+            "  Print Assumptions eq_refl. Time Print Assumptions I.\n"
+            "Print (* comment *) Assumptions Nat.add.\n"
+        )
+        static_out = self.invoke("verify", "--static", ok=False)
+        self.assertIn("PRINT_ASSUMPTIONS Example.v:1:", static_out)
+        self.assertIn("PRINT_ASSUMPTIONS Example.v:2:", static_out)
+        json_raw = self.invoke("verify", "--static", "--json", ok=False)
+        payload = json.JSONDecoder().raw_decode(json_raw[json_raw.index("{"):])[0]
+        self.assertEqual(len(payload["violations"]), 3)
+        self.assertTrue(all(v.startswith("PRINT_ASSUMPTIONS ") for v in payload["violations"]))
+        self.assertIn("PRINT_ASSUMPTIONS Example.v:1:", self.invoke("verify", ok=False))
+
+        # Scoped verify rejects inline Print Assumptions in target and in dependencies.
+        scoped_err = self.invoke("verify", "Example.v", ok=False)
+        self.assertIn("Example.v: manual Print Assumptions in source is forbidden (use --closed)", scoped_err)
+        (self.root / "Dep.v").write_text("Definition v := 1. Print Assumptions v.\n")
+        self.file.write_text("Require Import Dep. Theorem ok : v = 1. reflexivity. Qed.\n")
+        dep_err = self.invoke("verify", "Example.v", ok=False)
+        self.assertIn("Dep.v: manual Print Assumptions in source is forbidden (use --closed)", dep_err)
+        self.assertIn("BLOCKED Example.v by Dep.v", dep_err)
+        (self.root / "Dep.v").unlink()
+
+        # probe -e rejects Print Assumptions before invoking Rocq (even without rocq on PATH).
+        self.file.write_text("Definition ok := 1.\n")
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = str(self.root)
+        try:
+            for cmd in (
+                "Print Assumptions I.",
+                "Time Print Assumptions I.",
+                "Check nat. Print (* comment *) Assumptions I.",
+            ):
+                with self.subTest(cmd=cmd):
+                    err = self.invoke("probe", "Example.v:end", "-e", cmd, ok=False)
+                    self.assertIn(
+                        "manual Print Assumptions in probe -e is forbidden (use `check --closed` or `verify --closed`)",
+                        err,
+                    )
+                    self.assertNotIn("rocq is not on PATH", err)
+        finally:
+            self.env["PATH"] = saved_path
 
     def test_kernel_and_named_checks_without_inline_commands(self):
         text = ("Definition answer := 42.\n"
@@ -475,8 +675,31 @@ class RocqProofTest(ProofCLI):
         allow = ("--allow-axiom", "Example.ax", "Example.ext")
         self.assertIn("POSTULATE", self.invoke("verify", "--closed", "Example.v", *allow[:2], ok=False))
         passed = self.invoke("verify", "--closed", "Example.v", *allow)
-        self.assertIn("closed assumptions verified: 3", passed)
+        self.assertIn("closed assumptions verified: 3 theorems (axioms: Example.ax, Example.ext)", passed)
         self.assertIn("closed: both", self.invoke("check", "Example.v", "--closed", "both", *allow))
+
+    def test_verify_closed_reports_only_actual_used_canonical_axioms(self):
+        (self.root / "_CoqProject").write_text("-Q src Demo\n")
+        src = self.root / "src"
+        src.mkdir()
+        (src / "Base.v").write_text(
+            "Axiom used_ax : True.\n"
+            "Axiom unused_ax : True.\n"
+        )
+        (src / "Main.v").write_text(
+            "From Demo Require Import Base.\n"
+            "Theorem pure : True. exact I. Qed.\n"
+            "Theorem uses_one : True. exact used_ax. Qed.\n"
+            "Corollary uses_same : True. exact used_ax. Qed.\n"
+        )
+        allow = ("--allow-axiom", "Demo.Base.used_ax", "Demo.Base.unused_ax")
+        pure_out = self.invoke("verify", "src/Main.v", "--closed", "Demo.Main.pure", *allow)
+        self.assertIn("rocq check succeeded (axioms: Demo.Base.unused_ax, Demo.Base.used_ax)", pure_out)
+        self.assertIn("closed assumptions verified: 1 theorem (axioms: <none>)", pure_out)
+
+        all_out = self.invoke("verify", "src/Main.v", "--closed", "src/Main.v", *allow)
+        self.assertIn("closed assumptions verified: 3 theorems (axioms: Demo.Base.used_ax)", all_out)
+        self.assertNotIn("closed assumptions verified: 3 theorems (axioms: Demo.Base.unused_ax", all_out)
 
     def test_closed_in_qualifies_nested_modules_and_skips_local_scopes(self):
         (self.root / "_CoqProject").write_text("-Q theories Slice\n")
@@ -576,29 +799,33 @@ class RocqProofTest(ProofCLI):
     def test_parallel_verify_and_assumption_audit(self):
         (self.root / "Base.v").write_text("Definition base := 1.\n")
         (self.root / "Left.v").write_text(
-            "Require Export Base. Lemma l : base = 1. reflexivity. Qed.\nPrint Assumptions l.\n"
+            "Require Export Base. Theorem l : base = 1. reflexivity. Qed.\n"
         )
         (self.root / "Right.v").write_text(
-            "Require Import Base. Lemma r : base + 1 = 2. reflexivity. Qed.\nPrint Assumptions r.\n"
+            "Require Import Base. Theorem r : base + 1 = 2. reflexivity. Qed.\n"
         )
         (self.root / "Top.v").write_text(
-            "Require Import Left Right. Lemma top : base + base = 2. reflexivity. Qed.\n"
-            "Print Assumptions top.\n"
+            "Require Import Left Right. Theorem top : base + base = 2. reflexivity. Qed.\n"
         )
-        out1 = self.invoke("verify", "--root", ".", "-j", "2", "--slow", "2")
+        closed_flags = ("--closed", "Left.v", "--closed", "Right.v", "--closed", "Top.v")
+        out1 = self.invoke("verify", "--root", ".", "-j", "2", "--slow", "2", *closed_flags)
         self.assertIn("4 built, 0 cached", out1)
-        self.assertIn("rocq check succeeded", out1)
+        self.assertIn("rocq check succeeded (axioms: <none>)", out1)
+        self.assertIn("closed assumptions verified: 3 theorems (axioms: <none>)", out1)
         self.assertIn("verified 4 modules", out1)
-        out2 = self.invoke("verify", "--root", ".", "-j", "2")
+        out2 = self.invoke("verify", "--root", ".", "-j", "2", *closed_flags)
         self.assertIn("0 built, 4 cached", out2)
-        self.assertIn("rocq check succeeded", out2)
+        self.assertIn("rocq check succeeded (axioms: <none>)", out2)
+        self.assertIn("closed assumptions verified: 3 theorems (axioms: <none>)", out2)
         # Rebuilding with an unclosed axiom must fail verify even after check cached .vo
         (self.root / "Bad.v").write_text(
-            "Axiom ax : False. Lemma bad : False. exact ax. Qed.\nPrint Assumptions bad.\n"
+            "Axiom ax : False. Theorem bad : False. exact ax. Qed.\n"
         )
         self.invoke("check", "Bad.v")
         out_bad = self.invoke("verify", "--root", ".", "-j", "2", ok=False)
         self.assertIn("POSTULATE Bad.v", out_bad)
+        scoped_bad = self.invoke("verify", "Bad.v", "--closed", "Bad.v", ok=False)
+        self.assertIn("Bad.ax", scoped_bad)
 
     def test_static_without_rocq_and_entry_discovery(self):
         sub = self.root / "nested"
@@ -753,6 +980,34 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             self.assertEqual(args.external_maps, [("-Q", str(ext), "ExtLib")])
             self.assertEqual(args.coq_args, ["-noinit", "-indices-matter", "-w", "-notation-overridden"])
 
+            # ROCQ_PROOF_FLAGS prepends before CLI -Q/-R/--arg across all 6 modes.
+            ext2 = base / "ext2"
+            ext2.mkdir()
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_FLAGS": f"-Q {ext} ExtEnv --arg -noinit"},
+            ):
+                old_cwd = Path.cwd()
+                try:
+                    os.chdir(base)
+                    for argv in (
+                        ["outline", str(target), "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                        ["about", "nat", "--root", str(proj), "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                        ["search", "nat", "--root", str(proj), "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                        ["check", str(target), "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                        ["probe", f"{target}:end", "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                        ["verify", str(target), "-R", str(ext2), "ExtCli", "--arg", "-indices-matter"],
+                    ):
+                        with self.subTest(mode=argv[0]):
+                            parsed = proof.arguments(argv)
+                            self.assertEqual(
+                                parsed.cli_maps,
+                                [("-Q", str(ext), "ExtEnv"), ("-R", str(ext2), "ExtCli")],
+                            )
+                            self.assertEqual(parsed.cli_args, ["-noinit", "-indices-matter"])
+                finally:
+                    os.chdir(old_cwd)
+
     def test_kernel_flags_filter_unsafe_and_non_kernel_options(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
             base = Path(ws).resolve()
@@ -798,6 +1053,105 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             for cmd in calls:
                 self.assertNotIn("-indices-matter", cmd)
                 self.assertNotIn("-noinit", cmd)
+
+    def test_parse_env_flags_valid_and_rejected_cases(self):
+        self.assertEqual(proof.parse_env_flags(""), ([], []))
+        self.assertEqual(proof.parse_env_flags("   "), ([], []))
+        maps, args = proof.parse_env_flags(
+            '-Q "my dir" Demo -R ../ext ExtLib --arg -noinit --arg=-indices-matter --arg "-w -all"'
+        )
+        self.assertEqual(maps, [("-Q", "my dir", "Demo"), ("-R", "../ext", "ExtLib")])
+        self.assertEqual(args, ["-noinit", "-indices-matter", "-w -all"])
+
+        for bad in (
+            "--allow-axiom Foo.ax",
+            "--timeout 5",
+            "--rebuild",
+            "-j 2",
+            "-h",
+            "--help",
+            "--",
+            "-- --arg -noinit",
+            "Example.v",
+            "-Q src Demo extra.v",
+            "-Q only_dir",
+            "--arg",
+            "--unknown-flag",
+            '-Q "unclosed Demo',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(diagnostics.ProofError) as ctx:
+                proof.parse_env_flags(bad)
+            self.assertTrue(str(ctx.exception).startswith("invalid ROCQ_PROOF_FLAGS:"), str(ctx.exception))
+
+    def test_rocq_lsp_forwards_external_maps_and_env_flags(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            proj = base / "proj"
+            src = proj / "src"
+            ext1 = base / "ext1"
+            ext2 = base / "ext2"
+            for folder in (src, ext1, ext2):
+                folder.mkdir(parents=True)
+            (proj / "_CoqProject").write_text("-Q src Demo\n-Q ../ext1 ExtOne\n-arg -noinit\n")
+            cache = base / "cache"
+
+            with patch.dict(os.environ, {"ROCQ_PROOF_FLAGS": f"-R {ext2} ExtTwo --arg -indices-matter"}):
+                # Even before cache/vo exists, external maps from _CoqProject and ROCQ_PROOF_FLAGS are forwarded.
+                cmd_no_vo = lsp.lsp_command(proj, cache, "/coqlib")
+                self.assertEqual(
+                    cmd_no_vo,
+                    [
+                        "rocq-lsp", "--coqlib", "/coqlib",
+                        "-Q", f"{ext1},ExtOne",
+                        "-R", f"{ext2},ExtTwo",
+                    ],
+                )
+
+                # Once cache/vo/src exists, exported local vo mappings are forwarded alongside external maps.
+                vo_src = cache / "vo" / "src"
+                vo_src.mkdir(parents=True)
+                cmd_with_vo = lsp.lsp_command(proj, cache, "/coqlib")
+                self.assertEqual(
+                    cmd_with_vo,
+                    [
+                        "rocq-lsp", "--coqlib", "/coqlib",
+                        "-Q", f"{vo_src},Demo",
+                        "-Q", f"{ext1},ExtOne",
+                        "-R", f"{ext2},ExtTwo",
+                    ],
+                )
+
+                # _RocqProject defers entirely to rocq-lsp.
+                (proj / "_RocqProject").write_text("-Q src Demo\n")
+                self.assertEqual(lsp.lsp_command(proj, cache, "/coqlib"), ["rocq-lsp", "--coqlib", "/coqlib"])
+                (proj / "_RocqProject").unlink()
+
+            with patch.dict(os.environ, {"ROCQ_PROOF_FLAGS": "--allow-axiom Demo.ax"}):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    lsp.lsp_command(proj, cache, "/coqlib")
+                self.assertIn("invalid ROCQ_PROOF_FLAGS", str(ctx.exception))
+
+            # main() invokes execvp with forwarded external maps even when vo/ does not exist.
+            xdg_cache = base / "xdg_cache"
+            exec_calls = []
+            chdir_calls = []
+            with (
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg_cache), "ROCQ_PROOF_FLAGS": f"-R {ext2} ExtTwo"}),
+                patch.object(Path, "cwd", return_value=proj),
+                patch.object(subprocess, "check_output", return_value="/coqlib\n"),
+                patch.object(os, "chdir", side_effect=chdir_calls.append),
+                patch.object(os, "execvp", side_effect=lambda exe, argv: exec_calls.append((exe, argv))),
+            ):
+                lsp.main()
+            self.assertEqual(len(exec_calls), 1)
+            self.assertEqual(
+                exec_calls[0],
+                (
+                    "rocq-lsp",
+                    ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{ext1},ExtOne", "-R", f"{ext2},ExtTwo"],
+                ),
+            )
+            self.assertEqual(len(chdir_calls), 1)
 
 
 class CoqProjectExternalLibCLITest(ProofCLI):
@@ -921,6 +1275,29 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         # outline honors local -Q on CLI without _CoqProject.
         outline_out = self.invoke("outline", str(target), "-Q", str(proj / "src"), "Demo")
         self.assertIn("Demo.Sub.Mod.cli_ok", outline_out)
+
+        # ROCQ_PROOF_FLAGS feeds outline, about, search, check, probe, and verify, prepended before CLI flags.
+        self.env["ROCQ_PROOF_FLAGS"] = (
+            f"-Q {proj / 'src'} Demo -Q {ext} ExtLib --arg -noinit --arg -indices-matter"
+        )
+        self.assertIn("Demo.Sub.Mod.cli_ok", self.invoke("outline", str(target)))
+        self.assertIn("checked Sub/Mod.v", self.invoke("check", str(target), "--arg", "-w", "--arg", "-notation-overridden"))
+        self.assertIn("try 1 solved", self.invoke("probe", f"{target}:4", "--try", "exact (idpath tt)"))
+        self.assertIn("ExtLib.ExtMod.id_unit", self.invoke("about", "id_unit", "--in", f"{target}:end"))
+        self.assertIn("ExtLib.ExtMod  id_unit", self.invoke("search", "id_unit", "--in", f"{target}:end"))
+        env_verify = self.invoke("verify", str(target), "--closed", "Demo.Sub.Mod.cli_ok")
+        self.assertIn("closed assumptions verified: 1 theorem (axioms: <none>)", env_verify)
+
+        # Unauthorized options in ROCQ_PROOF_FLAGS are rejected before Rocq runs.
+        self.env["ROCQ_PROOF_FLAGS"] = "--allow-axiom Demo.Sub.Mod.fake"
+        for cmd in (
+            ("outline", str(target)),
+            ("check", str(target)),
+            ("verify", str(target)),
+        ):
+            with self.subTest(cmd=cmd):
+                err = self.invoke(*cmd, ok=False)
+                self.assertIn("invalid ROCQ_PROOF_FLAGS", err)
 
     def test_kernel_verification_rejects_impredicative_set_and_never_forwards_admit(self):
         proj = self.root / "imp"

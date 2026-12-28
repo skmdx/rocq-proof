@@ -24,7 +24,7 @@ from pathlib import Path
 from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
 from rocq_recovery import count_admitted, explain, pending_proof_name
 from rocq_source import (
-    SENTENCE_START, lemma_names, library_name, parse_trial, probe_offset,
+    lemma_names, library_name, parse_trial, probe_offset,
     selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
@@ -42,13 +42,22 @@ def project_path(path: Path) -> Path:
 
 DEFAULT_TIMEOUT = 120.0
 
-PRINT_ASSUMPTIONS_RE = re.compile(rf"{SENTENCE_START}Print\s+Assumptions\s+[\w'.]+\s*\.")
+PRINT_ASSUMPTIONS_RE = re.compile(r"\bPrint\s+Assumptions\b")
 LINE_OR_END_RE = re.compile(r"end|[1-9][0-9]*")
 ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 # Earlier stamps did not identify which object passed the assumptions audit.
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
 KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
+
+
+def _reject_print_assumptions_commands(commands: Iterable[str]) -> None:
+    for cmd in commands:
+        if PRINT_ASSUMPTIONS_RE.search(strip_comments_and_strings(cmd)):
+            raise ProofError(
+                "manual Print Assumptions in probe -e is forbidden "
+                "(use `check --closed` or `verify --closed`)"
+            )
 
 
 def _short_command(command: str, limit: int = 60) -> str:
@@ -180,25 +189,28 @@ def load_coqproject(
     return CoqProject(maps=maps, external_maps=external_maps, coq_args=coq_args)
 
 
-def stage(root: Path, tree: Path, mappings: list[tuple[str, str, str]]) -> list[Path]:
-    """Copy local sources only. Never import an old .vo from the checkout."""
+def local_sources(root: Path, mappings: list[tuple[str, str, str]]) -> list[Path]:
+    """Collect root-relative local .v sources using local loadpath and exclusion rules."""
     for _, folder, _ in mappings:
         if folder != "." and not (root / project_path(Path(folder))).is_dir():
             raise ProofError(f"missing library directory: {folder}")
-    sources = set(root.glob("*.v"))
+    sources = {p for p in root.glob("*.v") if not p.name.startswith(".")}
     for _, folder, _ in mappings:
         base = root if folder == "." else root / folder
         for candidate in base.rglob("*.v"):
             rel_parts = candidate.relative_to(root).parts
             if not any(part.startswith(".") or part == "_build" for part in rel_parts):
                 sources.add(candidate)
-    staged: list[Path] = []
-    for src in sorted(sources):
-        rel = project_path(src.relative_to(root))
+    return [project_path(src.relative_to(root)) for src in sorted(sources)]
+
+
+def stage(root: Path, tree: Path, mappings: list[tuple[str, str, str]]) -> list[Path]:
+    """Copy local sources only. Never import an old .vo from the checkout."""
+    staged = local_sources(root, mappings)
+    for rel in staged:
         dest = tree / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
-        staged.append(rel)
+        shutil.copyfile(root / rel, dest)
     return staged
 
 
@@ -270,14 +282,15 @@ class Project:
             raise ProofError("rocq is not on PATH")
         return rocq
 
-    def run(self, *args: str, allow_failure: bool = False) -> subprocess.CompletedProcess:
+    def run(self, *args: str, allow_failure: bool = False, label: str | None = None) -> subprocess.CompletedProcess:
         timeout = self.args.timeout
         try:
             result = subprocess.run([self.rocq, *args], cwd=self.tree, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=timeout)
         except subprocess.TimeoutExpired as error:
-            message = f"timeout after {timeout}s: rocq {args[0]} {args[-1]}"
+            target = args[-1] if label is None else label
+            message = f"timeout after {timeout}s: rocq {args[0]} {target}"
             raise RocqTimeout(message, error.stdout or b"") from error
         if result.returncode and not allow_failure:
             raise ProofError(result.stdout.strip() or f"rocq {args[0]} exited {result.returncode}")
@@ -411,6 +424,10 @@ class Project:
             stamp.replace(self.cache / stamp.name)
 
     def _build_one(self, src: Path, key: str, audit_assumptions: bool) -> float | None:
+        if audit_assumptions:
+            stripped = strip_comments_and_strings((self.tree / src).read_text(encoding="utf-8"))
+            if PRINT_ASSUMPTIONS_RE.search(stripped):
+                raise ProofError(f"{src}: manual Print Assumptions in source is forbidden (use --closed)")
         if self.restore(src, key, verified=audit_assumptions):
             return None
         start = time.monotonic()
@@ -420,12 +437,6 @@ class Project:
             label = "module" if audit_assumptions else "dependency"
             failure = RocqTimeout if result.timeout else ProofError
             raise failure(f"{label} {src} failed\n{result.log}")
-        if audit_assumptions:
-            stripped = strip_comments_and_strings((self.tree / src).read_text(encoding="utf-8"))
-            expected = len(PRINT_ASSUMPTIONS_RE.findall(stripped))
-            closed = result.log.splitlines().count("Closed under the global context")
-            if closed != expected:
-                raise ProofError(f"{src}: {closed} of {expected} Print Assumptions checks closed\n{result.log}")
         self._publish_cache(src, key, audited=audit_assumptions)
         return elapsed
 
@@ -552,11 +563,13 @@ class Project:
         queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom, modules)
         query = Path(f"{queries.marker}Queries.v")
         (self.tree / query).write_text(queries.commands(locate=self.args.closed), encoding="utf-8")
-        result = self.run("c", "-q", *self.compile_flags, str(query), allow_failure=True)
+        result = self.run("c", "-q", *self.compile_flags, str(query),
+                          allow_failure=True, label="assumption queries")
         _, failures = queries.parse(result.stdout, failed=bool(result.returncode))
         if failures:
             raise ProofError("assumption check failed\n" + "\n".join(failures))
-        print(f"closed assumptions verified: {len(names)} theorem{'s' if len(names) != 1 else ''}")
+        axioms = ", ".join(queries.used_axioms) or "<none>"
+        print(f"closed assumptions verified: {len(names)} theorem{'s' if len(names) != 1 else ''} (axioms: {axioms})")
 
     def verify(self, targets: list[Path], *, full: bool) -> None:
         start = time.monotonic()
@@ -585,7 +598,8 @@ class Project:
         query.write_text("\n".join(script) + "\n")
         # Bare filenames can resolve to a library source (e.g. Syntax.v).
         return self.run("repl", "-q", "-batch", *self.compile_flags, "-topfile", str(target),
-                        "-l", f"./{target}", "-l", f"./{query.name}", allow_failure=True)
+                        "-l", f"./{target}", "-l", f"./{query.name}",
+                        allow_failure=True, label=f"prefix {target}")
 
     def query(self, target: Path, lines: list[str], marker: str,
               steps: list[Trial] | None = None) -> tuple[str, list[Step]]:
@@ -596,9 +610,14 @@ class Project:
             result = self._run_repl(target, script, marker)
             raw, failed = result.stdout, bool(result.returncode)
         except RocqTimeout as error:
+            if marker_text(marker) not in error.output:
+                raise RocqTimeout(
+                    f"timeout after {self.args.timeout}s while loading prefix {target}",
+                    error.output.encode(),
+                ) from error
             if not steps or marker_text(marker + "Step") not in error.output:
                 raise
-            raw, failed, timed_out = f"{error.output}\n{error}", True, True
+            raw, failed, timed_out = f"{error.output}\ntimeout after {self.args.timeout}s", True, True
         _, sep, after = raw.partition(marker_text(marker))
         if not sep:
             raise ProofError(raw.strip() or "prefix failed")
@@ -677,6 +696,7 @@ class Project:
 
     def _probe_commands(self, target: Path, output: Report) -> None:
         commands = self.args.commands
+        _reject_print_assumptions_commands(commands)
         remaining_tactics = self.args.tactics
         succeeded: list[str] = []
         outputs: list[str] = []
@@ -701,7 +721,10 @@ class Project:
                     raw, failed = result.stdout, bool(result.returncode)
                 except RocqTimeout as error:
                     if marker_text(marker) not in error.output:
-                        raise
+                        raise RocqTimeout(
+                            f"timeout after {self.args.timeout}s while loading prefix {target}",
+                            error.output.encode(),
+                        ) from error
                     raw, failed, timed_out = error.output, True, True
 
                 _, sep, after = raw.partition(marker_text(marker))
@@ -840,11 +863,39 @@ def _normalize_arg_flags(argv: list[str]) -> list[str]:
     return out
 
 
+class _EnvFlagParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        raise ProofError(f"invalid ROCQ_PROOF_FLAGS: {message}")
+
+
+def parse_env_flags(raw: str | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Parse ROCQ_PROOF_FLAGS, accepting only -Q, -R, and --arg."""
+    if raw is None:
+        raw = os.getenv("ROCQ_PROOF_FLAGS", "")
+    if not raw:
+        return [], []
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as error:
+        raise ProofError(f"invalid ROCQ_PROOF_FLAGS: {error}") from error
+    if not tokens:
+        return [], []
+    normalized = _normalize_arg_flags(tokens)
+    if "--" in normalized:
+        raise ProofError("invalid ROCQ_PROOF_FLAGS: unrecognized arguments: --")
+    env_parser = _EnvFlagParser(prog="ROCQ_PROOF_FLAGS", add_help=False, allow_abbrev=False)
+    add_coq_options(env_parser)
+    parsed = env_parser.parse_args(normalized)
+    return parsed.cli_maps, parsed.cli_args
+
+
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="rocq-proof", description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="mode", required=True)
     outline = sub.add_parser("outline", help="list public source signatures", allow_abbrev=False)
-    outline.add_argument("files", type=Path, nargs="+", metavar="FILE.v")
+    outline.add_argument("files", type=Path, nargs="+", metavar="DIR|FILE.v")
+    outline.add_argument("--kind", dest="kinds", action="append", default=[], metavar="KIND",
+                         help="filter declarations by kind, e.g. Theorem or Definition (repeatable)")
 
     about = sub.add_parser("about", help="inspect types, arguments and notation scopes", allow_abbrev=False)
     about.add_argument("targets", nargs="+", metavar="TARGET")
@@ -879,7 +930,6 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     verify.add_argument("--export-vo", type=Path, metavar="DIR")
     verify.add_argument("--slow", type=int, nargs="?", const=5, metavar="N", help="report slowest modules (default 5)")
     verify.add_argument("-j", dest="jobs", type=int, metavar="N")
-    verify.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
     for cmd in (check, verify):
         cmd.add_argument("--closed", action="extend", nargs="+", default=[],
                          metavar="NAME" if cmd is check else "FILE.v|NAME",
@@ -890,10 +940,16 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
     for cmd in (outline, about, search, check, probe, verify):
         add_coq_options(cmd)
+    for cmd in (about, search, check, probe, verify):
+        cmd.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
     for cmd in (about, search, verify, stop):
         cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(_normalize_arg_flags(raw_argv))
+    if args.mode != "stop":
+        env_maps, env_args = parse_env_flags()
+        args.cli_maps = [*env_maps, *args.cli_maps]
+        args.cli_args = [*env_args, *args.cli_args]
     if args.mode == "outline":
         return args
     if args.mode == "probe" and args.goals:
@@ -978,6 +1034,7 @@ def normalize_paths(args: argparse.Namespace) -> None:
             raise ProofError("--static, --entry and --no-section-vars require full-project verification")
     else:
         if args.mode == "probe":
+            _reject_print_assumptions_commands(args.commands)
             filename, colon, at = args.position.partition(":")
             if colon and not at:
                 raise ProofError("expected FILE.v:LINE[:BYTE] or FILE.v:end")
@@ -1052,12 +1109,24 @@ def main() -> None:
     if args.mode == "outline":
         from rocq_source import candidates
 
+        kinds = {kind.lower() for kind in args.kinds}
         for file in args.files:
-            root = discover_root(file.resolve().parent, args.cli_maps)
-            src = source_path(file, root)
-            cfg = load_coqproject(root, args.cli_maps, args.cli_args)
-            for item in candidates(root, [src], cfg.maps, public=True):
-                print(f"{src}:{item['line']}  {item['name']}  {item['statement']}")
+            if file.is_dir():
+                directory = file.resolve()
+                root = discover_root(directory, args.cli_maps)
+                cfg = load_coqproject(root, args.cli_maps, args.cli_args)
+                rel_dir = directory.relative_to(root)
+                sources = [src for src in local_sources(root, cfg.maps) if src.is_relative_to(rel_dir)]
+                if not sources:
+                    raise ProofError(f"no .v sources found in {file}")
+            else:
+                root = discover_root(file.resolve().parent, args.cli_maps)
+                sources = [source_path(file, root)]
+                cfg = load_coqproject(root, args.cli_maps, args.cli_args)
+            for item in candidates(root, sources, cfg.maps, public=True):
+                if kinds and item["kind"].lower() not in kinds:
+                    continue
+                print(f"{item['file']}:{item['line']}  {item['name']}  {item['statement']}")
         return
     if args.mode == "stop" or use_lsp(args):
         import rocq_session
