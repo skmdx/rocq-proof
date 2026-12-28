@@ -845,7 +845,6 @@ class Project:
                 raise ProofError("assumption check failed")
             if self.args.closed:
                 output.closed = self.args.closed
-                output.closed_axioms = list(used_axioms)
             output.closed_summary = _closure_summary(len(all_names), used_axioms, all_declarations=True)
         if not (self.args.closed or closed_all):
             output.admitted = count_admitted(data)

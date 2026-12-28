@@ -784,6 +784,7 @@ class DiagnosticHelperTests(unittest.TestCase):
             "Definition helper := 1.\n"
             "Section S. Lemma in_section : True. exact I. Qed. End S.\n"
             "Module Type Sig. Proposition in_sig : True. exact I. Qed. End Sig.\n"
+            "Module Fun (X : Sig). Lemma in_functor : True. exact I. Qed. End Fun.\n"
             "(* Lemma commented : True. exact I. Qed. *)\n"
             "Lemma l1 : True. exact I. Qed.\n"
             "Time Proposition p1 : True. exact I. Qed.\n"
@@ -798,7 +799,7 @@ class DiagnosticHelperTests(unittest.TestCase):
         self.assertEqual(source.theorem_names(text, "Demo.Mod"), ["Demo.Mod.thm", "Demo.Mod.cor"])
         self.assertEqual(
             source.lemma_names(text, "Demo.Mod"),
-            ["Demo.Mod.l1", "Demo.Mod.p1", "Demo.Mod.Inner.f1", "Demo.Mod.Inner.r1"],
+            ["Demo.Mod.in_section", "Demo.Mod.l1", "Demo.Mod.p1", "Demo.Mod.Inner.f1", "Demo.Mod.Inner.r1"],
         )
 
     def test_concise_error_strips_colon_and_trailing_environment(self):

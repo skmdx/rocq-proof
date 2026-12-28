@@ -831,6 +831,7 @@ class RocqProofTest(ProofCLI):
         lib.mkdir()
         (lib / "Base.v").write_text(
             "Module Type Sig. Theorem spec : True. exact I. Qed. End Sig.\n"
+            "Module Fun (X : Sig). Theorem fun_ok : True. exact I. Qed. End Fun.\n"
             "Module Inner. Section S. Local Theorem local_ok : True. exact I. Qed. End S.\n"
             "Module N. (* Theorem fake : False. *) #[local] Theorem ok : True. exact I. Qed. End N.\n"
             "End Inner. Module Alias := Inner.\n"
@@ -842,7 +843,7 @@ class RocqProofTest(ProofCLI):
         )
         out = self.invoke("verify", "theories/Main.v", "--closed", "theories/Base.v",
                           "--closed", "theories/Main.v", "--closed", "Slice.Base.Inner.N.ok")
-        self.assertIn("closed assumptions verified: 3", out)
+        self.assertIn("closed assumptions verified: 4", out)
 
     def test_import_order_cannot_hide_a_dependency(self):
         self.file.write_text("Axiom ax : True. Theorem same : True. exact ax. Qed.\n")
@@ -988,10 +989,12 @@ class RocqProofTest(ProofCLI):
         lib = self.root / "src"
         lib.mkdir()
 
-        # Top-level Lemma/Proposition/Fact/Remark (including nested Module) produce a concise hint.
+        # Top-level Lemma/Proposition/Fact/Remark (including Section and nested Module) produce a concise hint.
         hints_file = lib / "Hints.v"
         hints_file.write_text(
-            "Section S. Lemma hidden_in_section : True. exact I. Qed. End S.\n"
+            "Module Type Sig. Lemma hidden_in_sig : True. exact I. Qed. End Sig.\n"
+            "Module Fun (X : Sig). Lemma hidden_in_fun : True. exact I. Qed. End Fun.\n"
+            "Section S. Lemma in_section : True. exact I. Qed. End S.\n"
             "Lemma l1 : True. exact I. Qed.\n"
             "Proposition p1 : True. exact I. Qed.\n"
             "Fact f1 : True. exact I. Qed.\n"
@@ -999,10 +1002,11 @@ class RocqProofTest(ProofCLI):
         )
         out = self.invoke("verify", "src/Hints.v", "--closed", "src/Hints.v", ok=False)
         self.assertIn("--closed src/Hints.v: no top-level Theorem or Corollary declarations", out)
-        for part in ("hint:", "Demo.Hints.l1", "Demo.Hints.p1", "Demo.Hints.f1", "Demo.Hints.Sub.r1",
-                     "Theorem/Corollary", "--closed"):
+        for part in ("hint:", "Demo.Hints.in_section", "Demo.Hints.l1", "Demo.Hints.p1",
+                     "Demo.Hints.f1", "Demo.Hints.Sub.r1", "Theorem/Corollary", "--closed"):
             self.assertIn(part, out)
-        self.assertNotIn("hidden_in_section", out)
+        self.assertNotIn("hidden_in_sig", out)
+        self.assertNotIn("hidden_in_fun", out)
         # Explicit name still succeeds.
         self.assertIn(
             "closed assumptions verified: 1 theorem",
@@ -1024,7 +1028,8 @@ class RocqProofTest(ProofCLI):
         defs_file = lib / "DefsOnly.v"
         defs_file.write_text(
             "Definition answer := 42.\n"
-            "Section S. Lemma local_only : True. exact I. Qed. End S.\n"
+            "Module Type Sig. Lemma in_sig : True. exact I. Qed. End Sig.\n"
+            "Module Fun (X : Sig). Lemma in_fun : True. exact I. Qed. End Fun.\n"
         )
         defs_out = self.invoke("verify", "src/DefsOnly.v", "--closed", "src/DefsOnly.v", ok=False)
         self.assertIn("--closed src/DefsOnly.v: no top-level Theorem or Corollary declarations", defs_out)
@@ -1750,6 +1755,13 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         used_out = self.invoke("check", str(main), "--closed", "pure", "uses_one", *allow)
         self.assertIn("rocq check succeeded (axioms: Demo.Base.unused_ax, Demo.Base.used_ax)", used_out)
         self.assertIn("closed: pure, uses_one (axioms: Demo.Base.used_ax)", used_out)
+
+        # Combining --closed-all with --closed omits per-subset axioms on 'closed:' rather than attributing all-decl axioms.
+        combo_out = self.invoke("check", str(main), "--closed-all", "--closed", "Demo.Main.pure", *allow)
+        self.assertIn("rocq check succeeded (axioms: Demo.Base.unused_ax, Demo.Base.used_ax)", combo_out)
+        self.assertIn("closed: Demo.Main.pure\n", combo_out)
+        self.assertNotIn("closed: Demo.Main.pure (axioms:", combo_out)
+        self.assertIn("closed assumptions verified: 2 declarations (axioms: Demo.Base.used_ax)", combo_out)
 
         # Clean file prints <none> for both rocq check and closed / --closed-all.
         self.file.write_text("Theorem clean : True. exact I. Qed.\n")
