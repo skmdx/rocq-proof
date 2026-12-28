@@ -5,7 +5,7 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 
 # Rocq の証明と検証
 
-[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーとキャッシュはすべて `$SCRATCH_DIR` / `$TMPDIR`（`tempfile.gettempdir()`）配下のみに作り、チェックアウトや `/tmp` は汚さない。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R` を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。対象パスを渡さない `about`・`search`・`verify`・`stop` では `--root DIR` でルートを指定できる。
+[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーとキャッシュはすべて `$SCRATCH_DIR` / `$TMPDIR`（`tempfile.gettempdir()`）配下のみに作り、チェックアウトや `/tmp` は汚さない。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R`・`-arg`（`-noinit`・`-indices-matter` 等）を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。`outline`・`about`・`search`・`check`・`probe`・`verify` では `-Q DIR LOGICAL`・`-R DIR LOGICAL`・`--arg FLAG` を追加指定できる（プロジェクト外のビルド済みライブラリはコピーせず読み取り専用参照し、外部 `.vo` 更新でキャッシュと `rocq-lsp` セッションを自動更新する）。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。対象パスを渡さない `about`・`search`・`verify`・`stop` では `--root DIR` でルートを指定できる。
 
 ## 証明に使うものを探す
 
@@ -14,11 +14,11 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 | 証明本体を省いて公開宣言を一覧する | `rocq-proof outline Syntax.v Typing.v` |
 | 名前・型から補題を探す | `rocq-proof search add_succ`、`rocq-proof search '(_ && _ = _)'`、`rocq-proof search -q add_succ -q divide_dec` |
 | 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod` |
-| 使用位置で見える名前を確認する | `rocq-proof about H lemma1 --in File.v:42` |
+| 使用位置で見える名前や宇宙制約を確認する | `rocq-proof about H lemma1 --in File.v:42`、`rocq-proof about --universes lemma1 --in File.v:end` |
 
-`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞り、`--in File.v:42` や `--in File.v:end` で指定位置までの未コンパイル文脈（import 済みライブラリを含む）で検索できる。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し（`--in File.v:LINE` との併用にも対応）、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
+`search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する（`-noinit` 指定時は Stdlib を自動ロードせず、プロジェクト宣言の検索か `--in MODULE` / `--in File.v:LINE` を使う）。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞り、`--in File.v:42` や `--in File.v:end` で指定位置までの未コンパイル文脈（そのファイルが import 済みの範囲のみ）で検索できる。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し（`--in File.v:LINE` との併用にも対応）、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
 
-`about --in` は指定行の直前までを読み、行を省くと末尾まで読む。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
+`about --in` は `:LINE` で指定行の直前まで、`:end` または行省略で末尾まで読む。`--universes` を付けると `Set Printing Universes.` 有効で宇宙レベルと制約も表示する。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
 
 ## 失敗を調べ、候補を比較する
 
@@ -31,7 +31,7 @@ rocq-proof probe File.v:42:2 --try 'rewrite H' --try 'now rewrite <- H'
 rocq-proof probe File.v:42 -e 'Check @eq_trans.' -e 'Show.'
 ```
 
-`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる（未閉じコメント・文字列の途中で切る位置はエラーとする）。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクに対応。列指定なしの `:LINE --try` は先頭の証明 bullet `-`/`+`/`*`/`{` を自動で超えて試行する）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
+`probe` は位置省略で最初の失敗地点、`:LINE` で行頭、`:end` で末尾を調べる（未閉じコメント・文字列の途中で切る位置はエラーとする）。2 番目以降のサブゴールの仮定まで確認したいときは `--goal N`（複数指定可）を使うと `rocq-lsp` セッションのまま高速に取得できる。`-e` は終止符を含む Vernacular を順に実行し、途中でエラーが起きても成功済みコマンドの状態と出力を保ったまま残りを継続し、失敗した `-e` のみエラー報告して非ゼロ終了する。`--try` は同じ先頭ゴールに独立に適用し（単一タクティクだけでなく `t1. t2.` のドット区切り連続タクティクに対応。列指定なしの `:LINE --try` は先頭の証明 bullet `-`/`+`/`*`/`{` を自動で超えて試行する）、`solved`・`progress`（残りのゴール付き）・`unchanged`・`failed`・`timeout` を返す。採用した手をソースに反映し、`Qed.` まで再検査する。反例を報告するときは前提の成立と結論の否定を示す。
 
 Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプロジェクトごとの常駐プロセスを自動利用する。無操作で 30 分後に終了する。すぐに止めるには `rocq-proof stop`。タイムアウト時は直前に完了した文と停止した文を表示する。候補の比較や追加の検査は自動でバッチ実行する。`check File.v --slow` は各段階の時間と遅い文を最大 5 件表示する。
 
