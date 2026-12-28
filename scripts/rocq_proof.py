@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rocq_assumptions import AssumptionQueries, parse_kernel_context, require_safe_context
@@ -47,6 +48,7 @@ ERROR_RE = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 # Earlier stamps did not identify which object passed the assumptions audit.
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
+KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
 
 
 def _short_command(command: str, limit: int = 60) -> str:
@@ -68,31 +70,114 @@ def default_jobs() -> int:
     return min(8, nproc or 1)
 
 
-def discover_root(anchor: Path) -> Path:
+@dataclass(frozen=True)
+class CoqProject:
+    maps: list[tuple[str, str, str]] = field(default_factory=list)
+    external_maps: list[tuple[str, str, str]] = field(default_factory=list)
+    coq_args: list[str] = field(default_factory=list)
+
+    def __iter__(self):
+        return iter(self.maps)
+
+
+def _split_coq_arg(raw: str, source: str) -> list[str]:
+    try:
+        return shlex.split(raw)
+    except ValueError as error:
+        raise ProofError(f"invalid {source} argument {raw!r}: {error}") from error
+
+
+def classify_loadpaths(
+    root: Path,
+    entries: Iterable[tuple[str, str, str, Path]],
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Classify (flag, folder, logical, base) entries into local and external maps."""
+    resolved_root = root.resolve()
+    maps: list[tuple[str, str, str]] = []
+    external_maps: list[tuple[str, str, str]] = []
+    seen_local: set[tuple[str, str, str]] = set()
+    seen_external: set[tuple[str, str, str]] = set()
+    for flag, folder, logical, base in entries:
+        raw = Path(folder)
+        resolved = (raw if raw.is_absolute() else base / raw).resolve()
+        if not resolved.is_dir():
+            raise ProofError(f"missing library directory: {folder}")
+        if resolved.is_relative_to(resolved_root):
+            rel = resolved.relative_to(resolved_root)
+            rel_str = "." if rel == Path(".") else str(project_path(rel))
+            entry = (flag, rel_str, logical)
+            if entry not in seen_local:
+                seen_local.add(entry)
+                maps.append(entry)
+        else:
+            entry = (flag, str(resolved), logical)
+            if entry not in seen_external:
+                seen_external.add(entry)
+                external_maps.append(entry)
+    return maps, external_maps
+
+
+def discover_root(
+    anchor: Path,
+    cli_maps: Iterable[tuple[str, str, str]] = (),
+    cli_base: Path | None = None,
+) -> Path:
     for directory in (anchor, *anchor.parents):
         if (directory / "_CoqProject").is_file():
             return directory
+    if cli_maps:
+        base = (cli_base or Path.cwd()).resolve()
+        ancestors = []
+        for _, folder, _ in cli_maps:
+            raw = Path(folder)
+            resolved = (raw if raw.is_absolute() else base / raw).resolve()
+            if resolved.is_dir() and anchor.is_relative_to(resolved):
+                ancestors.append(resolved)
+        if ancestors:
+            return min(ancestors, key=lambda p: len(p.parts))
     return anchor
 
 
-def load_coqproject(root: Path) -> list[tuple[str, str, str]]:
-    cfg = root / "_CoqProject"
-    if not cfg.is_file():
-        return []
-    tokens: list[str] = []
-    for raw in cfg.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            tokens.extend(shlex.split(line))
-    maps: list[tuple[str, str, str]] = []
-    i = 0
-    while i < len(tokens):
-        if tokens[i] in ("-Q", "-R") and i + 2 < len(tokens):
-            maps.append((tokens[i], tokens[i + 1], tokens[i + 2]))
-            i += 3
-        else:
-            i += 1
-    return maps
+def load_coqproject(
+    root: Path,
+    cli_maps: Iterable[tuple[str, str, str]] = (),
+    cli_args: Iterable[str] = (),
+    *,
+    cli_base: Path | None = None,
+) -> CoqProject:
+    resolved_root = root.resolve()
+    raw_entries: list[tuple[str, str, str, Path]] = []
+    coq_args: list[str] = []
+    cfg = resolved_root / "_CoqProject"
+    if cfg.is_file():
+        tokens: list[str] = []
+        for raw in cfg.read_text(encoding="utf-8").splitlines():
+            try:
+                tokens.extend(shlex.split(raw, comments=True))
+            except ValueError as error:
+                raise ProofError(f"invalid _CoqProject syntax: {error}") from error
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("-Q", "-R"):
+                if i + 2 >= len(tokens):
+                    raise ProofError(f"incomplete {tok} entry in _CoqProject")
+                raw_entries.append((tok, tokens[i + 1], tokens[i + 2], resolved_root))
+                i += 3
+            elif tok == "-arg":
+                if i + 1 >= len(tokens):
+                    raise ProofError("incomplete -arg entry in _CoqProject")
+                coq_args.extend(_split_coq_arg(tokens[i + 1], "_CoqProject -arg"))
+                i += 2
+            else:
+                i += 1
+    base = (cli_base or Path.cwd()).resolve()
+    for flag, folder, logical in cli_maps:
+        raw_entries.append((flag, folder, logical, base))
+    for raw in cli_args:
+        coq_args.extend(_split_coq_arg(raw, "--arg"))
+    maps, external_maps = classify_loadpaths(resolved_root, raw_entries)
+    return CoqProject(maps=maps, external_maps=external_maps, coq_args=coq_args)
 
 
 def stage(root: Path, tree: Path, mappings: list[tuple[str, str, str]]) -> list[Path]:
@@ -139,10 +224,44 @@ def new_marker() -> str:
 class Project:
     def __init__(self, tree: Path, cache: Path, args: argparse.Namespace):
         self.tree, self.cache, self.args = tree, cache, args
-        self.flags = [item for mapping in args.maps for item in mapping]
+        self.external_maps: list[tuple[str, str, str]] = [
+            (flag, folder, logical) for flag, folder, logical in getattr(args, "external_maps", ())
+        ]
+        self.coq_args: list[str] = list(getattr(args, "coq_args", ()))
+        self._external_dirs = tuple(Path(folder).resolve() for _, folder, _ in self.external_maps)
+        self.local_flags = [item for mapping in args.maps for item in mapping]
+        self.loadpath_flags = [item for mapping in (*args.maps, *self.external_maps) for item in mapping]
+        self.compile_flags = [*self.loadpath_flags, *self.coq_args]
+        self.kernel_flags = [
+            *self.loadpath_flags,
+            *dict.fromkeys(arg for arg in self.coq_args if arg in KERNEL_COQ_ARGS),
+        ]
+        self.external_deps: dict[Path, list[Path]] = {}
+        self._external_digests: dict[Path, bytes] = {}
         self.built = self.reused = 0
         self.target_key: str | None = None
         self.target_reused = False
+
+    def _is_external_path(self, path: Path) -> bool:
+        if not self._external_dirs or not path.is_absolute():
+            return False
+        resolved = path.resolve()
+        return any(resolved.is_relative_to(folder) for folder in self._external_dirs)
+
+    def _external_digest(self, ext_vo: Path) -> bytes:
+        digest = self._external_digests.get(ext_vo)
+        if digest is None:
+            if not ext_vo.is_file():
+                raise ProofError(f"missing external compiled object: {ext_vo}")
+            digest = object_digest(ext_vo)
+            self._external_digests[ext_vo] = digest
+        return digest
+
+    def external_digests(self, src: Path) -> tuple[tuple[str, bytes], ...]:
+        return tuple(
+            (str(ext_vo), self._external_digest(ext_vo))
+            for ext_vo in sorted(set(self.external_deps.get(src, ())))
+        )
 
     @functools.cached_property
     def rocq(self) -> str:
@@ -166,9 +285,16 @@ class Project:
 
     def dependencies(self, targets: list[Path]) -> dict[Path, list[Path]]:
         # Restrict warnings and the parsed Make rules to the targets' closure.
+        # Pass local load paths only to `dep -sort`: external .vo-only libraries
+        # trigger a Rocq dep -sort Sys_error anomaly when .v sources are absent,
+        # and external libraries cannot depend on local project sources.
         target_args = [str(t) for t in targets]
-        order = self.run("dep", "-sort", *self.flags, *target_args).stdout.split()
-        paths = [project_path(Path(item)) for item in order]
+        order = self.run("dep", "-sort", *self.local_flags, *target_args).stdout.split()
+        paths = [
+            project_path(Path(item))
+            for item in order
+            if not self._is_external_path(Path(item))
+        ]
         if not paths or any(t not in paths for t in targets) or any(p.suffix != ".v" for p in paths):
             raise ProofError("unexpected rocq dep -sort output: " + " ".join(order))
         graph = self.dependency_rules(paths)
@@ -179,7 +305,7 @@ class Project:
     def dependency_rules(self, sources: list[Path], *, discovery: bool = False) -> dict[Path, list[Path]]:
         # Let the compiler report unresolved imports per branch during verify.
         # A global dep error would prevent even independent builds from running.
-        rules = self.run("dep", "-w", "-module-not-found", *self.flags, *map(str, sources)).stdout
+        rules = self.run("dep", "-w", "-module-not-found", *self.loadpath_flags, *map(str, sources)).stdout
         graph = {}
         for line in rules.splitlines():
             left, _, right = line.partition(": ")
@@ -191,7 +317,17 @@ class Project:
             inputs = [Path(word) for word in right.split()]
             if not discovery and any(f.suffix == ".v" and f != src for f in inputs):
                 raise ProofError(f"Load dependencies are unsupported: {src}")
-            graph[src] = [p.with_suffix(".v") for p in inputs if p.suffix == ".vo"]
+            local_deps: list[Path] = []
+            ext_deps: list[Path] = []
+            for p in inputs:
+                if p.suffix != ".vo":
+                    continue
+                if self._is_external_path(p):
+                    ext_deps.append(p.resolve())
+                else:
+                    local_deps.append(p.with_suffix(".v"))
+            graph[src] = local_deps
+            self.external_deps[src] = ext_deps
         return graph
 
     def dependents(self, staged: list[Path]) -> list[Path]:
@@ -214,7 +350,7 @@ class Project:
 
     def compile(self, path: Path) -> Compilation:
         try:
-            result = self.run("compile", "-q", *self.flags, "-time", str(path), allow_failure=True)
+            result = self.run("compile", "-q", *self.compile_flags, "-time", str(path), allow_failure=True)
         except RocqTimeout as error:
             log, spans = trace(error.output)
             if spans:
@@ -235,13 +371,13 @@ class Project:
         raise ProofError("rocq c -config did not report COQLIB")
 
     def cache_keys(self, graph: dict[Path, list[Path]]) -> dict[Path, str]:
-        settings = (self.rocq, self._version, self.flags, os.getenv("ROCQPATH"), os.getenv("COQPATH"))
+        settings = (self.rocq, self._version, self.compile_flags, os.getenv("ROCQPATH"), os.getenv("COQPATH"))
         keys: dict[Path, str] = {}
         for src, deps in graph.items():
             unknown = [dep for dep in deps if dep not in keys]
             if unknown:
                 raise ProofError(f"unresolved local dependencies of {src}: {unknown}")
-            inputs = (settings, str(src), [keys[dep] for dep in deps])
+            inputs = (settings, str(src), [keys[dep] for dep in deps], self.external_digests(src))
             keys[src] = hashlib.sha256(repr(inputs).encode() + (self.tree / src).read_bytes()).hexdigest()
         return keys
 
@@ -362,6 +498,7 @@ class Project:
         graph = self.dependencies([target])
         reuse = self.args.mode == "check" and not self.args.closed and not self.args.slow
         if len(graph) == 1 and not reuse:
+            self.external_digests(target)
             return
         keys = self.cache_keys(graph)
         self.target_key = keys[target] if reuse else None
@@ -380,7 +517,7 @@ class Project:
 
     def check_kernel(self, sources: Iterable[Path], output: Report | None = None) -> None:
         vos = [str(p.with_suffix(".vo")) for p in sources]
-        result = self.run("check", "-silent", "-o", *self.flags, *vos)
+        result = self.run("check", "-silent", "-o", *self.kernel_flags, *vos)
         context = parse_kernel_context(result.stdout)
         require_safe_context(context, self.args.allow_axiom)
         if output is not None:
@@ -415,7 +552,7 @@ class Project:
         queries = AssumptionQueries(new_marker(), names, self.args.allow_axiom, modules)
         query = Path(f"{queries.marker}Queries.v")
         (self.tree / query).write_text(queries.commands(locate=self.args.closed), encoding="utf-8")
-        result = self.run("c", "-q", *self.flags, str(query), allow_failure=True)
+        result = self.run("c", "-q", *self.compile_flags, str(query), allow_failure=True)
         _, failures = queries.parse(result.stdout, failed=bool(result.returncode))
         if failures:
             raise ProofError("assumption check failed\n" + "\n".join(failures))
@@ -447,7 +584,7 @@ class Project:
         query = self.tree / f"{marker}.v"
         query.write_text("\n".join(script) + "\n")
         # Bare filenames can resolve to a library source (e.g. Syntax.v).
-        return self.run("repl", "-q", "-batch", *self.flags, "-topfile", str(target),
+        return self.run("repl", "-q", "-batch", *self.compile_flags, "-topfile", str(target),
                         "-l", f"./{target}", "-l", f"./{query.name}", allow_failure=True)
 
     def query(self, target: Path, lines: list[str], marker: str,
@@ -666,7 +803,44 @@ class Project:
                 break
 
 
-def arguments() -> argparse.Namespace:
+class _LoadPathAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        assert option_string is not None and isinstance(values, list) and len(values) == 2
+        items = list(getattr(namespace, self.dest, None) or [])
+        items.append((option_string, values[0], values[1]))
+        setattr(namespace, self.dest, items)
+
+
+def add_coq_options(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("-Q", dest="cli_maps", action=_LoadPathAction, nargs=2, default=[],
+                     metavar=("DIR", "LOGICAL"),
+                     help="map physical DIR to logical path LOGICAL (repeatable)")
+    cmd.add_argument("-R", dest="cli_maps", action=_LoadPathAction, nargs=2, default=[],
+                     metavar=("DIR", "LOGICAL"),
+                     help="recursively map physical DIR to logical path LOGICAL (repeatable)")
+    cmd.add_argument("--arg", dest="cli_args", action="append", default=[], metavar="FLAG",
+                     help="pass an extra compiler flag to Rocq (repeatable)")
+
+
+def _normalize_arg_flags(argv: list[str]) -> list[str]:
+    """Rewrite `--arg FLAG` to `--arg=FLAG` so dash-prefixed flags are accepted."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            out.extend(argv[i:])
+            break
+        if tok == "--arg" and i + 1 < len(argv):
+            out.append(f"--arg={argv[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
+def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="rocq-proof", description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="mode", required=True)
     outline = sub.add_parser("outline", help="list public source signatures", allow_abbrev=False)
@@ -714,9 +888,12 @@ def arguments() -> argparse.Namespace:
                          help="allow these fully qualified axioms")
         cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
+    for cmd in (outline, about, search, check, probe, verify):
+        add_coq_options(cmd)
     for cmd in (about, search, verify, stop):
         cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
-    args = parser.parse_args()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_normalize_arg_flags(raw_argv))
     if args.mode == "outline":
         return args
     if args.mode == "probe" and args.goals:
@@ -764,8 +941,12 @@ def arguments() -> argparse.Namespace:
     return args
 
 
-def project_root(override: Path | None, anchor: Path | None = None) -> Path:
-    root = override.resolve() if override else discover_root((anchor or Path.cwd()).resolve())
+def project_root(
+    override: Path | None,
+    anchor: Path | None = None,
+    cli_maps: Iterable[tuple[str, str, str]] = (),
+) -> Path:
+    root = override.resolve() if override else discover_root((anchor or Path.cwd()).resolve(), cli_maps)
     if not root.is_dir():
         raise ProofError(f"missing project directory: {root}")
     return root
@@ -780,6 +961,8 @@ def source_path(file: Path, root: Path) -> Path:
 
 def normalize_paths(args: argparse.Namespace) -> None:
     override = getattr(args, "root", None)
+    cli_maps = getattr(args, "cli_maps", ())
+    cli_args = getattr(args, "cli_args", ())
     args.at = None
     if args.mode == "verify":
         directory = None
@@ -787,7 +970,7 @@ def normalize_paths(args: argparse.Namespace) -> None:
             directory = args.files.pop()
         paths = args.files + args.dependents + args.entry + args.closed_files
         anchor = directory or (paths[0].resolve().parent if paths else None)
-        args.root = project_root(override, anchor)
+        args.root = project_root(override, anchor, cli_maps)
         base = args.root if override else directory or Path.cwd()
         for group in (args.files, args.dependents, args.entry, args.closed_files):
             group[:] = [source_path(base / f, args.root) for f in group]
@@ -820,10 +1003,13 @@ def normalize_paths(args: argparse.Namespace) -> None:
                 else:
                     qualified_names([args.context], "module")
                     args.module = args.context
-        args.root = project_root(override, args.file.resolve().parent if args.file else None)
+        args.root = project_root(override, args.file.resolve().parent if args.file else None, cli_maps)
         if args.file:
             args.file = source_path(args.root / args.file if override else args.file, args.root)
-    args.maps = load_coqproject(args.root)
+    config = load_coqproject(args.root, cli_maps, cli_args)
+    args.maps = config.maps
+    args.external_maps = config.external_maps
+    args.coq_args = config.coq_args
 
 
 def use_lsp(args: argparse.Namespace) -> bool:
@@ -867,9 +1053,10 @@ def main() -> None:
         from rocq_source import candidates
 
         for file in args.files:
-            root = discover_root(file.resolve().parent)
+            root = discover_root(file.resolve().parent, args.cli_maps)
             src = source_path(file, root)
-            for item in candidates(root, [src], load_coqproject(root), public=True):
+            cfg = load_coqproject(root, args.cli_maps, args.cli_args)
+            for item in candidates(root, [src], cfg.maps, public=True):
                 print(f"{src}:{item['line']}  {item['name']}  {item['statement']}")
         return
     if args.mode == "stop" or use_lsp(args):

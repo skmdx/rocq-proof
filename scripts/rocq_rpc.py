@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import subprocess
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -53,8 +54,21 @@ def deadline(seconds: float | None):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _format_coqproject_arg(arg: str) -> str:
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+    return f'-arg "{escaped}"'
+
+
 @contextmanager
-def open_document(tree: Path, target: Path, maps: list, coqlib: str, timeout: float | None):
+def open_document(
+    tree: Path,
+    target: Path,
+    maps: Sequence[tuple[str, str, str]],
+    coqlib: str,
+    timeout: float | None,
+    external_maps: Sequence[tuple[str, str, str]] = (),
+    coq_args: Sequence[str] = (),
+):
     command = ["rocq-lsp", "--coqlib", coqlib]
     # rocq compile implicitly searches cwd for unqualified imports.
     if not any(Path(folder) == Path(".") for _, folder, _ in maps):
@@ -65,8 +79,11 @@ def open_document(tree: Path, target: Path, maps: list, coqlib: str, timeout: fl
         for obj in tree.glob("*.vo"):
             (top / obj.name).symlink_to(obj)
         command.extend(["-Q", f"{top.name},"])
-    for flag, folder, logical in maps:
+    for flag, folder, logical in (*maps, *external_maps):
         command.extend([flag, f"{folder},{logical}"])
+    if coq_args:
+        lines = [_format_coqproject_arg(arg) for arg in coq_args]
+        (tree / "_CoqProject").write_text("\n".join(lines) + "\n", encoding="utf-8")
     with (tree / "server.log").open("w+b") as log, subprocess.Popen(
         command, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log
     ) as server:

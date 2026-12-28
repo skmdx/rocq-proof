@@ -20,7 +20,8 @@ NAME = re.compile(rf"{IDENTIFIER}(?:\.{IDENTIFIER})*")
 ERROR = re.compile(r"^Error:.*", re.MULTILINE | re.DOTALL)
 GLOB_DECL = re.compile(r"^(mod|def|prf|ind|constr|scheme) \d+:\d+ <> ([\w']+)$", re.MULTILINE)
 SOFT_SEARCH_ERROR = re.compile(
-    r"not found in the current environment|[Uu]nknown module|No module|Module/Section .* not found"
+    r"not found in the current environment|[Uu]nknown module|No module|"
+    r"Module/Section .* not found|Cannot find a physical path"
 )
 
 
@@ -74,8 +75,16 @@ def search_command(queries: list[str], module: str | None) -> tuple[bool, list[s
     return semantic, checks, "Search " + " ".join(items) + "."
 
 
-def prelude(job: "Project", *, inspect: bool = False) -> Path:
+def _has_noinit(job: "Project") -> bool:
+    return "-noinit" in getattr(job, "coq_args", getattr(job.args, "coq_args", ()))
+
+
+def prelude(job: "Project", *, inspect: bool = False, module: str | None = None) -> Path:
     lines = ['Set Warnings "-all".', "Set Printing Width 100000."]
+    if _has_noinit(job):
+        if module:
+            lines.append(f"Require {module}.")
+        return environment(job, lines)
     if (job.coqlib / "user-contrib/Stdlib/All/All.vo").is_file():
         lines.append("From Stdlib.All Require All.")
     if inspect:
@@ -238,7 +247,10 @@ def containing_library(name: str, libraries: set[str]) -> str:
 
 def parse_libraries(response: str) -> set[str]:
     header, _, paths = response.partition("\n")
-    if header.strip() != "Loaded library files:" or not paths:
+    stripped = header.strip()
+    if stripped == "Loaded library files: none" and not paths.strip():
+        return set()
+    if stripped != "Loaded library files:":
         raise ProofError("missing loaded library list")
     return set(paths.split())
 
@@ -270,7 +282,7 @@ def semantic_search(job: "Project", entries: list[SearchQuery]) -> None:
     args = job.args
     prefix = bool(args.file and args.at)
     track_libs = not args.file or prefix
-    target = args.file or prelude(job)
+    target = args.file or prelude(job, module=args.module)
     libraries: set[str] | None = None
 
     def execute(batch: list[SearchQuery]) -> None:
@@ -354,6 +366,8 @@ def search(job: "Project", staged: list[Path]) -> None:
             pending = [e for e in entries if e.semantic]
             if pending and not compiled(job, args.file):
                 pending = []
+        elif _has_noinit(job) and not args.module:
+            pending = []
         else:
             pending = [e for e in entries if e.semantic or not e.names or args.module]
     semantic_search(job, pending)

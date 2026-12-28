@@ -450,3 +450,86 @@ class SessionTest(ProofCLI):
         stray_extra = stray_qed.split("additional errors:", 1)[1]
         self.assertIn('The term "0" has type "nat" while it is expected to have type "bool".', stray_extra)
         self.assertNotIn("No proof-editing in progress", stray_extra)
+
+    def test_lsp_coqproject_noinit_external_lib_and_restart_on_config_change(self):
+        import subprocess
+
+        def build_ext(ext_dir, logical: str, unit_name: str, val_name: str, extra: str = "") -> None:
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            (ext_dir / "ExtBase.v").write_text(
+                'Declare ML Module "rocq-runtime.plugins.ltac".\n'
+                'Global Set Default Proof Mode "Classic".\n'
+                f"Inductive {unit_name} : Type := {val_name} : {unit_name}.\n"
+                "Inductive paths {A : Type} (a : A) : forall _ : A, Type := idpath : paths a a.\n"
+            )
+            (ext_dir / "ExtMod.v").write_text(
+                f"From {logical} Require Export ExtBase.\n"
+                f"Definition id_val (x : {unit_name}) : {unit_name} := x.\n"
+                + extra
+            )
+            for name in ("ExtBase.v", "ExtMod.v"):
+                subprocess.run(
+                    ["rocq", "compile", "-q", "-Q", str(ext_dir), logical,
+                     "-noinit", "-indices-matter", str(ext_dir / name)],
+                    check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+
+        ext1 = self.root / "ext1"
+        ext2 = self.root / "ext2"
+        build_ext(ext1, "ExtLib1", "Unit1", "tt1")
+        build_ext(ext2, "ExtLib2", "Unit2", "tt2")
+
+        proj = self.root / "proj"
+        proj.mkdir()
+        self.addCleanup(self.invoke, "stop", "--root", str(proj))
+        coqproject = proj / "_CoqProject"
+        coqproject.write_text(
+            "-Q ../ext1 ExtLib1\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+            '-arg "-w -notation-overridden"\n'
+        )
+        main = proj / "Main.v"
+        main.write_text(
+            "From ExtLib1 Require Import ExtMod.\n"
+            "Theorem ok1 : paths (id_val tt1) tt1.\n"
+            "Proof.\n"
+            "  exact (idpath tt1).\n"
+            "Qed.\n"
+        )
+        self.assertIn("checked Main.v (rocq-lsp)", self.invoke("check", str(main)))
+        self.assertIn("paths (id_val tt1) tt1", self.invoke("probe", f"{main}:4"))
+
+        # -noinit rejects Prelude nat inside rocq-lsp.
+        main.write_text("From ExtLib1 Require Import ExtMod.\nDefinition bad := nat.\n")
+        self.assertIn("nat was not found", self.invoke("check", str(main), ok=False))
+
+        # -indices-matter rejects Type-indexed Set inductive inside rocq-lsp.
+        main.write_text("Inductive idx (A : Type) : forall _ : A, Set := .\n")
+        self.assertIn("Universe inconsistency", self.invoke("check", str(main), ok=False))
+
+        # Removing -noinit restarts the session cleanly so Prelude nat is accepted.
+        coqproject.write_text("-Q ../ext1 ExtLib1\n")
+        main.write_text("Definition ok_nat : nat := 0.\n")
+        self.assertIn("checked Main.v (rocq-lsp)", self.invoke("check", str(main)))
+
+        # Changing coq_args and external_maps restarts the session cleanly.
+        coqproject.write_text(
+            "-Q ../ext2 ExtLib2\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+        )
+        main.write_text(
+            "From ExtLib2 Require Import ExtMod.\n"
+            "Definition ok2 : Unit2 := id_val tt2.\n"
+        )
+        self.assertIn("checked Main.v (rocq-lsp)", self.invoke("check", str(main)))
+
+        # Rebuilding an external .vo restarts the warm rocq-lsp session via external digest identity.
+        build_ext(ext2, "ExtLib2", "Unit2", "tt2", extra="Definition extra_tt2 : Unit2 := tt2.\n")
+        main.write_text(
+            "From ExtLib2 Require Import ExtMod.\n"
+            "Definition ok_extra : Unit2 := extra_tt2.\n"
+        )
+        self.assertIn("checked Main.v (rocq-lsp)", self.invoke("check", str(main)))
+        self.assertEqual(list(proj.glob("*.vo")), [])

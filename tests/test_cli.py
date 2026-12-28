@@ -664,5 +664,293 @@ class RocqProofTest(ProofCLI):
         self.assertIn("FRAGMENTATION WARNING: deep serial chain", out_text)
 
 
+def _build_noinit_extlib(ext: Path, logical: str = "ExtLib",
+                         extra_mod: str = "") -> None:
+    ext.mkdir(parents=True, exist_ok=True)
+    (ext / "ExtBase.v").write_text(
+        'Declare ML Module "rocq-runtime.plugins.ltac".\n'
+        'Global Set Default Proof Mode "Classic".\n'
+        "Inductive Unit : Type := tt : Unit.\n"
+        "Inductive paths {A : Type} (a : A) : forall _ : A, Type := idpath : paths a a.\n"
+    )
+    (ext / "ExtMod.v").write_text(
+        f"From {logical} Require Export ExtBase.\n"
+        "Definition id_unit (x : Unit) : Unit := x.\n"
+        + extra_mod
+    )
+    for name in ("ExtBase.v", "ExtMod.v"):
+        subprocess.run(
+            ["rocq", "compile", "-q", "-Q", str(ext), logical,
+             "-noinit", "-indices-matter", str(ext / name)],
+            check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+
+
+class CoqProjectConfigUnitTest(unittest.TestCase):
+    def test_load_coqproject_parses_local_external_maps_and_coq_args(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            proj = base / "proj"
+            src = proj / "src"
+            ext1 = base / "ext1"
+            ext2 = base / "ext2"
+            for folder in (src, ext1, ext2):
+                folder.mkdir(parents=True)
+            (proj / "_CoqProject").write_text(
+                "# comment with apostrophe: don't fail\n"
+                "-Q src Demo\n"
+                "-Q ../ext1 ExtOne\n"
+                "-arg -noinit\n"
+                '-arg "-indices-matter -w -notation-overridden"\n'
+                "src/Main.v\n"
+            )
+            cfg = proof.load_coqproject(
+                proj,
+                cli_maps=[("-Q", "proj/src", "Demo"), ("-R", str(ext2), "ExtTwo"), ("-Q", str(ext1), "ExtOne")],
+                cli_args=["-deprecated", "-w -all"],
+                cli_base=base,
+            )
+            self.assertEqual(cfg.maps, [("-Q", "src", "Demo")])
+            self.assertEqual(cfg.external_maps, [("-Q", str(ext1), "ExtOne"), ("-R", str(ext2), "ExtTwo")])
+            self.assertEqual(
+                cfg.coq_args,
+                ["-noinit", "-indices-matter", "-w", "-notation-overridden", "-deprecated", "-w", "-all"],
+            )
+            # Iterating CoqProject yields local maps for callers like rocq_lsp.py.
+            self.assertEqual(list(cfg), [("-Q", "src", "Demo")])
+
+            with self.assertRaises(diagnostics.ProofError) as missing:
+                proof.load_coqproject(proj, cli_maps=[("-Q", "does_not_exist", "Bad")], cli_base=base)
+            self.assertIn("missing library directory: does_not_exist", str(missing.exception))
+
+            (proj / "_CoqProject").write_text("-arg\n")
+            with self.assertRaises(diagnostics.ProofError):
+                proof.load_coqproject(proj)
+
+    def test_arguments_accept_dash_prefixed_arg_and_loadpaths(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            proj = base / "proj"
+            ext = base / "ext"
+            proj.mkdir()
+            ext.mkdir()
+            target = proj / "Main.v"
+            target.write_text("Inductive Unit : Type := tt : Unit.\n")
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(base)
+                args = proof.arguments([
+                    "check", str(target),
+                    "-Q", str(ext), "ExtLib",
+                    "--arg", "-noinit",
+                    "--arg=-indices-matter",
+                    "--arg", "-w",
+                    "--arg", "-notation-overridden",
+                ])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(args.maps, [])
+            self.assertEqual(args.external_maps, [("-Q", str(ext), "ExtLib")])
+            self.assertEqual(args.coq_args, ["-noinit", "-indices-matter", "-w", "-notation-overridden"])
+
+    def test_kernel_flags_filter_unsafe_and_non_kernel_options(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            ext = base / "ext"
+            ext.mkdir()
+            args = types.SimpleNamespace(
+                maps=[("-Q", "src", "Demo")],
+                external_maps=[("-Q", str(ext), "ExtLib")],
+                coq_args=[
+                    "-noinit", "-indices-matter", "-w", "-notation-overridden",
+                    "-admit", "BadMod", "-norec", "OtherMod", "-impredicative-set", "-boot",
+                ],
+                timeout=30.0, jobs=1, allow_axiom=[],
+            )
+            job = proof.Project(base, base / "cache", args)
+            self.assertEqual(job.local_flags, ["-Q", "src", "Demo"])
+            self.assertEqual(job.loadpath_flags, ["-Q", "src", "Demo", "-Q", str(ext), "ExtLib"])
+            self.assertEqual(job.compile_flags, [*job.loadpath_flags, *args.coq_args])
+            self.assertEqual(
+                job.kernel_flags,
+                ["-Q", "src", "Demo", "-Q", str(ext), "ExtLib", "-indices-matter", "-impredicative-set", "-boot"],
+            )
+            for forbidden in ("-noinit", "-w", "-admit", "-norec", "BadMod", "OtherMod"):
+                self.assertNotIn(forbidden, job.kernel_flags)
+
+            # dependencies() filters external .v paths even if dep -sort emits them.
+            calls = []
+
+            def fake_run(*cmd, allow_failure=False):
+                calls.append(cmd)
+                if cmd[:2] == ("dep", "-sort"):
+                    return subprocess.CompletedProcess(["rocq"], 0, stdout=f"{ext}/ExtBase.v src/Main.v\n")
+                return subprocess.CompletedProcess(
+                    ["rocq"], 0,
+                    stdout=f"src/Main.vo: src/Main.v {ext}/ExtBase.vo\n",
+                )
+
+            job.run = fake_run
+            graph = job.dependencies([Path("src/Main.v")])
+            self.assertEqual(graph, {Path("src/Main.v"): []})
+            self.assertEqual(job.external_deps[Path("src/Main.v")], [(ext / "ExtBase.vo").resolve()])
+            # rocq dep never receives coq_args like -indices-matter.
+            for cmd in calls:
+                self.assertNotIn("-indices-matter", cmd)
+                self.assertNotIn("-noinit", cmd)
+
+
+class CoqProjectExternalLibCLITest(ProofCLI):
+    def test_coqproject_noinit_indices_matter_and_external_lib_workflow(self):
+        ext = self.root / "ext"
+        _build_noinit_extlib(ext)
+        proj = self.root / "proj"
+        src = proj / "src"
+        src.mkdir(parents=True)
+        (proj / "_CoqProject").write_text(
+            "-Q src Demo\n"
+            "-Q ../ext ExtLib\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+            '-arg "-w -notation-overridden"\n'
+        )
+        (src / "Dep.v").write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "Definition dep_tt : Unit := id_unit tt.\n"
+        )
+        main = src / "Main.v"
+        main.write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "From Demo Require Import Dep.\n"
+            "Theorem main_ok : paths dep_tt tt.\n"
+            "Proof.\n"
+            "  exact (idpath tt).\n"
+            "Qed.\n"
+        )
+        # Batch check succeeds and never writes .vo files into proj or ext.
+        out = self.invoke("check", str(main))
+        self.assertIn("checked src/Main.v", out)
+        self.assertEqual(list(src.glob("*.vo")), [])
+        self.assertEqual(sorted(p.name for p in ext.glob("*.v")), ["ExtBase.v", "ExtMod.v"])
+
+        # probe with --try and -e works under -noinit -indices-matter + external lib.
+        probe_out = self.invoke(
+            "probe", f"{main}:5",
+            "-e", "Check dep_tt.",
+            "--try", "exact (idpath tt)",
+        )
+        self.assertIn("dep_tt", probe_out)
+        self.assertIn("Unit", probe_out)
+        self.assertIn("try 1 solved: exact (idpath tt)", probe_out)
+
+        # verify --closed runs rocq check with -indices-matter (not -noinit/-w) and verifies closure.
+        verify_out = self.invoke("verify", str(main), "--closed", str(main))
+        self.assertIn("rocq check succeeded (axioms: <none>)", verify_out)
+        self.assertIn("closed assumptions verified: 1 theorem", verify_out)
+        self.assertEqual(list(src.glob("*.vo")), [])
+
+        # Full verify (with static audit) also works with external library imports.
+        full_out = self.invoke("verify", "--root", str(proj))
+        self.assertIn("rocq check succeeded (axioms: <none>)", full_out)
+        self.assertIn("verified 2 modules", full_out)
+
+        # -noinit rejects Prelude nat; -indices-matter rejects Type-indexed Set inductive.
+        bad_nat = src / "BadNat.v"
+        bad_nat.write_text("From ExtLib Require Import ExtMod.\nDefinition bad := nat.\n")
+        self.assertIn("nat was not found", self.invoke("check", str(bad_nat), ok=False))
+        bad_nat.unlink()
+
+        bad_idx = src / "BadIdx.v"
+        bad_idx.write_text("Inductive idx (A : Type) : forall _ : A, Set := .\n")
+        self.assertIn("Universe inconsistency", self.invoke("check", str(bad_idx), ok=False))
+        bad_idx.unlink()
+
+        # External library with .vo only (no .v sources) also works cleanly.
+        ext_vo_only = self.root / "ext_vo_only"
+        ext_vo_only.mkdir()
+        for vo in ext.glob("*.vo"):
+            (ext_vo_only / vo.name).write_bytes(vo.read_bytes())
+        (proj / "_CoqProject").write_text(
+            "-Q src Demo\n"
+            "-Q ../ext_vo_only ExtLib\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+        )
+        self.assertIn("rocq check succeeded", self.invoke("verify", str(main), "--closed", str(main)))
+
+        # Missing external .vo raises a clear error.
+        ext_unbuilt = self.root / "ext_unbuilt"
+        ext_unbuilt.mkdir()
+        (ext_unbuilt / "ExtMod.v").write_text("Inductive Unit : Type := tt : Unit.\n")
+        (proj / "_CoqProject").write_text(
+            "-Q src Demo\n"
+            "-Q ../ext_unbuilt ExtLib\n"
+            "-arg -noinit\n"
+        )
+        err = self.invoke("check", str(main), ok=False)
+        self.assertIn("missing external compiled object", err)
+
+    def test_cli_flags_without_coqproject_and_outline_local_q(self):
+        ext = self.root / "ext"
+        _build_noinit_extlib(ext)
+        proj = self.root / "proj"
+        sub = proj / "src" / "Sub"
+        sub.mkdir(parents=True)
+        target = sub / "Mod.v"
+        target.write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "Theorem cli_ok : paths (id_unit tt) tt.\n"
+            "Proof.\n"
+            "  exact (idpath tt).\n"
+            "Qed.\n"
+        )
+        flags = (
+            "-Q", str(proj / "src"), "Demo",
+            "-Q", str(ext), "ExtLib",
+            "--arg", "-noinit",
+            "--arg", "-indices-matter",
+            "--arg=-w",
+            "--arg", "-notation-overridden",
+        )
+        self.assertIn("checked Sub/Mod.v", self.invoke("check", str(target), *flags))
+        probe_out = self.invoke("probe", f"{target}:4", "--try", "exact (idpath tt)", "-e", "Check id_unit.", *flags)
+        self.assertIn("try 1 solved", probe_out)
+        verify_out = self.invoke("verify", str(target), "--closed", "Demo.Sub.Mod.cli_ok", *flags)
+        self.assertIn("rocq check succeeded (axioms: <none>)", verify_out)
+        self.assertIn("closed assumptions verified: 1 theorem", verify_out)
+        # outline honors local -Q on CLI without _CoqProject.
+        outline_out = self.invoke("outline", str(target), "-Q", str(proj / "src"), "Demo")
+        self.assertIn("Demo.Sub.Mod.cli_ok", outline_out)
+
+    def test_kernel_verification_rejects_impredicative_set_and_never_forwards_admit(self):
+        proj = self.root / "imp"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text("-arg -impredicative-set\n")
+        f = proj / "Imp.v"
+        f.write_text("Theorem imp_ok : Set.\nProof. exact (forall X : Set, X -> X). Qed.\n")
+        for cmd in (("verify", "--root", str(proj)), ("check", str(f), "--allow-axiom", "Imp.dummy")):
+            out = self.invoke(*cmd, ok=False)
+            self.assertIn("rocq check rejected unsafe context", out)
+            self.assertIn("Set is impredicative", out)
+        closed_out = self.invoke("check", str(f), "--closed", "imp_ok", ok=False)
+        self.assertIn("Set is impredicative", closed_out)
+
+        # Smuggling -admit/-norec via _CoqProject cannot weaken rocq check even on a compiled .vo.
+        admit_proj = self.root / "admit_proj"
+        admit_proj.mkdir()
+        bad_v = admit_proj / "Bad.v"
+        bad_v.write_text("Axiom bad : False. Theorem ok : False. exact bad. Qed.\n")
+        subprocess.run(["rocq", "compile", "-q", str(bad_v)], cwd=admit_proj, check=True)
+        args = types.SimpleNamespace(
+            maps=[], external_maps=[], coq_args=["-admit", "Bad", "-norec", "Bad"],
+            timeout=30.0, jobs=1, allow_axiom=[],
+        )
+        job = proof.Project(admit_proj, self.tmpdir, args)
+        with self.assertRaises(diagnostics.ProofError) as ctx:
+            job.check_kernel([Path("Bad.v")])
+        self.assertIn("rocq check rejected unsafe context", str(ctx.exception))
+        self.assertIn("Bad.bad", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

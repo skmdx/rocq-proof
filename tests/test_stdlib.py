@@ -38,6 +38,17 @@ class SearchParsingTest(unittest.TestCase):
         self.assertEqual(checks, [])
         self.assertEqual(command, f"Search {items[0]} {items[1]}.")
 
+    def test_parse_libraries_handles_noinit_empty_list(self):
+        self.assertEqual(stdlib.parse_libraries("Loaded library files: none"), set())
+        self.assertEqual(stdlib.parse_libraries("Loaded library files:\n"), set())
+        self.assertEqual(stdlib.parse_libraries("Loaded library files:"), set())
+        self.assertEqual(
+            stdlib.parse_libraries("Loaded library files: \n  ExtLib.ExtBase\n  ExtLib.ExtMod\n"),
+            {"ExtLib.ExtBase", "ExtLib.ExtMod"},
+        )
+        with self.assertRaises(diagnostics.ProofError):
+            stdlib.parse_libraries("unexpected")
+
 
 class BatchSearchUnitTest(unittest.TestCase):
     def _make_job(self, root: Path, queries: list[list[str]], *, limit: int = 15,
@@ -720,3 +731,86 @@ class AboutTest(ProofCLI):
         in_line = self.invoke("about", "--universes", "A", "poly_id", "--in", f"{source}:4")
         self.assertIn("Type@{", in_line)
         self.assertRegex(in_line, r"\bA\s*:\s*Type@\{")
+
+    def test_noinit_about_and_search_with_external_lib(self):
+        import subprocess
+
+        ext = self.root / "ext"
+        ext.mkdir()
+        (ext / "ExtBase.v").write_text(
+            'Declare ML Module "rocq-runtime.plugins.ltac".\n'
+            'Global Set Default Proof Mode "Classic".\n'
+            "Inductive Unit : Type := tt : Unit.\n"
+            "Inductive paths {A : Type} (a : A) : forall _ : A, Type := idpath : paths a a.\n"
+        )
+        (ext / "ExtMod.v").write_text(
+            "From ExtLib Require Export ExtBase.\n"
+            "Definition id_unit (x : Unit) : Unit := x.\n"
+        )
+        for name in ("ExtBase.v", "ExtMod.v"):
+            subprocess.run(
+                ["rocq", "compile", "-q", "-Q", str(ext), "ExtLib",
+                 "-noinit", "-indices-matter", str(ext / name)],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+
+        proj = self.root / "proj"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text(
+            "-Q . Demo\n"
+            "-Q ../ext ExtLib\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+        )
+        main = proj / "Main.v"
+        main.write_text(
+            "From ExtLib Require Import ExtMod.\n"
+            "Definition local_tt : Unit := id_unit tt.\n"
+            "Theorem local_ok : paths local_tt tt. Proof. exact (idpath tt). Qed.\n"
+        )
+        pure = proj / "Pure.v"
+        pure.write_text("Inductive Solo : Type := solo : Solo.\nDefinition my_solo : Solo := solo.\n")
+
+        # about --in works under -noinit with external lib.
+        about_out = self.invoke("about", "id_unit", "local_tt", "--in", f"{main}:end")
+        self.assertIn("Expands to: Constant ExtLib.ExtMod.id_unit", about_out)
+        self.assertIn("Expands to: Constant Demo.Main.local_tt", about_out)
+
+        # about without --in under -noinit does not fail loading Stdlib.
+        no_nat = self.invoke("about", "nat", "--root", str(proj), ok=False)
+        self.assertIn("nat: not found", no_nat)
+        self.assertNotIn("Stdlib", no_nat)
+
+        # search without --in under -noinit returns project source matches without Stdlib fallback.
+        src_search = self.invoke("search", "local_tt", "--root", str(proj))
+        self.assertIn("Main.v:2  Demo.Main.local_tt", src_search)
+        self.assertEqual(
+            self.invoke("search", "RocqProofNoSuchNoInit", "--root", str(proj)),
+            "No matching declarations\n",
+        )
+
+        # search --in FILE.v:end works both with external libs and with zero loaded libs.
+        end_search = self.invoke("search", "id_unit", "--in", f"{main}:end")
+        self.assertIn("ExtLib.ExtMod  id_unit :", end_search)
+        pure_search = self.invoke("search", "my_solo", "--in", f"{pure}:end")
+        self.assertIn("Pure.v  my_solo : Solo", pure_search)
+
+        # search --in MODULE under -noinit loads the external module directly.
+        mod_search = self.invoke("search", "id_unit", "--in", "ExtLib.ExtMod", "--root", str(proj))
+        self.assertIn("ExtLib.ExtMod  ExtMod.id_unit :", mod_search)
+
+        # Works identically via CLI flags without _CoqProject.
+        (proj / "_CoqProject").unlink()
+        cli_flags = ("-Q", str(ext), "ExtLib", "--arg", "-noinit", "--arg", "-indices-matter")
+        self.assertIn(
+            "ExtLib.ExtMod  id_unit :",
+            self.invoke("search", "id_unit", "--in", f"{main}:end", *cli_flags),
+        )
+        self.assertIn(
+            "ExtLib.ExtMod  ExtMod.id_unit :",
+            self.invoke("search", "id_unit", "--in", "ExtLib.ExtMod", "--root", str(proj), *cli_flags),
+        )
+        self.assertIn(
+            "Expands to: Constant ExtLib.ExtMod.id_unit",
+            self.invoke("about", "id_unit", "--in", f"{main}:end", *cli_flags),
+        )

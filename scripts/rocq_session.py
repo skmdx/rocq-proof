@@ -80,10 +80,19 @@ class Session:
         if request["settings"] != self.settings:
             raise ProofError("Rocq executable or environment changed, restart the session")
         target = proof.project_path(Path(request["file"]))
-        maps = request["maps"]
-        args = argparse.Namespace(maps=maps, timeout=request["timeout"], jobs=request["jobs"])
+        maps = [(flag, folder, logical) for flag, folder, logical in request["maps"]]
+        external_maps = [(flag, folder, logical) for flag, folder, logical in request["external_maps"]]
+        coq_args = list(request["coq_args"])
+        args = argparse.Namespace(
+            maps=maps,
+            external_maps=external_maps,
+            coq_args=coq_args,
+            timeout=request["timeout"],
+            jobs=request["jobs"],
+        )
         # Resolve once from an isolated source snapshot. Include transitive
-        # inputs and load paths in the identity, excluding the edited document.
+        # inputs, load paths, compiler args, and external objects in the
+        # identity, excluding the edited document.
         with ExitStack() as staging:
             tree = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=self.cache, prefix=".session-")))
             staged = proof.stage(self.root, tree, maps)
@@ -98,13 +107,22 @@ class Session:
             graph = project.dependencies([target])
             (tree / target).write_bytes(data)
             keys = project.cache_keys(graph)
-            identity = (target, maps, {p: key for p, key in keys.items() if p != target})
+            identity = (
+                target,
+                maps,
+                external_maps,
+                coq_args,
+                project.external_digests(target),
+                {p: key for p, key in keys.items() if p != target},
+            )
             reused = identity == self.identity
             if not reused:
                 self.close()
                 project.build_graph(graph, exclude={target}, keys=keys)
                 coqlib = project.run("c", "-where").stdout.strip()
-                self.document = staging.enter_context(open_document(tree, target, maps, coqlib, args.timeout))
+                self.document = staging.enter_context(
+                    open_document(tree, target, maps, coqlib, args.timeout, external_maps, coq_args)
+                )
                 self.identity = identity
                 self.resources = staging.pop_all()
             assert self.document is not None
@@ -309,9 +327,17 @@ def run(args: argparse.Namespace) -> None:
         transact(args.root, {"action": "stop"})
         print("session stopped")
         return
-    result = transact(args.root, {"action": args.mode, "file": str(args.file), "maps": args.maps,
-                                  "timeout": args.timeout, "jobs": args.jobs,
-                                  "settings": settings(), "at": args.at})
+    result = transact(args.root, {
+        "action": args.mode,
+        "file": str(args.file),
+        "maps": args.maps,
+        "external_maps": args.external_maps,
+        "coq_args": args.coq_args,
+        "timeout": args.timeout,
+        "jobs": args.jobs,
+        "settings": settings(),
+        "at": args.at,
+    })
     if args.mode == "probe":
         print(f"{args.file}:{result['at']}: {focused_goals(result['goals'], args.goals)}")
         return

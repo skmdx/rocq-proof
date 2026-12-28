@@ -121,6 +121,66 @@ class GraphTest(ProofCLI):
         serial = self.invoke("verify", "-j", "1", "Bad.v", "Other.v", "Child.v", ok=False)
         self.assertIn("2 failed, 1 blocked", serial)
 
+    def test_external_vo_rebuild_invalidates_cache(self):
+        import subprocess
+
+        ext = self.root / "ext"
+        ext.mkdir()
+        ext_src = ext / "ExtBase.v"
+
+        def build_ext(chosen: str) -> None:
+            ext_src.write_text(
+                'Declare ML Module "rocq-runtime.plugins.ltac".\n'
+                'Global Set Default Proof Mode "Classic".\n'
+                "Inductive Tag : Type := c1 : Tag | c2 : Tag.\n"
+                "Inductive paths {A : Type} (a : A) : forall _ : A, Type := idpath : paths a a.\n"
+                f"Definition chosen : Tag := {chosen}.\n"
+            )
+            subprocess.run(
+                ["rocq", "compile", "-q", "-Q", str(ext), "ExtLib",
+                 "-noinit", "-indices-matter", str(ext_src)],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+
+        build_ext("c1")
+        proj = self.root / "proj"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text(
+            "-Q . Demo\n"
+            "-Q ../ext ExtLib\n"
+            "-arg -noinit\n"
+            "-arg -indices-matter\n"
+        )
+        (proj / "Dep.v").write_text("From ExtLib Require Export ExtBase.\nDefinition alias := chosen.\n")
+        main = proj / "Main.v"
+        main.write_text(
+            "From Demo Require Import Dep.\n"
+            "Theorem ok : paths alias c1. Proof. exact (idpath c1). Qed.\n"
+        )
+        first = self.invoke("verify", "--root", str(proj))
+        self.assertIn("2 built, 0 cached", first)
+        second = self.invoke("verify", "--root", str(proj))
+        self.assertIn("0 built, 2 cached", second)
+
+        # Rebuild external .vo with changed definition; local cache must invalidate.
+        build_ext("c2")
+        failed = self.invoke("verify", "--root", str(proj), ok=False)
+        self.assertIn("module Main.v failed", failed)
+        self.assertIn("1 built, 0 cached", failed)
+
+        main.write_text(
+            "From Demo Require Import Dep.\n"
+            "Theorem ok : paths alias c2. Proof. exact (idpath c2). Qed.\n"
+        )
+        rebuilt = self.invoke("verify", "--root", str(proj))
+        self.assertIn("1 built, 1 cached", rebuilt)
+        self.assertIn("rocq check succeeded (axioms: <none>)", rebuilt)
+        self.assertEqual(list(proj.glob("*.vo")), [])
+
+        # Changing compiler flags also invalidates cache keys.
+        changed_flags = self.invoke("verify", "--root", str(proj), "--arg", "-w", "--arg", "-all")
+        self.assertIn("2 built, 0 cached", changed_flags)
+
 
 class SearchTest(ProofCLI):
     def test_public_api_and_normalized_type_filters(self):
