@@ -1815,3 +1815,134 @@ class DiagnosticHelperTests(unittest.TestCase):
         d_inner = {"message": 'Unable to unify "F (Full a t c r -> Full a t c s)" with "F (Full a t c s)".'}
         diag.annotate_types(d_inner)
         self.assertEqual(d_inner.get("type_diff"), "Full a t c r -> Full a t c s ↔ Full a t c s")
+
+    def test_bounded_output_and_universe_constraints(self):
+        # bounded() keeps its 980-char (300 head + 640 tail) contract for error diagnostics.
+        raw_err = "PREFIX " + ("x" * 600) + " MIDDLE " + ("y" * 600) + " Error: tail_reason"
+        b_err = diag.bounded(raw_err)
+        self.assertEqual(b_err, raw_err[:300] + "\n…\n" + raw_err[-640:])
+
+        # Oversized multi-line (* ... |= ... *) constraints summarize independently so the type survives.
+        header_vars = " ".join(f"Top.{i}" for i in range(60))
+        self.assertGreater(len(header_vars), 240)
+        constraint_lines = [
+            f"(* {header_vars} |=",
+            *(f"   Top.{i} <= Top.{i + 1}" for i in range(60)),
+            "   Top.60 <= Top.61 *)",
+        ]
+        check_with_univs = (
+            "Capacity.chain@{Top.0 Top.1 Top.2 Top.3 Top.4}\n"
+            "     : forall (A : Type@{Top.0}) (B : Type@{Top.1}),\n"
+            "       chain_head A B -> chain_mid A B -> chain_tail A B\n"
+            + "\n".join(constraint_lines)
+        )
+        self.assertGreater(len(check_with_univs), 1600)
+        report = diag.Report(mode="probe", file="Example.v", outputs=[check_with_univs])
+        out_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf):
+            report.emit()
+        # Raw Report.outputs is never mutated by emit().
+        self.assertEqual(report.outputs, [check_with_univs])
+        emitted = out_buf.getvalue().strip()
+        self.assertIn("Capacity.chain@{Top.0 Top.1 Top.2 Top.3 Top.4}", emitted)
+        self.assertIn("chain_head A B -> chain_mid A B -> chain_tail A B", emitted)
+        self.assertIn("… (57 more constraint lines) …", emitted)
+        self.assertIn("Top.0 <= Top.1", emitted)
+        self.assertIn("Top.60 <= Top.61 *)", emitted)
+        self.assertNotIn("Top.30 <= Top.31", emitted)
+        # Oversized header line (>240 chars) inside the constraint comment is compacted too.
+        header_line = next(line for line in emitted.splitlines() if line.startswith("(* Top.0"))
+        self.assertLessEqual(len(header_line), 240)
+        self.assertIn(" … ", header_line)
+        self.assertTrue(header_line.endswith("|="))
+
+        # Few-line (<=6 lines) constraint blocks stay verbatim at <=320 chars and compact at >320 chars.
+        short_block = "foo : Type\n(* u v |= u <= v *)"
+        self.assertEqual(diag.bounded_output(short_block), short_block)
+        wide_single = f"foo : Type\n(* {header_vars} |= Top.0 <= Top.1 *)"
+        self.assertGreater(len(wide_single.splitlines()[1]), 320)
+        compacted_wide = diag.bounded_output(wide_single)
+        self.assertIn("foo : Type\n(* Top.0", compacted_wide)
+        self.assertIn(" … ", compacted_wide)
+        self.assertTrue(compacted_wide.endswith("Top.0 <= Top.1 *)"))
+        self.assertLess(len(compacted_wide), 300)
+
+        # Comments without |= and earlier literal "(*" never hijack universe-constraint matching.
+        regular_comment = "(* " + ("plain comment line\n" * 10) + "*)\nfoo : nat"
+        self.assertEqual(diag.bounded_output(regular_comment), regular_comment)
+        after_str_open = 'Definition s := "(*".\n' + "\n".join(constraint_lines)
+        compacted_after = diag.bounded_output(after_str_open)
+        self.assertTrue(compacted_after.startswith('Definition s := "(*".\n(* Top.0'))
+        self.assertIn("… (57 more constraint lines) …", compacted_after)
+
+        # ~1100-char Check output (and exact 1200-char boundary) stays untruncated; 1201+ bounds head-first.
+        medium_check = "Capacity.chain : " + " -> ".join(f"Stage{i} x" for i in range(85))
+        self.assertGreater(len(medium_check), 1050)
+        self.assertLess(len(medium_check), 1200)
+        self.assertEqual(diag.bounded_output(medium_check), medium_check)
+        boundary_1200 = "x" * 1200
+        self.assertEqual(diag.bounded_output(boundary_1200), boundary_1200)
+        oversized = ("H" * 600) + "HEAD_MARKER_AT_600" + ("M" * 600) + ("T" * 400) + "TAIL_END"
+        self.assertGreater(len(oversized), 1500)
+        bounded_big = diag.bounded_output(oversized)
+        self.assertEqual(bounded_big, oversized[:720] + "\n…\n" + oversized[-320:])
+        self.assertIn("HEAD_MARKER_AT_600", bounded_big)
+        self.assertTrue(bounded_big.endswith("TAIL_END"))
+
+    def test_render_goals_bounds_conclusions_universes_and_secondary_goals(self):
+        univs = " ".join(f"u{i}" for i in range(120))
+        self.assertGreater(len(univs), 400)
+
+        # Verbose @{...} collapses in hypotheses and conclusions before length checks; short @{u v} stays.
+        hyp_plain = f"H : Foo@{{{univs}}} nat -> Bar@{{u v}} nat"
+        hyp_let = f"r := mk@{{{univs}}} 0 : Foo@{{{univs}}} nat"
+        univ_heavy_concl = f"Eq@{{{univs}}} (f@{{{univs}}} x) (g@{{{univs}}} y) = true"
+        self.assertGreater(len(univ_heavy_concl), 1200)
+        rendered_univ = diag.render_goals([hyp_plain, hyp_let], [univ_heavy_concl])
+        self.assertIn("  H : Foo@{...} nat -> Bar@{u v} nat", rendered_univ)
+        self.assertIn("  r := mk@{...} 0 : Foo@{...} nat", rendered_univ)
+        self.assertIn("  ⊢ Eq@{...} (f@{...} x) (g@{...} y) = true", rendered_univ)
+        self.assertNotIn(" … ", rendered_univ)
+        self.assertNotIn("u40", rendered_univ)
+
+        # 808-char and 1200-char focused conclusions stay verbatim; >1200-char HoTT conclusion caps at 560+560.
+        concl_1200 = "L" * 1200
+        self.assertIn(f"  ⊢ {concl_1200}", diag.render_goals([], [concl_1200]))
+        giant_concl = "LHS_START " + ("a" * 700) + " = " + ("b" * 700) + " RHS_END"
+        self.assertGreater(len(giant_concl), 1400)
+        subgoal2 = "SUB2_HEAD " + ("s" * 300) + f" Foo@{{{univs}}} " + "SUB2_TAIL"
+        stack_item = "STACK_HEAD\n  " + ("k" * 300) + f" Bar@{{{univs}}}\n  STACK_TAIL"
+        shelf_item = "?s : SHELF_HEAD " + ("f" * 300) + " SHELF_TAIL"
+        given_up_item = "GIVEN_HEAD " + ("g" * 300) + " GIVEN_TAIL"
+        short_240 = "q" * 240
+
+        rendered = diag.render_goals(
+            [],
+            [giant_concl, subgoal2, short_240],
+            stack=[stack_item],
+            shelf=[shelf_item],
+            given_up=[given_up_item],
+        )
+        lines = rendered.splitlines()
+        concl_line = next(line for line in lines if line.startswith("  ⊢ LHS_START "))
+        self.assertEqual(concl_line, f"  ⊢ {giant_concl[:560].rstrip()} … {giant_concl[-560:].lstrip()}")
+        sub2_line = next(line for line in lines if line.startswith("subgoal 2: ⊢ "))
+        self.assertLessEqual(len(sub2_line.removeprefix("subgoal 2: ⊢ ")), 240)
+        self.assertIn("SUB2_HEAD", sub2_line)
+        self.assertIn(" … ", sub2_line)
+        self.assertIn("@{...}", sub2_line)
+        self.assertTrue(sub2_line.endswith("SUB2_TAIL"))
+        self.assertIn(f"subgoal 3: ⊢ {short_240}", lines)
+        for prefix, tail in (("STACK_HEAD", "STACK_TAIL"), ("?s : SHELF_HEAD", "SHELF_TAIL"), ("GIVEN_HEAD", "GIVEN_TAIL")):
+            item_line = next(line for line in lines if line.startswith(f"  ⊢ {prefix}"))
+            body = item_line.removeprefix("  ⊢ ")
+            self.assertLessEqual(len(body), 240)
+            self.assertIn(" … ", body)
+            self.assertTrue(body.endswith(tail))
+        self.assertNotIn("u40", rendered)
+
+        # Explicit render_selected_goals() stays verbatim (no @{...} collapse or conclusion truncation).
+        selected = diag.render_selected_goals(2, [(1, [hyp_plain], giant_concl), (2, [], subgoal2)])
+        self.assertIn(f"  {hyp_plain}\n", selected)
+        self.assertIn(f"  ⊢ {giant_concl}\n", selected)
+        self.assertIn(f"  ⊢ {subgoal2}", selected)

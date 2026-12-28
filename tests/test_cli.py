@@ -432,6 +432,68 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             self.assertIn("nat\n     : Set", rendered)
             self.assertIn("bool\n     : Set", rendered)
 
+    def test_probe_emit_bounds_universe_constraints_and_preserves_medium_types(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            univs = " ".join(f"Top.{i}" for i in range(12))
+            constraints = "\n".join([
+                f"(* {{{univs}}} |=",
+                *(f"   Top.{i} <= Top.{i + 1}" for i in range(35)),
+                "   Top.35 <= Top.36 *)",
+            ])
+            check_univ_out = (
+                f"big@{{{univs}}}\n"
+                "     : forall (A : Type@{Top.0}) (B : Type@{Top.1}),\n"
+                "       SignaturePartOne A -> SignaturePartTwo B -> A * B\n"
+                f"{constraints}"
+            )
+            medium_check = "Capacity.chain : " + " -> ".join(f"Step{i} s" for i in range(92))
+            self.assertGreater(len(medium_check), 1050)
+            self.assertLess(len(medium_check), 1200)
+            oversized_print = ("PRINT_HEAD " + ("p" * 600) + " MID_KEPT " + ("q" * 950) + " PRINT_TAIL")
+            self.assertGreater(len(oversized_print), 1500)
+
+            job = self._make_job(
+                root,
+                ["Set Printing Universes.", "Check big.", "Check Capacity.chain.", "Print BigDef."],
+            )
+
+            def fake_repl(target, script, marker):
+                stdout = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    f"{check_univ_out}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    f"{medium_check}\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                    f"{oversized_print}\n"
+                )
+                return subprocess.CompletedProcess(["rocq"], 0, stdout=stdout)
+
+            job._run_repl = fake_repl
+            report = diagnostics.Report("probe", "Example.v")
+            job._probe_commands(Path("Example.v"), report)
+            # Raw Report.outputs preserves unabridged outputs before emit().
+            self.assertEqual(report.outputs, [check_univ_out, medium_check, oversized_print])
+
+            out_buf = io.StringIO()
+            with patch.object(sys, "stdout", out_buf):
+                report.emit()
+            rendered = out_buf.getvalue()
+            # Set Printing Universes Check keeps explicit universe vars + type signature, summarizes constraints.
+            self.assertIn(f"big@{{{univs}}}", rendered)
+            self.assertIn("SignaturePartOne A -> SignaturePartTwo B -> A * B", rendered)
+            self.assertIn("… (32 more constraint lines) …", rendered)
+            self.assertNotIn("Top.18 <= Top.19", rendered)
+            # ~1100-char Check type is emitted verbatim while 1500+ char output bounds head-first.
+            blocks = rendered.strip().split("\n\n")
+            self.assertEqual(len(blocks), 3)
+            self.assertEqual(blocks[1], medium_check)
+            self.assertIn("PRINT_HEAD", blocks[2])
+            self.assertIn("MID_KEPT", blocks[2])
+            self.assertIn("\n…\n", blocks[2])
+            self.assertTrue(blocks[2].endswith("PRINT_TAIL"))
+
     def test_probe_prefix_error_compacts_verbose_universes(self):
         univs = " ".join(["u", *(f"u{i}" for i in range(229))])
         wrapped = "\n".join(univs[i:i + 72] for i in range(0, len(univs), 72))
