@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, annotate_context_hints,
-    byte_offset, compact_signature, location, marker_text, parse_show_goals,
+    byte_offset, compact_signature, find_hypothesis, location, marker_text, parse_show_goals,
 )
 from rocq_source import (
     DECLARATION_RE, PROOF_END, PROOF_START, SENTENCE_END, VERNAC_MODS, candidates, signature_end,
@@ -27,11 +27,14 @@ MISSING = re.compile(
     rf"""(?:(?:the\s+)?(?:reference|variable|constant|object|identifier|lemma)\s+)?["']?({NAME}))"""
 )
 APPLICATION = re.compile(r"Illegal application|Not enough arguments|applied to too many", re.I)
-HEADS = (
-    rf'Cannot infer (?:the )?(?:implicit )?(?:parameter|argument)\s+\S+\s+of\s+"?@?({NAME})',
-    rf'Not enough arguments (?:for|to)\s+(?:(?:the )?(?:function|constant|constructor)\s+)?"?@?({NAME})',
-    rf'"?@?({NAME})"?\s+(?:is )?applied to too many',
+APP_HEADS = (
+    rf'Not enough arguments\s+(?:applied\s+to|for|to)\s+(?:(?:the\s+)?(?:function|constant|constructor)\s+|the\s+)?"?@?({NAME})',
+    rf'"?@?({NAME})"?\s+(?:is\s+)?applied to too many',
     rf'(?:expression|term|function|constant|constructor)\s+"\(?@?({NAME})',
+)
+IMPLICIT_HEADS = (
+    rf'Cannot infer\s+(?:the\s+)?(?:implicit\s+)?(?:parameter|argument)\s+\S+\s+of\s+"?@?({NAME})',
+    rf'found\s+for\s+(?:the\s+)?implicit\s+(?:parameter|argument)\s+\S+\s+of\s+"?@?({NAME})',
 )
 SENTENCE_PREFIX = re.compile(rf"^(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}(?:(?:Time|Timeout\s+\d+)\s+)*")
 PROOF_OPEN_DECL = re.compile(
@@ -279,7 +282,60 @@ def suggestions(name: str, items) -> list[str]:
     return [entry[-1] for entry in heapq.nsmallest(5, ranked())]
 
 
-def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], maps: list) -> str | None:
+def _hint_name(diagnostic: dict, data: bytes) -> str | None:
+    """Extract the applied symbol name referenced by a diagnostic, if any."""
+    message = diagnostic["message"].rpartition("Error:")[2]
+    if MISSING.search(message):
+        return None
+    if "Reason is:" in message:
+        message = message.rpartition("Reason is:")[2]
+    if APPLICATION.search(message):
+        # The pretty-printer may hide the head behind notation (e.g. S 0 is 1).
+        for pattern in APP_HEADS:
+            if match := re.search(pattern, message, re.I):
+                name = match[1]
+                break
+        else:
+            if "start" not in diagnostic:
+                return None
+            start = byte_offset(data, diagnostic["start"])
+            match = re.match(rf"[\s(@]*({NAME})", data[start:].decode())
+            if not match:
+                return None
+            name = match[1]
+    elif re.search(r"Cannot infer", message, re.I):
+        for pattern in IMPLICIT_HEADS:
+            if match := re.search(pattern, message, re.I):
+                name = match[1]
+                break
+        else:
+            return None
+    elif "actual_type" in diagnostic and "start" in diagnostic:
+        # For a mistyped argument Rocq points at the argument, omitting
+        # the head of the application from the error message.
+        point = byte_offset(data, diagnostic["start"])
+        prefix = strip_comments_and_strings(data[:point].decode())
+        match = re.search(rf"(?:\(|:=)\s*@?({NAME})\s+[^().:;,|=<>]*$", prefix)
+        if not match:
+            return None
+        name = match[1]
+    else:
+        return None
+    if any(part in RESERVED_KEYWORDS for part in name.split(".")):
+        return None
+    return name
+
+
+def source_hints(
+    diagnostic: dict,
+    data: bytes,
+    tree: Path,
+    staged: list[Path],
+    maps: list,
+    *,
+    target: Path | None = None,
+    hypotheses: Sequence[str] = (),
+) -> str | None:
     """Return an applied name only when its signature still needs About."""
     message = diagnostic["message"].rpartition("Error:")[2]
     if missing := MISSING.search(message):
@@ -288,37 +344,22 @@ def source_hints(diagnostic: dict, data: bytes, tree: Path, staged: list[Path], 
         if hits:
             diagnostic["suggestions"] = hits
         return None
-    is_app = bool(APPLICATION.search(message))
-    if is_app or re.search(r"Cannot infer", message, re.I):
-        # The pretty-printer may hide the head behind notation (e.g. S 0 is 1).
-        for pattern in HEADS:
-            if match := re.search(pattern, message, re.I):
-                name = match[1]
-                break
-        else:
-            if not is_app or "start" not in diagnostic:
-                return None
-            start = byte_offset(data, diagnostic["start"])
-            match = re.match(rf"[\s(@]*({NAME})", data[start:].decode())
-            if not match:
-                return None
-            name = match[1]
-    elif "actual_type" in diagnostic and "start" in diagnostic:
-        # For a mistyped argument Rocq points at the argument, omitting
-        # the head of the application from the error message.
-        point = byte_offset(data, diagnostic["start"])
-        prefix = strip_comments_and_strings(data[:point].decode())
-        match = re.search(rf"(?:\(|:=)\s*@?({NAME})\s+[^().]*$", prefix)
-        if not match:
-            return None
-        name = match[1]
-    else:
+    name = _hint_name(diagnostic, data)
+    if name is None:
         return None
-    if any(part in RESERVED_KEYWORDS for part in name.split(".")):
+    unqualified = "." not in name
+    if unqualified and find_hypothesis(hypotheses, name):
         return None
     pattern = re.compile("^" + re.escape(name.split(".")[-1]) + "$")
-    hits = [item for item in candidates(tree, staged, maps, pattern)
-            if item["name"].endswith("." + name) or item["name"] == name]
+    hits = [
+        item for item in candidates(tree, staged, maps, pattern, public=True, include_local=True)
+        if (item["name"].endswith("." + name) or item["name"] == name)
+        and not (
+            unqualified
+            and item.get("local")
+            and (item["file"] != str(target) if target is not None else len(staged) > 1)
+        )
+    ]
     if len(hits) == 1:
         diagnostic["signature"] = describe(hits[0])
         return None
@@ -343,7 +384,9 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
             explain_timeout: float | None = None, prefix_time: float = 0.0) -> None:
     diagnostic = output.diagnostics[-1]
     try:
-        about = None if output.pending_proof else source_hints(diagnostic, data, project.tree, staged, project.args.maps)
+        about = None if output.pending_proof else source_hints(
+            diagnostic, data, project.tree, staged, project.args.maps, target=target,
+        )
         goals = output.pending_proof or in_proof(data, result, offset)
         if not goals and not about:
             return
@@ -368,6 +411,10 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
                 parsed = parse_show_goals(output.goals)
                 if parsed:
                     annotate_context_hints(diagnostic, parsed[0])
+                    if about is None and "signature" in diagnostic:
+                        hint = _hint_name(diagnostic, data)
+                        if hint and "." not in hint and find_hypothesis(parsed[0], hint):
+                            diagnostic.pop("signature", None)
         if about and info is not None and should_attach_signature(about, info, showing_goals=bool(output.goals)):
             diagnostic["signature"] = compact_signature(info)
     except (OSError, ProofError, UnicodeError) as error:

@@ -18,7 +18,7 @@ UNABLE_TO_APPLY_RE = re.compile(
 )
 UNIFY_RES = (
     re.compile(r'Unable to unify\s+"([^"]+)"\s+with\s+"([^"]+)"'),
-    re.compile(r'\(\s*cannot unify\s+"([^"]+)"\s+and\s+"([^"]+)"\s*\)'),
+    re.compile(r'(?:[;(]\s*)cannot\s+unify\s+"([^"]+)"\s+and\s+"([^"]+)"\s*\)'),
 )
 ALREADY_USED_RE = re.compile(rf"(?:The variable\s+)?({IDENTIFIER})\s+is already (?:used|declared)\.")
 ENV_DECL_RE = re.compile(rf"^{IDENTIFIER}(?:\s*,\s*{IDENTIFIER})*(?:\s*,$|\s+:=?(?:\s|$))")
@@ -46,13 +46,36 @@ UNIVERSE_CONSTRAINT_RE = re.compile(
     r"\(\*(?:(?!\*\)|\(\*)[\s\S])*?\|=(?:(?!\*\)|\(\*)[\s\S])*?\*\)"
 )
 MAX_TYPE_DIFF = 600
-_UNIVERSE_INCONSISTENCY_RE = re.compile(r"(?:\(\s*)?universe inconsistency\b[\s\S]*$", re.I)
+_UNIVERSE_INCONSISTENCY_RE = re.compile(
+    r"(?:[;(]\s*)?(?:universe inconsistency|the universe constraints are inconsistent)\b[\s\S]*$",
+    re.I,
+)
 _UNIVERSE_NAME_RE = re.compile(rf"{IDENTIFIER}(?:\.[\w']+)*")
 _UNIVERSE_TOKEN_RE = re.compile(r"max\([^()]*\)\S*|\S+")
 _UNIVERSE_SORTS = frozenset({"Set", "Prop", "SProp", "Type"})
 _UNIVERSE_CLAUSE_WORDS = frozenset({
-    "universe", "inconsistency", "cannot", "enforce", "because", "max",
+    "universe", "inconsistency", "the", "constraints", "are", "inconsistent",
+    "cannot", "enforce", "because", "max",
 })
+_EVAR_REF = r'(?:"[^"]+"|\?' + r"[\w']+)"
+# Parenthesized reasons emitted by Rocq `explain_unification_error` (`vernac/himsg.ml`).
+_UNIFICATION_REASON_START_RE = re.compile(
+    r"\(\s*(?:"
+    r'cannot\s+satisfy\s+constraint\s+"'
+    r'|cannot\s+unify\s+"'
+    rf'|cannot\s+define\s+{_EVAR_REF}\s+with\s+term\s+"'
+    rf'|cannot\s+instantiate\s+{_EVAR_REF}\s+because\s+"'
+    rf'|{_EVAR_REF}\s+has\s+otherwise\s+to\s+unify\s+with\s+"'
+    rf"|instance\s+for\s+{_EVAR_REF}\s+refers\s+to\s+a\s+metavariable\b"
+    rf"|unable\s+to\s+find\s+a\s+well-typed\s+instantiation\s+for\s+{_EVAR_REF}"
+    r")"
+)
+_REASON_PAIR_RES = (
+    re.compile(r'cannot\s+unify\s+"([^"]+)"\s+and\s+"([^"]+)"'),
+    re.compile(r'cannot\s+satisfy\s+constraint\s+"([^"]+)"\s+==\s+"([^"]+)"'),
+    re.compile(r'cannot\s+ensure\s+that\s+"([^"]+)"\s+is\s+a\s+subtype\s+of\s+"([^"]+)"'),
+    re.compile(r'has\s+otherwise\s+to\s+unify\s+with\s+"([^"]+)"\s+which\s+is\s+incompatible\s+with\s+"([^"]+)"'),
+)
 _SCOPE_ITEM = r"(?:section|module(?: type)?)\s+[^\s,]+"
 UNCLOSED_SCOPE_RE = re.compile(
     rf"The {_SCOPE_ITEM}(?:(?:,\s*{_SCOPE_ITEM})*\s+and\s+{_SCOPE_ITEM}\s+need|\s+needs)\s+to be closed\."
@@ -162,11 +185,63 @@ def compact_signature(info: str) -> str:
     return _compact_universe_blocks(info)
 
 
+def _same_modulo_universes(actual: str, expected: str) -> bool:
+    return (
+        " ".join(UNIVERSE_BLOCK_RE.sub("@{...}", actual).split())
+        == " ".join(UNIVERSE_BLOCK_RE.sub("@{...}", expected).split())
+    )
+
+
+def _differs_only_in_universes(actual: str, expected: str) -> bool:
+    """Return True when two terms differ exclusively inside `@{...}` universe blocks."""
+    if "@{" not in actual or "@{" not in expected:
+        return False
+    if " ".join(actual.split()) == " ".join(expected.split()):
+        return False
+    return _same_modulo_universes(actual, expected)
+
+
 def _is_pure_universe_mismatch(actual: str, expected: str) -> bool:
     """Return True when two terms differ only inside universe blocks that compact away."""
     if " ".join(actual.split()) == " ".join(expected.split()):
         return False
     return " ".join(compact_signature(actual).split()) == " ".join(compact_signature(expected).split())
+
+
+def _unification_reason(message: str) -> str | None:
+    """Return the parenthesized `explain_unification_error` clause, if present."""
+    match = _UNIFICATION_REASON_START_RE.search(message)
+    if not match:
+        return None
+    start = match.start()
+    depth = 0
+    in_quote = False
+    for i in range(start, len(message)):
+        ch = message[i]
+        if ch == '"':
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return message[start:i + 1]
+    return message[start:]
+
+
+def _unification_reason_is_non_universe(message: str) -> bool | None:
+    """Classify an `explain_unification_error` clause: True if non-universe, False if universe, None if absent."""
+    if _UNIVERSE_INCONSISTENCY_RE.search(message):
+        return False
+    reason = _unification_reason(message)
+    if reason is None:
+        return None
+    return not any(
+        _differs_only_in_universes(match[1], match[2])
+        for pattern in _REASON_PAIR_RES
+        for match in pattern.finditer(reason)
+    )
 
 
 def _comparison_pairs(message: str) -> list[tuple[str, str]]:
@@ -193,7 +268,12 @@ def compact_diagnostic_universes(message: str) -> str:
             return message
         prefix, suffix = message[:clause.start()], clause[0]
         return _compact_universe_blocks(prefix, _referenced_universes(suffix)) + suffix
-    if any(_is_pure_universe_mismatch(a, b) for a, b in _comparison_pairs(message)):
+    reason_non_universe = _unification_reason_is_non_universe(message)
+    if reason_non_universe is False:
+        return message
+    if reason_non_universe is None and any(
+        _is_pure_universe_mismatch(a, b) for a, b in _comparison_pairs(message)
+    ):
         return message
     return compact_signature(message)
 
@@ -595,19 +675,20 @@ def _skip_universe_diff(error: str, preserve_universes: bool, actual: str, expec
 def annotate_types(diagnostic: dict) -> None:
     # Unification errors alone do not assign an expected/actual direction.
     error = diagnostic["message"].rpartition("Error:")[2]
-    preserve_universes = "universe inconsistency" in error.lower()
+    preserve_universes = bool(_UNIVERSE_INCONSISTENCY_RE.search(error))
+    non_universe_reason = _unification_reason_is_non_universe(error) is True
     mismatch = TYPE_MISMATCH_RE.search(error)
     if mismatch:
         actual, expected = mismatch.groups()
         diagnostic.update(actual_type=actual, expected_type=expected)
-        if not _skip_universe_diff(error, preserve_universes, actual, expected):
-            left, right = _compact_diff_pair(actual, expected, preserve_universes=preserve_universes)
-            diff = type_difference(left, right)
-            if len(diff) <= MAX_TYPE_DIFF:
-                diagnostic["type_diff"] = diff
-        return
-    apply_err = UNABLE_TO_APPLY_RE.search(error)
-    if apply_err:
+        if not (non_universe_reason and _same_modulo_universes(actual, expected)):
+            if not _skip_universe_diff(error, preserve_universes, actual, expected):
+                left, right = _compact_diff_pair(actual, expected, preserve_universes=preserve_universes)
+                diff = type_difference(left, right)
+                if len(diff) <= MAX_TYPE_DIFF:
+                    diagnostic["type_diff"] = diff
+            return
+    elif apply_err := UNABLE_TO_APPLY_RE.search(error):
         lemma_type = " ".join(apply_err[1].split())
         if sides := _iff_sides(lemma_type):
             diagnostic.setdefault("hints", []).append(
@@ -631,6 +712,8 @@ def annotate_types(diagnostic: dict) -> None:
     for pattern in UNIFY_RES:
         if unify := pattern.search(error):
             if _skip_universe_diff(error, preserve_universes, unify[1], unify[2]):
+                continue
+            if non_universe_reason and _same_modulo_universes(unify[1], unify[2]):
                 continue
             left, right = _compact_diff_pair(unify[1], unify[2], preserve_universes=preserve_universes)
             shared, diff = _boundary_match(left, right, arrow=" ↔ ")

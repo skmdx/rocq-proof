@@ -2226,3 +2226,382 @@ class DiagnosticHelperTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue().strip(), "Error body.")
         self.assertIn("  … (13 more hypotheses; probe with --goal 1)", stdout.getvalue())
         self.assertNotIn(f"  {hyps_25[5]}\n", stdout.getvalue())
+
+    def test_non_universe_unification_reasons_and_universe_inconsistency_forms(self):
+        univ_a = " ".join(f"Top.{i}" for i in range(40))
+        univ_b = " ".join(f"Top.{i}" for i in range(40, 80))
+
+        # pr_explicit artifact explained by CannotSolveConstraint + ConversionFailed compacts @{...}
+        # and emits the real inner `cannot unify` diff instead of a universe-level type_diff.
+        span_msg = (
+            'Error:\n'
+            f'The term "e@{{{univ_a}}}" has type\n'
+            f' "Span@{{{univ_a}}} C x"\n'
+            'while it is expected to have type\n'
+            f' "Span@{{{univ_b}}} C x"\n'
+            '(cannot satisfy constraint "first 0 = j" == "?Goal";\n'
+            ' cannot unify "first 0 = j" and "s (first k) = j").'
+        )
+        compacted = diag.compact_diagnostic_universes(span_msg)
+        self.assertIn('"Span@{...} C x"', compacted)
+        self.assertIn('"e@{...}"', compacted)
+        self.assertNotIn("Top.20", compacted)
+        self.assertNotIn("Top.60", compacted)
+        self.assertIn('cannot unify "first 0 = j" and "s (first k) = j"', compacted)
+        self.assertNotIn("Top.20", diag.concise_error(span_msg))
+
+        d_span = {"message": span_msg}
+        diag.annotate_types(d_span)
+        self.assertEqual(d_span["actual_type"], f"Span@{{{univ_a}}} C x")
+        self.assertEqual(d_span["expected_type"], f"Span@{{{univ_b}}} C x")
+        self.assertEqual(d_span.get("type_diff"), "first 0 ↔ s (first k)")
+
+        # Short @{u}/@{v} outer pr_explicit artifact and Unable-to-unify outer pair also fall through.
+        short_span = {
+            "message": (
+                'Error: The term "e" has type "Span@{u} C x" '
+                'while it is expected to have type "Span@{v} C x" '
+                '(cannot satisfy constraint "first 0 = j" == "?Goal"; '
+                'cannot unify "first 0 = j" and "s (first k) = j").'
+            )
+        }
+        diag.annotate_types(short_span)
+        self.assertEqual(short_span.get("type_diff"), "first 0 ↔ s (first k)")
+
+        unify_outer = {
+            "message": (
+                f'Error: Unable to unify "Span@{{{univ_a}}} C x" with "Span@{{{univ_b}}} C x" '
+                '(cannot satisfy constraint "first 0 = j" == "?Goal"; '
+                'cannot unify "first 0 = j" and "s (first k) = j").'
+            )
+        }
+        self.assertIn('"Span@{...} C x"', diag.compact_diagnostic_universes(unify_outer["message"]))
+        diag.annotate_types(unify_outer)
+        self.assertEqual(unify_outer.get("type_diff"), "first 0 ↔ s (first k)")
+
+        # Non-universe explain_unification_error reasons without `cannot unify` compact @{...}
+        # and omit bogus universe-level type_diff while retaining actual/expected types.
+        non_univ_reasons = (
+            '(cannot define "?x" with term "f ?x" that would depend on itself)',
+            '(cannot instantiate "?x" because "y" is not in its scope: available arguments are "a" "b")',
+            '(unable to find a well-typed instantiation for "?x": "f" is expected to have a functional type but it has type "nat")',
+            '(unable to find a well-typed instantiation for "?x" of type "nat")',
+            '(unable to find a well-typed instantiation for "?x": cannot ensure that "nat" is a subtype of "bool")',
+            '(cannot satisfy constraint "first 0 = j" == "s (first k) = j")',
+            '("?x" has otherwise to unify with "0" which is incompatible with "1")',
+            '(instance for "?x" refers to a metavariable - please report your exampleat bugtracker.)',
+        )
+        for reason in non_univ_reasons:
+            msg = (
+                f'Error: The term "t" has type "Span@{{{univ_a}}} C" '
+                f'while it is expected to have type "Span@{{{univ_b}}} C" {reason}.'
+            )
+            with self.subTest(reason=reason[:45]):
+                self.assertIn('"Span@{...} C"', diag.compact_diagnostic_universes(msg))
+                self.assertNotIn("Top.20", diag.compact_diagnostic_universes(msg))
+                d = {"message": msg}
+                diag.annotate_types(d)
+                self.assertEqual(d["actual_type"], f"Span@{{{univ_a}}} C")
+                self.assertEqual(d["expected_type"], f"Span@{{{univ_b}}} C")
+                self.assertNotIn("type_diff", d)
+
+        # Zero false positives: no unification reason still preserves pure-universe mismatch.
+        no_reason = (
+            f'Error: The term "t" has type "Foo@{{{univ_a}}} nat" '
+            f'while it is expected to have type "Foo@{{{univ_b}}} nat".'
+        )
+        self.assertEqual(diag.compact_diagnostic_universes(no_reason), no_reason)
+        d_no_reason = {"message": no_reason}
+        diag.annotate_types(d_no_reason)
+        self.assertIn("Top.0", d_no_reason["type_diff"])
+        self.assertNotIn("@{...}", d_no_reason["type_diff"])
+
+        # Zero false positives: inner pure-universe comparisons preserve @{...} (short or long).
+        inner_univ_cases = (
+            '(cannot unify "Foo@{u}" and "Foo@{v}")',
+            '(cannot satisfy constraint "Foo@{u}" == "Foo@{v}")',
+            '(cannot satisfy constraint "x" == "?G"; cannot unify "Foo@{u}" and "Foo@{v}")',
+            '(unable to find a well-typed instantiation for "?x": cannot ensure that "Foo@{u}" is a subtype of "Foo@{v}")',
+            '("?x" has otherwise to unify with "Foo@{u}" which is incompatible with "Foo@{v}")',
+        )
+        for reason in inner_univ_cases:
+            msg = (
+                f'Error: The term "t" has type "Bar@{{{univ_a}}}" '
+                f'while it is expected to have type "Bar@{{{univ_b}}}" {reason}.'
+            )
+            with self.subTest(inner_reason=reason[:45]):
+                self.assertEqual(diag.compact_diagnostic_universes(msg), msg)
+
+        # CannotSolveConstraint wrapping UnifUnivInconsistency still runs universe-inconsistency handling first.
+        base = [f"HoTT.Basics.Overture.{i}" for i in range(90)]
+        actual_u = " ".join([*base[:30], "Top.42", *base[30:]])
+        expected_u = " ".join([*base[:30], "Top.99", *base[30:]])
+        wrapped_inc_tail = "; universe inconsistency: Cannot enforce Top.42 <= Top.99 because Top.99 < Top.42)."
+        wrapped_inc = (
+            f'Error: The term "t" has type "F@{{{actual_u}}}" '
+            f'while it is expected to have type "F@{{{expected_u}}}" '
+            f'(cannot satisfy constraint "G@{{{actual_u}}}" == "G@{{{expected_u}}}"{wrapped_inc_tail}'
+        )
+        self.assertGreater(len(wrapped_inc), 980)
+        compacted_wrapped = diag.compact_diagnostic_universes(wrapped_inc)
+        self.assertIn('"F@{... Top.42 ...}"', compacted_wrapped)
+        self.assertIn('"F@{... Top.99 ...}"', compacted_wrapped)
+        self.assertIn('"G@{... Top.42 ...}"', compacted_wrapped)
+        self.assertTrue(compacted_wrapped.endswith(wrapped_inc_tail))
+        self.assertNotIn("HoTT.Basics.Overture.50", compacted_wrapped)
+        d_wrapped_inc = {"message": wrapped_inc}
+        diag.annotate_types(d_wrapped_inc)
+        self.assertNotIn("type_diff", d_wrapped_inc)
+
+        # Module subtyping `the universe constraints are inconsistent` (himsg.ml:1196) preserves levels.
+        mod_tail = "the universe constraints are inconsistent: Cannot enforce Top.42 <= Top.99 because Top.99 < Top.42."
+        mod_short = (
+            f'Error: Signature components for label Foo do not match: '
+            f'"F@{{{univ_a}}}" {mod_tail}'
+        )
+        self.assertLessEqual(len(mod_short), 980)
+        self.assertEqual(diag.compact_diagnostic_universes(mod_short), mod_short)
+
+        mod_long = (
+            f'Error: Signature components for label Foo do not match: '
+            f'The term "t" has type "F@{{{actual_u}}}" while it is expected to have type "F@{{{expected_u}}}" '
+            f'{mod_tail}'
+        )
+        self.assertGreater(len(mod_long), 980)
+        compacted_mod = diag.compact_diagnostic_universes(mod_long)
+        self.assertIn('"F@{... Top.42 ...}"', compacted_mod)
+        self.assertIn('"F@{... Top.99 ...}"', compacted_mod)
+        self.assertTrue(compacted_mod.endswith(mod_tail))
+        self.assertNotIn("HoTT.Basics.Overture.50", compacted_mod)
+        d_mod_long = {"message": mod_long}
+        diag.annotate_types(d_mod_long)
+        self.assertNotIn("type_diff", d_mod_long)
+
+    def test_source_hints_reason_narrowing_prefix_scan_locals_and_hypotheses(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as tmp:
+            tree = Path(tmp)
+            main_path = Path("Main.v")
+            other_path = Path("Other.v")
+            maps = [("-Q", ".", "")]
+
+            (tree / other_path).write_text(
+                "Local Definition z : nat := 0.\n"
+                "Definition pub_x (n : nat) : nat := n.\n"
+                "Definition marked (n : nat) : nat := n.\n"
+                "Inductive Vec (A : Type) : nat -> Type :=.\n"
+                "Lemma seal : True. Proof. Definition hidden : nat := 0. exact I. Qed.\n"
+            )
+            (tree / main_path).write_text(
+                "Local Definition helper (n : nat) : nat := n.\n"
+                "Definition ident (n : nat) : nat := n.\n"
+            )
+            staged = [other_path, main_path]
+
+            # 1. `Reason is:` narrowing extracts `marked`, not `u` from `Abstracting over the term "u"`.
+            abs_issue = {
+                "message": (
+                    'Error:\nAbstracting over the term "u" leads to a term "fun u => @marked u"\n'
+                    'which is ill-typed.\n'
+                    'Reason is: Illegal application:\n'
+                    'The term "@marked" of type "nat -> nat"\n'
+                    'cannot be applied to the term\n "true" : "bool"\n'
+                    'This term has type "bool" which should be a subtype of "nat".'
+                ),
+            }
+            about = recovery.source_hints(abs_issue, b"", tree, staged, maps, target=main_path)
+            self.assertIsNone(about)
+            self.assertIn("Other.marked", abs_issue.get("signature", ""))
+
+            # `Not enough arguments applied to the "<name>"` (himsg.ml:1406) extracts `Vec`.
+            ind_issue = {
+                "message": 'Error: Not enough arguments applied to the "Vec" in "Vec nat".',
+            }
+            about = recovery.source_hints(ind_issue, b"", tree, staged, maps, target=main_path)
+            self.assertIsNone(about)
+            self.assertIn("Other.Vec", ind_issue.get("signature", ""))
+
+            # 2. `Cannot infer` only extracts implicit-parameter patterns (direct + SubEvar) and never `term "..."`.
+            non_impl_issue = {
+                "message": (
+                    'Error: Cannot infer an internal placeholder of type "nat" '
+                    'in environment: term "marked" is unrelated.'
+                ),
+            }
+            self.assertIsNone(recovery.source_hints(non_impl_issue, b"", tree, staged, maps, target=main_path))
+            self.assertNotIn("signature", non_impl_issue)
+
+            direct_impl = {
+                "message": 'Error: Cannot infer the implicit parameter A of marked whose type is "Type".',
+            }
+            self.assertIsNone(recovery.source_hints(direct_impl, b"", tree, staged, maps, target=main_path))
+            self.assertIn("Other.marked", direct_impl.get("signature", ""))
+
+            sub_evar_impl = {
+                "message": (
+                    'Error: Cannot infer ?A in the partial instance "ident ?A" '
+                    'found for the implicit parameter x of marked whose type is "nat".'
+                ),
+            }
+            self.assertIsNone(recovery.source_hints(sub_evar_impl, b"", tree, staged, maps, target=main_path))
+            self.assertIn("Other.marked", sub_evar_impl.get("signature", ""))
+
+            # 3. Tightened actual_type prefix scan rejects binder/tuple/equation delimiters
+            #    while preserving real application heads.
+            def check_prefix(src: str, marker: str):
+                data = src.encode()
+                offset = data.index(marker.encode())
+                issue = {
+                    "start": diag.location(data, offset),
+                    "message": 'Error: The term "bad" has type "bool" while it is expected to have type "nat".',
+                }
+                diag.annotate_types(issue)
+                return recovery.source_hints(issue, data, tree, staged, maps, target=main_path), issue
+
+            for src, marker in (
+                ("Goal nat. Proof. pose (z := (v; g; gg) : T). Qed.\n", "(v; g; gg)"),
+                ("Goal nat. Proof. pose (z := (v; g; gg) : T). Qed.\n", "gg"),
+                ("Goal nat. Proof. assert (z : bad). Qed.\n", "bad"),
+                ("Goal nat. Proof. exact (v; g; bad). Qed.\n", "bad"),
+                ("Goal nat. Proof. exact (a, bad). Qed.\n", "bad"),
+                ("Goal nat. Proof. exact (f a = bad). Qed.\n", "bad"),
+                ("Goal nat. Proof. exact (x => bad). Qed.\n", "bad"),
+            ):
+                with self.subTest(prefix_reject=src):
+                    res_about, res_issue = check_prefix(src, marker)
+                    self.assertIsNone(res_about)
+                    self.assertNotIn("signature", res_issue)
+
+            for src, marker, expected_sig, expected_about in (
+                ("Goal nat. Proof. exact (ident true). Qed.\n", "true", "Main.ident", None),
+                ("Goal nat. Proof. exact (Nat.add true 0). Qed.\n", "true", None, "Nat.add"),
+                ("Definition bad : nat := ident true.\n", "true", "Main.ident", None),
+                ("Goal nat. Proof. pose (z := ident bad). Qed.\n", "bad", "Main.ident", None),
+                ("Goal nat. Proof. exact (f a true). Qed.\n", "true", None, "f"),
+            ):
+                with self.subTest(prefix_accept=src):
+                    res_about, res_issue = check_prefix(src, marker)
+                    self.assertEqual(res_about, expected_about)
+                    if expected_sig:
+                        self.assertIn(expected_sig, res_issue.get("signature", ""))
+                    else:
+                        self.assertNotIn("signature", res_issue)
+
+            # 4. Cross-file Local exclusion vs same-file Local and qualified Other.z; no proof-internal leak.
+            unqual_z = {
+                "message": 'Error: Illegal application: The term "z" of type "nat" cannot be applied.',
+            }
+            about_z = recovery.source_hints(unqual_z, b"", tree, staged, maps, target=main_path)
+            self.assertEqual(about_z, "z")
+            self.assertNotIn("signature", unqual_z)
+
+            # Even without target=, multi-file staged excludes Local declarations from fast-path attachment.
+            unqual_z_no_target = {
+                "message": 'Error: Illegal application: The term "z" of type "nat" cannot be applied.',
+            }
+            self.assertEqual(recovery.source_hints(unqual_z_no_target, b"", tree, staged, maps), "z")
+            self.assertNotIn("signature", unqual_z_no_target)
+
+            # Proof-internal definition in Other.v is excluded by public=True.
+            hidden_issue = {
+                "message": 'Error: Illegal application: The term "hidden" of type "nat" cannot be applied.',
+            }
+            self.assertEqual(recovery.source_hints(hidden_issue, b"", tree, staged, maps, target=main_path), "hidden")
+            self.assertNotIn("signature", hidden_issue)
+
+            # Same-file Local Definition helper still attaches in Main.v (and single-file target=None).
+            local_helper = {
+                "message": 'Error: Illegal application: The term "helper" of type "nat -> nat" cannot be applied.',
+            }
+            self.assertIsNone(recovery.source_hints(local_helper, b"", tree, staged, maps, target=main_path))
+            self.assertIn("Main.helper", local_helper.get("signature", ""))
+
+            local_helper_single = {
+                "message": 'Error: Illegal application: The term "helper" of type "nat -> nat" cannot be applied.',
+            }
+            self.assertIsNone(recovery.source_hints(local_helper_single, b"", tree, [main_path], maps))
+            self.assertIn("Main.helper", local_helper_single.get("signature", ""))
+
+            # Qualified Other.z still attaches.
+            qual_z = {
+                "message": 'Error: Illegal application: The term "Other.z" of type "nat" cannot be applied.',
+            }
+            self.assertIsNone(recovery.source_hints(qual_z, b"", tree, staged, maps, target=main_path))
+            self.assertIn("Other.z", qual_z.get("signature", ""))
+
+            # 5. Local hypothesis suppression: direct source_hints(..., hypotheses=...) and batch explain().
+            hyp_issue = {
+                "message": 'Error: Illegal application: The term "pub_x" of type "bool -> nat" cannot be applied.',
+            }
+            self.assertIsNone(
+                recovery.source_hints(
+                    hyp_issue, b"", tree, staged, maps, target=main_path, hypotheses=("pub_x : bool -> nat",),
+                )
+            )
+            self.assertNotIn("signature", hyp_issue)
+
+            # Qualified Other.pub_x is NOT suppressed by a local hypothesis named pub_x.
+            qual_hyp_issue = {
+                "message": 'Error: Illegal application: The term "Other.pub_x" of type "nat -> nat" cannot be applied.',
+            }
+            self.assertIsNone(
+                recovery.source_hints(
+                    qual_hyp_issue, b"", tree, staged, maps, target=main_path, hypotheses=("pub_x : bool -> nat",),
+                )
+            )
+            self.assertIn("Other.pub_x", qual_hyp_issue.get("signature", ""))
+
+            # Batch explain(): source_hints attaches fast-path Other.pub_x before Show.,
+            # and explain() strips it once Show. reveals `pub_x` is a local hypothesis.
+            proof_src = (
+                "Lemma shadow (pub_x : bool -> nat) : nat.\n"
+                "Proof.\n"
+                "  exact (pub_x 0).\n"
+                "Qed.\n"
+            )
+            proof_data = proof_src.encode()
+            (tree / main_path).write_bytes(proof_data)
+            err_offset = proof_data.index(b"0")
+            batch_diag = {
+                "severity": "error",
+                "start": diag.location(proof_data, err_offset),
+                "message": 'Error: The term "0" has type "nat" while it is expected to have type "bool".',
+            }
+            diag.annotate_types(batch_diag)
+            report = diag.Report("check", str(main_path), diagnostics=[batch_diag])
+            show_goals = (
+                "1 goal\n\n"
+                "  pub_x : bool -> nat\n"
+                "============================\n"
+                "  nat\n"
+            )
+            called_commands: list[list[str]] = []
+
+            def fake_query(_t, cmds, timeout=None):
+                called_commands.append(list(cmds))
+                return ["shadow", show_goals]
+
+            fake_project = SimpleNamespace(
+                tree=tree,
+                args=SimpleNamespace(maps=maps),
+                query_each=fake_query,
+            )
+            proof_start = proof_data.index(b"Proof.")
+            exact_start = proof_data.index(b"  exact")
+            comp = diag.Compilation(
+                1,
+                batch_diag["message"],
+                [
+                    diag.Sentence(0, proof_start, 0.0),
+                    diag.Sentence(proof_start, exact_start, 0.0),
+                ],
+                timeout=False,
+            )
+            recovery.explain(fake_project, main_path, staged, proof_data, exact_start, comp, report)
+            self.assertEqual(called_commands, [["Show Conjectures.", "Show."]])
+            self.assertNotIn("signature", batch_diag)
+            self.assertEqual(report.goals, show_goals)
