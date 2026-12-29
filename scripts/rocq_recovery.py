@@ -390,7 +390,7 @@ def explain(project: "Project", target: Path, staged: list[Path], data: bytes, o
         goals = output.pending_proof or in_proof(data, result, offset)
         if not goals and not about:
             return
-        if explain_timeout is not None and (explain_timeout < 1.0 or prefix_time >= explain_timeout * 0.85):
+        if explain_timeout is not None and (explain_timeout < 1.5 or (prefix_time + 1.0) >= explain_timeout * 0.75):
             output.explanation_error = f"skipped: prefix took {prefix_time:.1f}s (budget {explain_timeout:.1f}s)"
             return
         commands = [f"About {about}."] if about else []

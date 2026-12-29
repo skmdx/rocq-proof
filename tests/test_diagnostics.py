@@ -57,15 +57,16 @@ class DiagnosticTests(ProofCLI):
         self.assertIn("⊢ True", out)
 
     def test_timeout_and_slow_profile(self):
-        self.env["ROCQ_PROOF_TIMEOUT"] = "1"
-        self.file.write_text("Goal True.\nProof.\ndo 10000000 idtac.\n")
+        self.env["ROCQ_PROOF_TIMEOUT"] = "8"
+        self.file.write_text("Goal True.\nProof.\ndo 100000000 idtac.\n")
         out = self.invoke("check", "Example.v", "--slow", ok=False)
         for part in ("timeout during compile", "last completed: 2:0", "Example.v:2:6",
-                     "command: do 10000000 idtac.", "⊢ True", "profile: dependencies=", "explain="):
+                     "command: do 100000000 idtac.", "⊢ True", "profile: dependencies=", "explain="):
             self.assertIn(part, out)
         probe = self.invoke("probe", "Example.v")
         self.assertIn("2:6", probe)
         self.assertIn("⊢ True", probe)
+        self.env["ROCQ_PROOF_TIMEOUT"] = "1"
         self.file.rename(self.root / "Slow.v")
         self.file.write_text("Require Import Slow.\n")
         out = self.invoke("check", "Example.v", "--slow", ok=False)
@@ -2605,3 +2606,98 @@ class DiagnosticHelperTests(unittest.TestCase):
             self.assertEqual(called_commands, [["Show Conjectures.", "Show."]])
             self.assertNotIn("signature", batch_diag)
             self.assertEqual(report.goals, show_goals)
+
+    def test_eof_import_header_safe_and_unsafe_cases(self):
+        # Safe module-wrapped file with leading headers, comments, strings, closed scopes, and proofs.
+        safe_src = (
+            "(* file header comment *)\n"
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Local Open Scope nat_scope.\n"
+            'Set Warnings "-notation-overridden".\n'
+            "Global Set Implicit Arguments.\n"
+            "Unset Universe Polymorphism.\n"
+            "Module Wrapped.\n"
+            "  Local Definition priv := 1.\n"
+            "  Variable inner_v : nat.\n"
+            "  Lemma ok : priv = 1.\n"
+            "  Proof.\n"
+            "    { reflexivity. }\n"
+            "  Time Qed.\n"
+            "End Wrapped.\n"
+            "Section S.\n"
+            "  Variable a : nat.\n"
+            "  Definition f := a.\n"
+            "End S.\n"
+            "Module Alias := Wrapped.\n"
+            "Module Export PubMod.\n"
+            "  Definition pub_val := 2.\n"
+            "End PubMod.\n"
+            "(* Local Definition commented_out := 3. *)\n"
+        )
+        self.assertEqual(
+            source.eof_import_header(safe_src),
+            [
+                "From Stdlib Require Import Arith.PeanoNat.",
+                "Local Open Scope nat_scope.",
+                'Set Warnings "-notation-overridden".',
+                "Global Set Implicit Arguments.",
+                "Unset Universe Polymorphism.",
+            ],
+        )
+
+        # Safe minimal / no-header / binder-named-Local cases.
+        self.assertEqual(source.eof_import_header(""), [])
+        self.assertEqual(source.eof_import_header("(* only comments *)\n"), [])
+        self.assertEqual(
+            source.eof_import_header("(* Local *) Definition id (Local : nat) := let x := Local in x.\n"),
+            [],
+        )
+
+        # Unsafe cases must return None for conservative fallback to full replay.
+        unsafe_cases = [
+            ("unclosed_section", "Section S.\nVariable x : nat.\n"),
+            ("unclosed_module", "Module M.\nDefinition x := 1.\n"),
+            ("unclosed_module_type", "Module Type T.\nParameter x : nat.\n"),
+            ("unclosed_proof", "Lemma pending : True.\nProof.\n  exact I.\n"),
+            ("unclosed_comment", "Definition x := 1.\n(* dangling\n"),
+            ("unclosed_string", 'Definition x := "dangling.\n'),
+            ("top_local_def", "Local Definition secret := 1.\n"),
+            ("top_local_lemma", "Local Lemma l : True. Proof. exact I. Qed.\n"),
+            ("top_local_notation", 'Local Notation "x ++ y" := (x + y).\n'),
+            ("top_local_infix", 'Local Infix "++" := Nat.add.\n'),
+            ("top_local_instance", "Local Instance inst : True := I.\n"),
+            ("top_local_coercion", "Local Coercion id : nat >-> nat.\n"),
+            ("top_local_hint", "Local Hint Resolve eq_refl : core.\n"),
+            ("top_local_ltac", "Local Ltac mytac := idtac.\n"),
+            ("top_local_arguments", "Local Arguments id {A} x.\n"),
+            ("top_local_canonical", "Local Canonical Structure s := tt.\n"),
+            ("top_local_existing", "Local Existing Instance inst.\n"),
+            ("top_local_opaque", "Local Opaque id.\n"),
+            ("top_local_transparent", "Local Transparent id.\n"),
+            ("top_local_module", "Local Module M. Definition x := 1. End M.\n"),
+            ("top_local_module_alias", "Local Module Alias := Other.\n"),
+            ("top_attr_local_lemma", "#[local] Lemma l : True. Proof. exact I. Qed.\n"),
+            ("top_attr_multi_local", "#[universes(polymorphic), local] Definition p := Type.\n"),
+            ("top_attr_local_scope", "#[local] Open Scope nat_scope.\n"),
+            ("top_time_header", "Time From Stdlib Require Import Arith.\nDefinition x := 1.\n"),
+            ("top_let", "Let x := 1.\n"),
+            ("top_variable", "Variable A : Type.\n"),
+            ("top_variables", "Variables A B : Type.\n"),
+            ("top_hypothesis", "Hypothesis H : True.\n"),
+            ("top_hypotheses", "Hypotheses H1 H2 : True.\n"),
+            ("top_context", "Context (A : Type).\n"),
+            ("top_module_import", "Module Import M. Definition x := 1. End M.\n"),
+            ("top_module_import_alias", "Module Import Alias := Other.\n"),
+            ("late_require", "Definition x := 1.\nFrom Stdlib Require Import Arith.\n"),
+            ("late_import", "Definition x := 1.\nImport Nat.\n"),
+            ("late_export", "Definition x := 1.\nExport Nat.\n"),
+            ("late_open_scope", "Definition x := 1.\nOpen Scope nat_scope.\n"),
+            ("late_close_scope", "Definition x := 1.\nClose Scope nat_scope.\n"),
+            ("late_local_scope", "Definition x := 1.\nLocal Open Scope nat_scope.\n"),
+            ("late_set", "Definition x := 1.\nSet Implicit Arguments.\n"),
+            ("late_unset", "Definition x := 1.\nUnset Universe Polymorphism.\n"),
+            ("trailing_garbage", "Definition x := 1.\nDefinition incomplete"),
+        ]
+        for label, src in unsafe_cases:
+            with self.subTest(case=label):
+                self.assertIsNone(source.eof_import_header(src))

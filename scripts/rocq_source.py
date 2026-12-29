@@ -72,16 +72,43 @@ DECLARATION_RE = re.compile(
 SENTENCE_END = re.compile(r"\.(?=\s|$)")
 PROOF_START = re.compile(r"\s*Proof(?:\s+(?:using|with)\b|\s*\.)")
 PROOF_END = re.compile(r"\s*(?:Qed|Defined|Admitted|Abort|Save)\b")
+EOF_PROOF_END = re.compile(r"(?:(?:Time|Timeout\s+\d+)\s+)*(?:Qed|Defined|Admitted|Abort|Save)\b")
+EOF_HEADER_RE = re.compile(
+    r"^(?:(?:Local|Global)\s+)?"
+    r"(?:(?:From\s+\S+\s+)?Require(?:\s+(?:Import|Export))?"
+    r"|Import|Export|Open\s+Scope|Close\s+Scope|Set|Unset)\b"
+)
+EOF_HEADER_ANY_RE = re.compile(
+    rf"^(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}"
+    r"(?:(?:From\s+\S+\s+)?Require(?:\s+(?:Import|Export))?"
+    r"|Import|Export|Open\s+Scope|Close\s+Scope|Set|Unset)\b"
+)
+EOF_UNSAFE_TOP_RE = re.compile(
+    rf"^(?:(?:Time|Timeout\s+\d+)\s+)*"
+    rf"(?:"
+    rf"(?:(?:#\[[^\]]*\]|Global|Polymorphic|Monomorphic)\s+)*(?:Local\b|#\[[^\]]*\blocal\b)"
+    rf"|{VERNAC_MODS}(?:Let|Variables?|Hypothes(?:is|es)|Context)\b"
+    rf"|{VERNAC_MODS}Module\s+Import\b"
+    rf")"
+)
 LOCAL = re.compile(r"\bLocal\b|#\[[^\]]*\blocal\b")
 SEALED_MODULE_RE = re.compile(r"(?<!<):(?!=)")
 INTERFACES = {"Notation", "Infix", "Inductive", "CoInductive", "Variant", "Record", "Structure", "Class"}
 NON_KERNEL_KINDS = frozenset(("Notation", "Infix", "Ltac", "Module", "Module Type"))
 
 
-def library_name(src: Path, maps: list[tuple[str, str, str]]) -> str:
+def _loadpath(src: Path, maps: list[tuple[str, str, str]]) -> tuple[Path, str]:
     # Prefer the most specific physical load path, including a mapping of ".".
     matches = [(Path(folder), prefix) for _, folder, prefix in maps if src.is_relative_to(folder)]
-    folder, prefix = max(matches, key=lambda item: len(item[0].parts), default=(Path("."), ""))
+    return max(matches, key=lambda item: len(item[0].parts), default=(Path("."), ""))
+
+
+def logical_prefix(src: Path, maps: list[tuple[str, str, str]]) -> str:
+    return _loadpath(src, maps)[1]
+
+
+def library_name(src: Path, maps: list[tuple[str, str, str]]) -> str:
+    folder, prefix = _loadpath(src, maps)
     return ".".join(filter(None, (prefix, *src.relative_to(folder).with_suffix("").parts)))
 
 
@@ -179,6 +206,53 @@ def unclosed_scopes(source: str) -> list[tuple[str, str]]:
         if match := DECLARATION_RE.match(text, begin, end.start()):
             _step_scope(scopes, text, match, end.start())
     return [(scope_kind, scope_name) for scope_kind, scope_name, _ in scopes]
+
+
+def eof_import_header(source: str) -> list[str] | None:
+    """Return leading import/scope/option sentences when EOF can safely load a compiled `.vo`."""
+    try:
+        text = strip_comments_and_strings(source, strict=True)
+    except ProofError:
+        return None
+    if unclosed_scopes(source):
+        return None
+    header: list[str] = []
+    scopes: list[tuple[str, str, str]] = []
+    seen_body = False
+    in_proof = False
+    previous = 0
+    for end in SENTENCE_END.finditer(text):
+        begin, previous = previous, end.end()
+        masked_chunk = text[begin:end.end()]
+        lead = len(masked_chunk) - len(masked_chunk.lstrip())
+        masked_stmt = masked_chunk[lead:]
+        if not masked_stmt or masked_stmt == ".":
+            continue
+        if in_proof:
+            if EOF_PROOF_END.match(masked_stmt.lstrip("} \t\r\n")):
+                in_proof = False
+            continue
+        if PROOF_START.match(masked_stmt):
+            seen_body = True
+            in_proof = True
+            continue
+        if scopes:
+            if match := DECLARATION_RE.match(text, begin, end.start()):
+                _step_scope(scopes, text, match, end.start())
+            continue
+        if EOF_HEADER_ANY_RE.match(masked_stmt):
+            if not seen_body and EOF_HEADER_RE.match(masked_stmt):
+                header.append(source[begin + lead:end.end()])
+                continue
+            return None
+        if EOF_UNSAFE_TOP_RE.match(masked_stmt):
+            return None
+        seen_body = True
+        if match := DECLARATION_RE.match(text, begin, end.start()):
+            _step_scope(scopes, text, match, end.start())
+    if scopes or in_proof or text[previous:].strip():
+        return None
+    return header
 
 
 def _scan_declarations(
