@@ -226,11 +226,47 @@ def _compact_hypothesis(hyp: str) -> str:
     return _compact_span(hyp, 600, 260, 260)
 
 
+def _compact_hypotheses(hypotheses: Sequence[str]) -> list[str]:
+    """Keep focused-goal hypothesis lists bounded while preserving leading context and recent locals."""
+    compacted = [_compact_hypothesis(hyp) for hyp in hypotheses]
+    if len(compacted) <= 16 and sum(len(hyp) for hyp in compacted) <= 1400:
+        return compacted
+
+    tail_count = 0
+    tail_chars = 0
+    for hyp in reversed(compacted):
+        if tail_count >= 10:
+            break
+        if tail_count >= 3 and tail_chars + len(hyp) > 900:
+            break
+        tail_count += 1
+        tail_chars += len(hyp)
+
+    tail_start = len(compacted) - tail_count
+    if tail_start < 2:
+        return compacted
+
+    head_count = 0
+    total_chars = tail_chars
+    for hyp in compacted[: min(2, tail_start - 2)]:
+        if total_chars + len(hyp) > 1200:
+            break
+        head_count += 1
+        total_chars += len(hyp)
+
+    omitted = tail_start - head_count
+    return [
+        *compacted[:head_count],
+        f"… ({omitted} more hypotheses; probe with --goal 1)",
+        *compacted[tail_start:],
+    ]
+
+
 def render_goals(hypotheses: Sequence[str], conclusions: Sequence[str], *,
                  shelf: Sequence[str] = (), stack: Sequence[str] = (), given_up: Sequence[str] = ()) -> str:
     lines = [f"{len(conclusions)} focused goal(s)"]
     if conclusions:
-        lines.extend(f"  {_compact_hypothesis(hyp)}" for hyp in hypotheses)
+        lines.extend(f"  {hyp}" for hyp in _compact_hypotheses(hypotheses))
         lines.append(f"  ⊢ {_compact_span(compact_signature(conclusions[0]), 1200, 560, 560)}")
     for index, goal in enumerate(conclusions[1:10], 2):
         lines.append(f"subgoal {index}: ⊢ {_compact_span(compact_signature(goal), 240, 110, 110)}")

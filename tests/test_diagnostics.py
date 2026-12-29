@@ -2115,3 +2115,114 @@ class DiagnosticHelperTests(unittest.TestCase):
         self.assertIn("@q@{HoTT.0 HoTT.1 … (116 more) … HoTT.118 HoTT.119}", bounded_huge)
         self.assertIn("\n…\n", bounded_huge)
         self.assertTrue(bounded_huge.endswith("TAIL_MARK"))
+
+    def test_render_goals_bounds_hypothesis_list_budget(self):
+        # Boundary: <=16 hypotheses AND <=1400 total compacted chars render 100% verbatim.
+        boundary_hyps = [f"H{i:02d} : " + ("p" * (82 if i < 8 else 81)) for i in range(16)]
+        self.assertEqual(sum(len(h) for h in boundary_hyps), 1400)
+        self.assertEqual(
+            diag.render_goals(boundary_hyps, ["True"]),
+            "\n".join(["1 focused goal(s)", *(f"  {h}" for h in boundary_hyps), "  ⊢ True"]),
+        )
+
+        # Universe-heavy hypotheses whose compacted total stays <=1400 keep all entries.
+        univs = " ".join(f"u{i}" for i in range(120))
+        univ_hyps = [f"U{i} : Foo@{{{univs}}} nat" for i in range(10)]
+        self.assertGreater(sum(len(h) for h in univ_hyps), 1400)
+        rendered_univ = diag.render_goals(univ_hyps, ["True"])
+        self.assertNotIn("more hypotheses", rendered_univ)
+        for i in range(10):
+            self.assertIn(f"  U{i} : Foo@{{...}} nat", rendered_univ)
+
+        # >16 hypotheses (25 normal hyps) keep first 2 + omission marker + last 10.
+        hyps_25 = [f"H{i} : P{i} nat" for i in range(25)]
+        rendered_25 = diag.render_goals(hyps_25, ["Goal"])
+        self.assertEqual(
+            rendered_25,
+            "\n".join([
+                "1 focused goal(s)",
+                f"  {hyps_25[0]}",
+                f"  {hyps_25[1]}",
+                "  … (13 more hypotheses; probe with --goal 1)",
+                *(f"  {h}" for h in hyps_25[15:]),
+                "  ⊢ Goal",
+            ]),
+        )
+
+        # 22 long HoTT hypotheses totaling >2000 chars keep first 2 + omission marker + bounded recent tail.
+        hott_hyps = [
+            "A : Type",
+            "B : Type",
+            *(
+                f"H{i:02d} : forall (x : A) (y : B), Equiv (F{i:02d} x) (G{i:02d} x) -> "
+                f"Path (transport P (p{i:02d} x y) (u{i:02d} x)) (v{i:02d} x y) -> B"
+                for i in range(2, 22)
+            ),
+        ]
+        self.assertGreater(sum(len(h) for h in hott_hyps), 2000)
+        rendered_hott = diag.render_goals(hott_hyps, ["Goal"])
+        hott_lines = rendered_hott.splitlines()
+        self.assertEqual(hott_lines[1], "  A : Type")
+        self.assertEqual(hott_lines[2], "  B : Type")
+        self.assertEqual(hott_lines[3], "  … (12 more hypotheses; probe with --goal 1)")
+        self.assertEqual(hott_lines[4:-1], [f"  {h}" for h in hott_hyps[-8:]])
+        self.assertEqual(hott_lines[-1], "  ⊢ Goal")
+        self.assertNotIn(hott_hyps[2], rendered_hott)
+        self.assertNotIn(hott_hyps[10], rendered_hott)
+        self.assertLessEqual(len(rendered_hott), 1000)
+
+        # <=16 hypotheses exceeding 1400 chars still compact while keeping head + recent tail.
+        hyps_12_long = [f"L{i:02d} : " + ("q" * 150) for i in range(12)]
+        self.assertGreater(sum(len(h) for h in hyps_12_long), 1800)
+        rendered_12 = diag.render_goals(hyps_12_long, ["True"])
+        self.assertIn(f"  {hyps_12_long[0]}", rendered_12)
+        self.assertIn(f"  {hyps_12_long[1]}", rendered_12)
+        self.assertIn("  … (5 more hypotheses; probe with --goal 1)", rendered_12)
+        self.assertIn(f"  {hyps_12_long[-1]}", rendered_12)
+        self.assertNotIn(hyps_12_long[3], rendered_12)
+
+        # Very large tail hypotheses still preserve at least the last 3 local hypotheses.
+        hyps_20_huge = [f"M{i:02d} : " + ("z" * 440) for i in range(20)]
+        rendered_huge = diag.render_goals(hyps_20_huge, ["True"])
+        self.assertEqual(
+            rendered_huge,
+            "\n".join([
+                "1 focused goal(s)",
+                "  … (17 more hypotheses; probe with --goal 1)",
+                *(f"  {h}" for h in hyps_20_huge[-3:]),
+                "  ⊢ True",
+            ]),
+        )
+
+        # Small counts (3-4 long hypotheses >1400 total chars) never emit `0 more` or `1 more`.
+        for count in (3, 4):
+            few_long = [f"S{i} : " + ("w" * 515) for i in range(count)]
+            self.assertGreater(sum(len(h) for h in few_long), 1500)
+            rendered_few = diag.render_goals(few_long, ["True"])
+            self.assertNotIn("more hypotheses", rendered_few)
+            self.assertNotIn("0 more", rendered_few)
+            self.assertEqual(
+                rendered_few,
+                "\n".join(["1 focused goal(s)", *(f"  {h}" for h in few_long), "  ⊢ True"]),
+            )
+
+        # Explicit render_selected_goals() (`probe --goal N`) keeps all 25 hypotheses verbatim.
+        selected = diag.render_selected_goals(1, [(1, hyps_25, "Goal")])
+        self.assertNotIn("more hypotheses", selected)
+        for hyp in hyps_25:
+            self.assertIn(f"  {hyp}\n", selected)
+
+        # Report.emit still dedups against all raw hypotheses while bounding rendered goal output.
+        show_25 = "1 goal\n\n" + "\n".join(f"  {h}" for h in hyps_25) + "\n============================\n  Goal"
+        report = diag.Report(
+            mode="check",
+            file="A.v",
+            diagnostics=[{"severity": "error", "message": "In environment\n" + "\n".join(hyps_25) + "\nError body."}],
+            goals=show_25,
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            report.emit()
+        self.assertEqual(stderr.getvalue().strip(), "Error body.")
+        self.assertIn("  … (13 more hypotheses; probe with --goal 1)", stdout.getvalue())
+        self.assertNotIn(f"  {hyps_25[5]}\n", stdout.getvalue())
