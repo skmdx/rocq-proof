@@ -5,6 +5,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -29,12 +31,65 @@ from rocq_recovery import (
     compact_signature, count_admitted, format_timeout_command, pending_proof_name,
     should_attach_signature, source_hints, subsequent_errors, timeout_context,
 )
-from rocq_rpc import Document, deadline, open_document
+from rocq_rpc import (
+    ClientDisconnected, Document, deadline, lsp_max_mem_mb, meminfo_mb, open_document,
+    process_rss_kb,
+)
 from rocq_source import SENTENCE_END, probe_offset, strip_comments_and_strings, unclosed_scopes
 
 
-IDLE_TIMEOUT = 1800
+DEFAULT_MAX_SESSIONS = 2
+IDLE_TIMEOUT = 300
 ABOUT_TIMEOUT = 5.0
+SESSION_REGISTRY_DIR = ".lsp-sessions"
+SESSION_REGISTRY_LOCK = ".lsp-sessions.lock"
+DEFAULT_MIN_AVAIL_MB_CAP = 2048
+STOP_REQUEST_TIMEOUT = 2.0
+
+
+class SessionUnavailable(Exception):
+    """LSP session could not be acquired due to policy limits; caller falls back to batch."""
+
+
+def max_sessions() -> int:
+    raw = os.getenv("ROCQ_PROOF_MAX_SESSIONS")
+    if raw is None:
+        return DEFAULT_MAX_SESSIONS
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ProofError("invalid ROCQ_PROOF_MAX_SESSIONS") from error
+    if value < 0:
+        raise ProofError("invalid ROCQ_PROOF_MAX_SESSIONS")
+    return value
+
+
+def idle_timeout() -> float:
+    raw = os.getenv("ROCQ_PROOF_IDLE_TIMEOUT")
+    if raw is None:
+        return float(IDLE_TIMEOUT)
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ProofError("invalid ROCQ_PROOF_IDLE_TIMEOUT") from error
+    if not math.isfinite(value) or value <= 0:
+        raise ProofError("invalid ROCQ_PROOF_IDLE_TIMEOUT")
+    return value
+
+
+def min_avail_mb(mem_total_mb: int | None) -> int:
+    raw = os.getenv("ROCQ_PROOF_MIN_AVAIL_MB")
+    if raw is not None:
+        try:
+            value = int(raw)
+        except ValueError as error:
+            raise ProofError("invalid ROCQ_PROOF_MIN_AVAIL_MB") from error
+        if value < 0:
+            raise ProofError("invalid ROCQ_PROOF_MIN_AVAIL_MB")
+        return value
+    if mem_total_mb is None:
+        return 0
+    return min(DEFAULT_MIN_AVAIL_MB_CAP, mem_total_mb // 10)
 
 
 def settings() -> str:
@@ -126,13 +181,16 @@ class Session:
         self.resources.close()
         self.document = self.identity = None
 
-    def inspect(self, request: dict) -> dict:
+    def inspect(self, request: dict, *, client: socket.socket | None = None) -> dict:
         if request["settings"] != self.settings:
             raise ProofError("Rocq executable or environment changed, restart the session")
         target = proof.project_path(Path(request["file"]))
         maps = [(flag, folder, logical) for flag, folder, logical in request["maps"]]
         external_maps = [(flag, folder, logical) for flag, folder, logical in request["external_maps"]]
         coq_args = list(request["coq_args"])
+        max_mem_mb = request.get("max_mem_mb")
+        if max_mem_mb is None:
+            max_mem_mb = lsp_max_mem_mb()
         args = argparse.Namespace(
             root=self.root,
             maps=maps,
@@ -171,85 +229,115 @@ class Session:
                 project.build_graph(graph, exclude={target}, keys=keys)
                 coqlib = project.run("c", "-where").stdout.strip()
                 self.document = staging.enter_context(
-                    open_document(tree, target, maps, coqlib, args.timeout, external_maps, coq_args)
+                    open_document(
+                        tree, target, maps, coqlib, args.timeout, external_maps, coq_args,
+                        max_mem_mb=max_mem_mb, client=client,
+                    )
                 )
                 self.identity = identity
                 self.resources = staging.pop_all()
             assert self.document is not None
+            self.document.max_mem_mb = max_mem_mb
+            self.document.client = client
             try:
-                with deadline(args.timeout):
-                    result = self.document.inspect(data, offset)
-            except RocqTimeout as error:
-                raise RocqTimeout(
-                    format_lsp_timeout(target, data, self.document.progress_offset(data), str(error))
-                ) from error
-            issue = first_error(result)
-            # rocq-lsp accepts a prefix being edited. A successful check
-            # requires the final proof and any open scopes to have been closed.
-            result["pending_proof"] = None
-            result["more_errors"] = []
-            result["omitted_errors"] = 0
-            result["admitted"] = 0
-            if offset is None and not issue and self.document.eof.get("goals") is not None:
-                offset = len(data)
-                result["goals"] = self.document.eof.get("goals")
-                if request["action"] == "check":
-                    result["pending_proof"] = {
-                        "at": proof.location(data, len(data)),
-                        "name": pending_proof_name(data),
-                    }
-            elif offset is None and (issue or request["action"] == "probe"):
-                offset = proof.byte_offset(data, issue["start"]) if issue else len(data)
-                with deadline(args.timeout):
-                    state = self.document.eof if offset == len(data) else self.document.goals(data, offset)
-                    result["goals"] = state.get("goals")
-            if offset is not None:
-                result["at"] = proof.location(data, offset)
-            if request["action"] == "check":
-                if issue:
-                    annotate_types(issue)
-                    hyps = lsp_hypotheses(result["goals"])
-                    annotate_context_hints(issue, hyps)
-                    # Re-scan current sources even if the active document did not change.
-                    name = source_hints(issue, data, tree, staged, maps, target=target, hypotheses=hyps)
-                    if name:
-                        err_off = proof.byte_offset(data, issue["start"])
-                        point = sentence_prefix_offset(data, err_off)
-                        about_timeout = (
-                            min(args.timeout, ABOUT_TIMEOUT)
-                            if args.timeout is not None
-                            else ABOUT_TIMEOUT
+                if (
+                    request["action"] == "probe"
+                    and offset is not None
+                    and offset < len(data)
+                    and not (self.document.source == data and self.document.eof)
+                ):
+                    eval_data = data[:offset]
+                    eval_offset: int | None = len(eval_data)
+                else:
+                    eval_data = data
+                    eval_offset = offset
+                try:
+                    with deadline(args.timeout):
+                        result = self.document.inspect(eval_data, eval_offset)
+                except RocqTimeout as error:
+                    raise RocqTimeout(
+                        format_lsp_timeout(
+                            target, eval_data, self.document.progress_offset(eval_data), str(error)
                         )
-                        try:
-                            with deadline(about_timeout):
-                                info = self.document.about(data, point, name)
-                            showing_goals = bool(result["goals"] and result["goals"]["goals"])
-                            if info and should_attach_signature(name, info, showing_goals=showing_goals):
-                                issue["signature"] = compact_signature(info)
-                        except (RocqTimeout, OSError) as error:
-                            self.close()
-                            result["signature_error"] = str(error)
-                        except ProofError as error:
-                            if self.document.server.poll() is not None or self.document.items is None:
+                    ) from error
+                issue = first_error(result)
+                # rocq-lsp accepts a prefix being edited. A successful check
+                # requires the final proof and any open scopes to have been closed.
+                result["pending_proof"] = None
+                result["more_errors"] = []
+                result["omitted_errors"] = 0
+                result["admitted"] = 0
+                if offset is None and not issue and self.document.eof.get("goals") is not None:
+                    offset = len(data)
+                    result["goals"] = self.document.eof.get("goals")
+                    if request["action"] == "check":
+                        result["pending_proof"] = {
+                            "at": proof.location(data, len(data)),
+                            "name": pending_proof_name(data),
+                        }
+                elif offset is None and (issue or request["action"] == "probe"):
+                    offset = proof.byte_offset(data, issue["start"]) if issue else len(data)
+                    with deadline(args.timeout):
+                        state = self.document.eof if offset == len(data) else self.document.goals(data, offset)
+                        result["goals"] = state.get("goals")
+                if offset is not None:
+                    result["at"] = proof.location(data, offset)
+                if request["action"] == "check":
+                    if issue:
+                        annotate_types(issue)
+                        hyps = lsp_hypotheses(result["goals"])
+                        annotate_context_hints(issue, hyps)
+                        # Re-scan current sources even if the active document did not change.
+                        name = source_hints(issue, data, tree, staged, maps, target=target, hypotheses=hyps)
+                        if name:
+                            err_off = proof.byte_offset(data, issue["start"])
+                            point = sentence_prefix_offset(data, err_off)
+                            about_timeout = (
+                                min(args.timeout, ABOUT_TIMEOUT)
+                                if args.timeout is not None
+                                else ABOUT_TIMEOUT
+                            )
+                            try:
+                                with deadline(about_timeout):
+                                    info = self.document.about(data, point, name)
+                                showing_goals = bool(result["goals"] and result["goals"]["goals"])
+                                if info and should_attach_signature(name, info, showing_goals=showing_goals):
+                                    issue["signature"] = compact_signature(info)
+                            except ClientDisconnected:
                                 self.close()
-                            result["signature_error"] = str(error)
-                    more, omitted = subsequent_errors(data, result["diagnostics"])
-                    result["more_errors"] = more
-                    result["omitted_errors"] = omitted
-                elif result["pending_proof"] is None:
-                    if open_scopes := unclosed_scopes(data.decode("utf-8")):
-                        scope_kind, scope_name = open_scopes[-1]
-                        eof = proof.location(data, len(data))
-                        result["diagnostics"].append({
-                            "severity": "error",
-                            "start": eof,
-                            "end": eof,
-                            "message": f"The {scope_kind} {scope_name} needs to be closed.",
-                        })
-                        result["at"] = eof
-                        result["goals"] = None
-                    else:
-                        result["admitted"] = count_admitted(data)
+                                raise
+                            except (RocqTimeout, OSError) as error:
+                                self.close()
+                                result["signature_error"] = str(error)
+                            except ProofError as error:
+                                if self.document.server.poll() is not None or self.document.items is None:
+                                    self.close()
+                                result["signature_error"] = str(error)
+                        more, omitted = subsequent_errors(data, result["diagnostics"])
+                        result["more_errors"] = more
+                        result["omitted_errors"] = omitted
+                    elif result["pending_proof"] is None:
+                        if open_scopes := unclosed_scopes(data.decode("utf-8")):
+                            scope_kind, scope_name = open_scopes[-1]
+                            eof = proof.location(data, len(data))
+                            result["diagnostics"].append({
+                                "severity": "error",
+                                "start": eof,
+                                "end": eof,
+                                "message": f"The {scope_kind} {scope_name} needs to be closed.",
+                            })
+                            result["at"] = eof
+                            result["goals"] = None
+                        else:
+                            result["admitted"] = count_admitted(data)
+            finally:
+                if self.document is not None:
+                    self.document.client = None
+            if self.document is not None and max_mem_mb > 0:
+                rss_kb = process_rss_kb(self.document.server.pid)
+                recycle_mb = max_mem_mb // 2
+                if rss_kb is not None and recycle_mb > 0 and rss_kb > recycle_mb * 1024:
+                    self.close()
         result["file"] = str(target)
         return result
 
@@ -271,22 +359,276 @@ def read(connection: socket.socket) -> dict:
     return json.loads(raw)
 
 
-def serve(root: Path, listener: socket.socket) -> None:
+def _session_key(root: Path) -> str:
+    return hashlib.sha256(os.fsencode(root)).hexdigest()
+
+
+def _session_address(key: str) -> str:
+    return f"\0rocq-proof-{os.geteuid()}-{key}"
+
+
+def _registry_dir(cache: Path) -> Path:
+    directory = cache / SESSION_REGISTRY_DIR
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def _registry_lock_path(cache: Path) -> Path:
+    return cache / SESSION_REGISTRY_LOCK
+
+
+@contextmanager
+def _registry_lock(cache: Path) -> Iterator[None]:
+    fd = os.open(_registry_lock_path(cache), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _write_meta(fd: int, record: dict, min_size: int = 0) -> int:
+    raw = json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
+    # Pad with trailing spaces so in-place updates never shrink or call ftruncate
+    # while scanners read the file concurrently.
+    size = max(len(raw), min_size)
+    if len(raw) < size:
+        raw = raw[:-1] + b" " * (size - len(raw)) + b"\n"
+    os.pwrite(fd, raw, 0)
+    return size
+
+
+class _SessionLease:
+    """Holds a daemon's lifetime exclusive flock on `.lsp-sessions/<key>.json`."""
+
+    def __init__(self, cache: Path, root: Path, address: str, fd: int | None):
+        self.cache = cache
+        self.root = root
+        self.address = address
+        self.path = _registry_dir(cache) / f"{_session_key(root)}.json"
+        if fd is None:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(fd, 0)
+        else:
+            os.set_inheritable(fd, False)
+        self.fd: int | None = fd
+        self._size = os.fstat(fd).st_size
+        self.update(busy=True)
+
+    def update(self, *, busy: bool) -> None:
+        if self.fd is None:
+            return
+        record = {
+            "pid": os.getpid(),
+            "root": os.fsdecode(self.root),
+            "address": self.address,
+            "last_used": time.time(),
+            "busy": busy,
+        }
+        self._size = _write_meta(self.fd, record, self._size)
+
+    def close(self) -> None:
+        if self.fd is None:
+            return
+        fd = self.fd
+        self.fd = None
+        lock_fd: int | None = None
+        try:
+            # Non-blocking so exiting daemons never invert lock order against
+            # registry callers waiting for this flock to drop.
+            lock_fd = os.open(_registry_lock_path(self.cache), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            my_ino = os.fstat(fd).st_ino
+            try:
+                if self.path.stat().st_ino == my_ino:
+                    self.path.unlink()
+            except FileNotFoundError:
+                pass
+        except OSError:
+            pass
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            os.close(fd)
+
+
+def _scan_live_sessions(cache: Path) -> list[dict]:
+    """Return live session records and unlink unlocked stale entries. Caller holds `_registry_lock`."""
+    reg_dir = _registry_dir(cache)
+    live: list[dict] = []
+    with os.scandir(reg_dir) as it:
+        for entry in it:
+            if not entry.name.endswith(".json"):
+                continue
+            path = Path(entry.path)
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                continue
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                        continue
+                    raw = os.pread(fd, 65536, 0)
+                    try:
+                        record = json.loads(raw)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        record = {"pid": 0, "root": "", "address": "", "last_used": 0.0, "busy": True}
+                    record["_path"] = path
+                    live.append(record)
+                    continue
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            finally:
+                os.close(fd)
+    return live
+
+
+def _wait_meta_released(path: Path, timeout: float = 2.0) -> bool:
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    return False
+            else:
+                try:
+                    if path.stat().st_ino == os.fstat(fd).st_ino:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+                return True
+        finally:
+            os.close(fd)
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
+
+
+def _stop_registered_session(entry: dict, timeout: float = STOP_REQUEST_TIMEOUT) -> bool:
+    path: Path = entry["_path"]
+    address: str = entry.get("address", "")
+    stopped_via_rpc = False
+    if address:
+        try:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(timeout)
+                client.connect(address)
+                if same_user(client):
+                    send(client, {"action": "stop"})
+                    reply = read(client)
+                    stopped_via_rpc = bool(reply.get("stopped"))
+        except (OSError, ProofError, ValueError):
+            pass
+    if stopped_via_rpc:
+        return _wait_meta_released(path, timeout=1.0)
+    pid = entry.get("pid") or 0
+    if not pid:
+        try:
+            pid = json.loads(path.read_bytes()).get("pid") or 0
+        except (OSError, ValueError):
+            pid = 0
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return _wait_meta_released(path, timeout=timeout)
+
+
+def _acquire_meta_fd(cache: Path, root: Path, address: str, timeout: float = 3.0) -> tuple[int, Path]:
+    """Acquire an exclusive flock on `<key>.json` and write initial busy metadata before spawning."""
+    path = _registry_dir(cache) / f"{_session_key(root)}.json"
+    end = time.monotonic() + timeout
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            if time.monotonic() >= end:
+                raise ProofError("timed out waiting for previous rocq-proof session to exit")
+            time.sleep(0.02)
+            continue
+        try:
+            if path.stat().st_ino != os.fstat(fd).st_ino:
+                os.close(fd)
+                continue
+        except FileNotFoundError:
+            os.close(fd)
+            continue
+        os.ftruncate(fd, 0)
+        _write_meta(fd, {
+            "pid": 0,
+            "root": os.fsdecode(root),
+            "address": address,
+            "last_used": time.time(),
+            "busy": True,
+        })
+        return fd, path
+
+
+def stop_all_sessions() -> int:
+    """Stop every live registered rocq-lsp session in the current cache."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    cache = proof.cache_path()
+    if not (cache / SESSION_REGISTRY_DIR).is_dir():
+        return 0
+    cache = proof.cache_dir()
+    stopped = 0
+    with _registry_lock(cache):
+        for entry in _scan_live_sessions(cache):
+            if _stop_registered_session(entry):
+                stopped += 1
+    return stopped
+
+
+def serve(root: Path, listener: socket.socket, meta_fd: int | None = None) -> None:
     def terminate(signum, frame):
         raise SystemExit
 
     signal.signal(signal.SIGTERM, terminate)
+    os.set_inheritable(listener.fileno(), False)
     session = Session(root)
-    listener.settimeout(IDLE_TIMEOUT)
+    address = _session_address(_session_key(root))
+    lease = _SessionLease(session.cache, root, address, meta_fd)
+    idle = idle_timeout()
+    first_accept = True
     try:
         while True:
+            listener.settimeout(min(2.0, idle) if first_accept else idle)
             try:
                 client, _ = listener.accept()
             except TimeoutError:
+                if first_accept:
+                    first_accept = False
+                    lease.update(busy=False)
+                    if idle <= 2.0:
+                        return
+                    continue
                 return
+            first_accept = False
             with client:
                 if not same_user(client):
+                    lease.update(busy=False)
                     continue
+                lease.update(busy=True)
                 client.settimeout(10)
                 try:
                     request = read(client)
@@ -294,21 +636,69 @@ def serve(root: Path, listener: socket.socket) -> None:
                     if action == "stop":
                         session.close()
                         listener.close()
+                        lease.close()
                         send(client, {"stopped": True})
                         return
-                    result = session.inspect(request)
+                    result = session.inspect(request, client=client)
+                except ClientDisconnected:
+                    session.close()
+                    lease.update(busy=False)
+                    continue
                 except (OSError, ProofError, ValueError) as error:
                     session.close()
                     result = {"error": str(error)}
                 except Exception as error:
-                    send(client, {"error": f"session failed: {type(error).__name__}: {error}"})
+                    try:
+                        send(client, {"error": f"session failed: {type(error).__name__}: {error}"})
+                    except OSError:
+                        pass
                     raise
+                lease.update(busy=False)
                 try:
                     send(client, result)
                 except (ConnectionError, TimeoutError):
-                    continue
+                    pass
     finally:
         session.close()
+        listener.close()
+        lease.close()
+
+
+def _prepare_spawn(cache: Path, limit: int) -> None:
+    """Enforce low-memory guard and global session cap under `_registry_lock(cache)`."""
+    live = _scan_live_sessions(cache)
+    mem = meminfo_mb()
+    if mem is not None:
+        mem_total, mem_avail = mem
+        threshold = min_avail_mb(mem_total)
+        if threshold > 0 and mem_avail < threshold:
+            idle_entries = sorted(
+                (entry for entry in live if not entry.get("busy")),
+                key=lambda entry: entry.get("last_used", 0.0),
+            )
+            for entry in idle_entries:
+                _stop_registered_session(entry)
+            live = _scan_live_sessions(cache)
+            mem_after = meminfo_mb()
+            if mem_after is not None and mem_after[1] < threshold:
+                raise SessionUnavailable(
+                    f"available memory {mem_after[1]} MiB below threshold {threshold} MiB"
+                )
+    if len(live) >= limit:
+        idle_entries = sorted(
+            (entry for entry in live if not entry.get("busy")),
+            key=lambda entry: entry.get("last_used", 0.0),
+        )
+        need = len(live) - limit + 1
+        evicted = 0
+        for entry in idle_entries:
+            if evicted >= need:
+                break
+            if _stop_registered_session(entry):
+                evicted += 1
+        live = _scan_live_sessions(cache)
+        if len(live) >= limit:
+            raise SessionUnavailable(f"all {len(live)} rocq-lsp session(s) are busy (limit {limit})")
 
 
 def transact(root: Path, request: dict) -> dict:
@@ -316,24 +706,58 @@ def transact(root: Path, request: dict) -> dict:
     # directory. Check peer credentials in both directions before sending data.
     if not sys.platform.startswith("linux"):
         raise ProofError("rocq-proof sessions require Linux Unix socket credentials")
-    key = hashlib.sha256(os.fsencode(root)).hexdigest()
-    address = f"\0rocq-proof-{os.geteuid()}-{key}"
+    is_stop = request["action"] == "stop"
+    limit = 0 if is_stop else max_sessions()
+    if not is_stop and limit == 0:
+        raise SessionUnavailable("rocq-lsp sessions disabled (ROCQ_PROOF_MAX_SESSIONS=0)")
+    key = _session_key(root)
+    address = _session_address(key)
     with socket.socket(socket.AF_UNIX) as client:
         timeout = request.get("timeout", proof.DEFAULT_TIMEOUT)
         client.settimeout(None if timeout is None else 5 * max(proof.DEFAULT_TIMEOUT, timeout))
         try:
             client.connect(address)
         except ConnectionRefusedError:
-            if request["action"] == "stop":
+            if is_stop:
                 return {"stopped": False}
-            with socket.socket(socket.AF_UNIX) as listener:
-                listener.bind(address)
-                listener.listen()
-                fd = listener.fileno()
-                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(root), str(fd)],
-                                 cwd=proof.cache_dir(), pass_fds=(fd,), start_new_session=True,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            client.connect(address)
+            cache = proof.cache_dir()
+            with _registry_lock(cache):
+                try:
+                    client.connect(address)
+                except ConnectionRefusedError:
+                    _prepare_spawn(cache, limit)
+                    meta_fd, meta_path = _acquire_meta_fd(cache, root, address)
+                    spawned = False
+                    try:
+                        with socket.socket(socket.AF_UNIX) as listener:
+                            listener.bind(address)
+                            listener.listen()
+                            listener_fd = listener.fileno()
+                            subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    str(Path(__file__).resolve()),
+                                    str(root),
+                                    str(listener_fd),
+                                    str(meta_fd),
+                                ],
+                                cwd=cache,
+                                pass_fds=(listener_fd, meta_fd),
+                                start_new_session=True,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            spawned = True
+                    finally:
+                        if not spawned:
+                            try:
+                                if meta_path.stat().st_ino == os.fstat(meta_fd).st_ino:
+                                    meta_path.unlink()
+                            except FileNotFoundError:
+                                pass
+                        os.close(meta_fd)
+                    client.connect(address)
         if not same_user(client):
             raise ProofError("rocq-proof session belongs to another user")
         send(client, request)
@@ -389,25 +813,33 @@ def focused_goals(goals: dict | None, selected: Sequence[int] = ()) -> str:
                         shelf=shelf, stack=stack, given_up=given_up)
 
 
-def run(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace) -> bool:
     if args.mode == "stop":
+        if getattr(args, "all", False):
+            stopped = stop_all_sessions()
+            print(f"stopped {stopped} session(s)" if stopped else "no running session")
+            return True
         result = transact(args.root, {"action": "stop"})
         print("session stopped" if result["stopped"] else "no running session")
-        return
-    result = transact(args.root, {
-        "action": args.mode,
-        "file": str(args.file),
-        "maps": args.maps,
-        "external_maps": args.external_maps,
-        "coq_args": args.coq_args,
-        "timeout": args.timeout,
-        "jobs": args.jobs,
-        "settings": settings(),
-        "at": args.at,
-    })
+        return True
+    try:
+        result = transact(args.root, {
+            "action": args.mode,
+            "file": str(args.file),
+            "maps": args.maps,
+            "external_maps": args.external_maps,
+            "coq_args": args.coq_args,
+            "timeout": args.timeout,
+            "jobs": args.jobs,
+            "settings": settings(),
+            "at": args.at,
+            "max_mem_mb": lsp_max_mem_mb(),
+        })
+    except SessionUnavailable:
+        return False
     if args.mode == "probe":
         print(f"{args.file}:{result['at']}: {focused_goals(result['goals'], args.goals)}")
-        return
+        return True
     if pending := result["pending_proof"]:
         try:
             print(format_pending_proof(str(args.file), pending["at"], pending["name"]), file=sys.stderr)
@@ -445,8 +877,10 @@ def run(args: argparse.Namespace) -> None:
     print(f"checked {args.file} (rocq-lsp)")
     if note := admitted_note(result["admitted"]):
         print(note)
+    return True
 
 
 if __name__ == "__main__":
+    meta_fd = int(sys.argv[3]) if len(sys.argv) > 3 else None
     with socket.socket(fileno=int(sys.argv[2])) as listener:
-        serve(Path(sys.argv[1]), listener)
+        serve(Path(sys.argv[1]), listener, meta_fd)

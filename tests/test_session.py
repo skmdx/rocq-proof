@@ -1347,3 +1347,637 @@ class TimeoutFormattingUnitTest(unittest.TestCase):
         trailing_off = diag.byte_offset(trailing_only, "1:10")
         self.assertIsNone(recovery.timeout_command_offset(trailing_only, trailing_off))
         self.assertIsNone(recovery.format_timeout_command(trailing_only, trailing_off))
+
+
+class LspSafetyUnitTest(unittest.TestCase):
+    def setUp(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            self.rpc = importlib.import_module("rocq_rpc")
+            self.session = importlib.import_module("rocq_session")
+            self.lsp = importlib.import_module("rocq_lsp")
+            self.diag = importlib.import_module("rocq_diagnostics")
+
+    def test_raise_oom_score_adj_helper(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as td:
+            p = Path(td) / "oom_score_adj"
+            p.write_text("0\n", encoding="ascii")
+            self.assertTrue(self.rpc.raise_oom_score_adj(500, path=p))
+            self.assertEqual(p.read_text(encoding="ascii").strip(), "500")
+
+            # Negative value shorter/longer length overwrites cleanly without trailing bytes.
+            p.write_text("-250\n", encoding="ascii")
+            self.assertTrue(self.rpc.raise_oom_score_adj(500, path=p))
+            self.assertEqual(p.read_text(encoding="ascii").strip(), "500")
+
+            # Already >= target is never lowered or rewritten.
+            self.assertFalse(self.rpc.raise_oom_score_adj(500, path=p))
+            p.write_text("800\n", encoding="ascii")
+            self.assertFalse(self.rpc.raise_oom_score_adj(500, path=p))
+            self.assertEqual(p.read_text(encoding="ascii").strip(), "800")
+
+            # Missing path / EACCES ignored without raising.
+            self.assertFalse(self.rpc.raise_oom_score_adj(500, path=Path(td) / "missing"))
+            with patch("builtins.open", side_effect=PermissionError("denied")):
+                self.assertFalse(self.rpc.raise_oom_score_adj(500, path=p))
+
+    def test_rocq_lsp_wrapper_raises_oom_score_adj_before_exec(self):
+        events: list[str] = []
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as td:
+            root = Path(td)
+            with (
+                patch.object(self.lsp.Path, "cwd", return_value=root),
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(root / "cache")}),
+                patch.object(self.lsp.subprocess, "check_output", return_value="/coqlib\n"),
+                patch.object(self.lsp, "lsp_command", return_value=["rocq-lsp", "--coqlib", "/coqlib"]),
+                patch.object(self.lsp.os, "chdir", side_effect=lambda _: events.append("chdir")),
+                patch.object(self.lsp, "raise_oom_score_adj", side_effect=lambda: events.append("oom") or True),
+                patch.object(self.lsp.os, "execvp", side_effect=lambda *_: events.append("execvp")),
+            ):
+                self.lsp.main()
+        self.assertEqual(events, ["chdir", "oom", "execvp"])
+
+    def test_memory_and_env_thresholds(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as td:
+            memfile = Path(td) / "meminfo"
+            memfile.write_text(
+                "MemTotal:       16777216 kB\n"
+                "MemFree:         4194304 kB\n"
+                "MemAvailable:    8388608 kB\n",
+                encoding="ascii",
+            )
+            self.assertEqual(self.rpc.meminfo_mb(memfile), (16384, 8192))
+            self.assertIsNone(self.rpc.meminfo_mb(Path(td) / "missing"))
+
+            proc_dir = Path(td) / "proc" / "4242"
+            proc_dir.mkdir(parents=True)
+            (proc_dir / "status").write_text("Name:\trocq-lsp\nVmRSS:\t  524288 kB\n", encoding="ascii")
+            self.assertEqual(self.rpc.process_rss_kb(4242, proc_root=Path(td) / "proc"), 524288)
+            self.assertIsNone(self.rpc.process_rss_kb(9999, proc_root=Path(td) / "proc"))
+
+        # Defaults & clamping.
+        self.assertEqual(self.session.DEFAULT_MAX_SESSIONS, 2)
+        self.assertEqual(self.session.IDLE_TIMEOUT, 300)
+        with patch.dict(os.environ, {}, clear=False):
+            for key in (
+                "ROCQ_PROOF_MAX_SESSIONS",
+                "ROCQ_PROOF_IDLE_TIMEOUT",
+                "ROCQ_PROOF_MIN_AVAIL_MB",
+                "ROCQ_PROOF_LSP_MAX_MEM_MB",
+            ):
+                os.environ.pop(key, None)
+            self.assertEqual(self.session.max_sessions(), 2)
+            self.assertEqual(self.session.idle_timeout(), 300.0)
+            self.assertEqual(self.session.min_avail_mb(8192), 819)
+            self.assertEqual(self.session.min_avail_mb(65536), 2048)
+            with patch.object(self.rpc, "meminfo_mb", return_value=(1024, 512)):
+                self.assertEqual(self.rpc.lsp_max_mem_mb(), 512)
+            with patch.object(self.rpc, "meminfo_mb", return_value=(8192, 4096)):
+                self.assertEqual(self.rpc.lsp_max_mem_mb(), 2048)
+            with patch.object(self.rpc, "meminfo_mb", return_value=(65536, 32768)):
+                self.assertEqual(self.rpc.lsp_max_mem_mb(), 4096)
+
+        with patch.dict(os.environ, {
+            "ROCQ_PROOF_MAX_SESSIONS": "0",
+            "ROCQ_PROOF_IDLE_TIMEOUT": "45.5",
+            "ROCQ_PROOF_MIN_AVAIL_MB": "1024",
+            "ROCQ_PROOF_LSP_MAX_MEM_MB": "1536",
+        }):
+            self.assertEqual(self.session.max_sessions(), 0)
+            self.assertEqual(self.session.idle_timeout(), 45.5)
+            self.assertEqual(self.session.min_avail_mb(65536), 1024)
+            self.assertEqual(self.rpc.lsp_max_mem_mb(), 1536)
+
+        for key, bad in (
+            ("ROCQ_PROOF_MAX_SESSIONS", "-1"),
+            ("ROCQ_PROOF_MAX_SESSIONS", "abc"),
+            ("ROCQ_PROOF_IDLE_TIMEOUT", "0"),
+            ("ROCQ_PROOF_IDLE_TIMEOUT", "nan"),
+            ("ROCQ_PROOF_MIN_AVAIL_MB", "-5"),
+            ("ROCQ_PROOF_LSP_MAX_MEM_MB", "0"),
+        ):
+            with patch.dict(os.environ, {key: bad}):
+                fn = {
+                    "ROCQ_PROOF_MAX_SESSIONS": self.session.max_sessions,
+                    "ROCQ_PROOF_IDLE_TIMEOUT": self.session.idle_timeout,
+                    "ROCQ_PROOF_MIN_AVAIL_MB": lambda: self.session.min_avail_mb(8192),
+                    "ROCQ_PROOF_LSP_MAX_MEM_MB": self.rpc.lsp_max_mem_mb,
+                }[key]
+                with self.assertRaises(self.diag.ProofError):
+                    fn()
+
+    def test_max_sessions_zero_and_stop_all_messages(self):
+        import io
+        import types
+        from contextlib import redirect_stdout
+
+        args_check = types.SimpleNamespace(
+            mode="check",
+            root=Path("nonexistent"),
+            file=Path("Example.v"),
+            maps=[],
+            external_maps=[],
+            coq_args=[],
+            timeout=10.0,
+            jobs=1,
+            at=None,
+            goals=(),
+        )
+        with (
+            patch.dict(os.environ, {"ROCQ_PROOF_MAX_SESSIONS": "0"}),
+            patch.object(self.session, "settings", return_value="stub"),
+        ):
+            self.assertFalse(self.session.run(args_check))
+
+        args_stop_all = types.SimpleNamespace(mode="stop", root=Path("nonexistent"), all=True)
+        for count, expected in ((2, "stopped 2 session(s)"), (0, "no running session")):
+            buf = io.StringIO()
+            with patch.object(self.session, "stop_all_sessions", return_value=count), redirect_stdout(buf):
+                self.assertTrue(self.session.run(args_stop_all))
+            self.assertEqual(buf.getvalue().strip(), expected)
+
+
+def _child_pids(parent_pid: int) -> list[int]:
+    children = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            fields = stat_text.rsplit(")", 1)[1].split()
+            if int(fields[1]) == parent_pid:
+                children.append(int(entry.name))
+        except (OSError, IndexError, ValueError):
+            continue
+    return children
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        status = (Path("/proc") / str(pid) / "status").read_text(encoding="ascii", errors="replace")
+        for line in status.splitlines():
+            if line.startswith("State:") and "\tZ" in line:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+@unittest.skipUnless(HAS_LSP, "requires Linux and rocq-lsp")
+class LspSafetyIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            self.session = importlib.import_module("rocq_session")
+            self.rpc = importlib.import_module("rocq_rpc")
+            self.diag = importlib.import_module("rocq_diagnostics")
+            self.proof = self.session.proof
+        temp = tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR"))
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.tmpdir = self.base / "volatile"
+        self.tmpdir.mkdir()
+        self.cache_dir = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        self.env = dict(os.environ, TMPDIR=str(self.tmpdir))
+        self.env.pop("ROCQ_PROOF_NO_LSP", None)
+        self.env.pop("ROCQ_PROOF_CACHE_DIR", None)
+        self.env.pop("ROCQ_PROOF_MAX_SESSIONS", None)
+        self.env.pop("ROCQ_PROOF_MIN_AVAIL_MB", None)
+        self.env.pop("ROCQ_PROOF_LSP_MAX_MEM_MB", None)
+        self.env.pop("ROCQ_PROOF_IDLE_TIMEOUT", None)
+        self.addCleanup(self._cleanup_all_sessions)
+
+    def _cleanup_all_sessions(self):
+        with patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            self.session.stop_all_sessions()
+
+    def _make_project(self, name: str, source: str = "Lemma ok : True. exact I. Qed.\n") -> Path:
+        root = self.base / name
+        root.mkdir()
+        (root / "Example.v").write_text(source, encoding="utf-8")
+        return root
+
+    def _run_args(
+        self,
+        root: Path,
+        *,
+        mode: str = "check",
+        timeout: float = 30.0,
+        at: str | None = None,
+    ):
+        import types
+
+        return types.SimpleNamespace(
+            mode=mode,
+            root=root,
+            file=Path("Example.v"),
+            maps=[],
+            external_maps=[],
+            coq_args=[],
+            timeout=timeout,
+            jobs=1,
+            at=at,
+            goals=(),
+        )
+
+    def _live_records(self) -> dict[str, dict]:
+        reg = self.cache_dir / self.session.SESSION_REGISTRY_DIR
+        if not reg.is_dir():
+            return {}
+        with patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            with self.session._registry_lock(self.cache_dir):
+                records = self.session._scan_live_sessions(self.cache_dir)
+        return {rec["root"]: rec for rec in records}
+
+    def _invoke_in(self, root: Path, *args: str, env_extra: dict[str, str] | None = None, ok: bool = True) -> str:
+        with tempfile.TemporaryDirectory(dir=self.base) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            if env_extra:
+                env.update(env_extra)
+            result = subprocess.run(
+                [sys.executable, TOOL, *args],
+                cwd=root,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        self.assertEqual(result.returncode == 0, ok, result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        return result.stdout
+
+    def test_max_sessions_lru_eviction_and_stop_all(self):
+        import io
+        import types
+        from contextlib import redirect_stdout
+
+        p1 = self._make_project("p1")
+        p2 = self._make_project("p2")
+        p3 = self._make_project("p3")
+        extra = {"ROCQ_PROOF_MAX_SESSIONS": "2", "ROCQ_PROOF_MIN_AVAIL_MB": "0"}
+
+        self.assertIn("checked Example.v (rocq-lsp)", self._invoke_in(p1, "check", "Example.v", env_extra=extra))
+        self.assertIn("checked Example.v (rocq-lsp)", self._invoke_in(p2, "check", "Example.v", env_extra=extra))
+        self.assertEqual(set(self._live_records()), {str(p1), str(p2)})
+
+        # Touch p1 so p2 becomes the oldest idle session, then open p3 -> p2 evicted.
+        time.sleep(0.05)
+        self.assertIn("checked Example.v (rocq-lsp)", self._invoke_in(p1, "check", "Example.v", env_extra=extra))
+        self.assertIn("checked Example.v (rocq-lsp)", self._invoke_in(p3, "check", "Example.v", env_extra=extra))
+        live = self._live_records()
+        self.assertEqual(set(live), {str(p1), str(p3)})
+
+        # stop --all stops both remaining sessions and reports count; second call reports none.
+        with patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertTrue(self.session.run(types.SimpleNamespace(mode="stop", root=p1, all=True)))
+            self.assertEqual(buf.getvalue().strip(), "stopped 2 session(s)")
+            self.assertEqual(self._live_records(), {})
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                self.assertTrue(self.session.run(types.SimpleNamespace(mode="stop", root=p1, all=True)))
+            self.assertEqual(buf2.getvalue().strip(), "no running session")
+
+    def test_all_busy_fallback_returns_false(self):
+        spin_src = "Ltac spin := match goal with _ => idtac; spin end.\nGoal True. Proof. spin. Qed.\n"
+        p1 = self._make_project("busy1", spin_src)
+        p2 = self._make_project("busy2")
+
+        scratch = tempfile.TemporaryDirectory(dir=self.base)
+        self.addCleanup(scratch.cleanup)
+        env = dict(
+            self.env,
+            SCRATCH_DIR=scratch.name,
+            ROCQ_PROOF_MAX_SESSIONS="1",
+            ROCQ_PROOF_MIN_AVAIL_MB="0",
+            ROCQ_PROOF_TIMEOUT="20",
+        )
+        with subprocess.Popen(
+            [sys.executable, TOOL, "check", "Example.v"],
+            cwd=p1,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as proc:
+            try:
+                deadline_at = time.monotonic() + 10.0
+                while time.monotonic() < deadline_at:
+                    rec = self._live_records().get(str(p1))
+                    if rec and rec.get("busy") and rec.get("pid"):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("busy session did not register in time")
+
+                # With limit=1 and p1 busy, p2 cannot acquire an LSP session and returns False.
+                with patch.dict(os.environ, {
+                    "TMPDIR": str(self.tmpdir),
+                    "ROCQ_PROOF_MAX_SESSIONS": "1",
+                    "ROCQ_PROOF_MIN_AVAIL_MB": "0",
+                }):
+                    os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+                    self.assertFalse(self.session.run(self._run_args(p2)))
+                self.assertEqual(set(self._live_records()), {str(p1)})
+            finally:
+                self._cleanup_all_sessions()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    def test_low_memory_guard_evicts_idle_and_returns_false(self):
+        import io
+        from contextlib import redirect_stdout
+
+        p1 = self._make_project("mem1")
+        p2 = self._make_project("mem2")
+        self.assertIn(
+            "checked Example.v (rocq-lsp)",
+            self._invoke_in(p1, "check", "Example.v", env_extra={"ROCQ_PROOF_MIN_AVAIL_MB": "0"}),
+        )
+        self.assertEqual(set(self._live_records()), {str(p1)})
+
+        # Still below threshold after evicting idle sessions -> evicts p1, does not spawn p2, returns False.
+        with patch.dict(os.environ, {
+            "TMPDIR": str(self.tmpdir),
+            "ROCQ_PROOF_MIN_AVAIL_MB": "999999999",
+            "ROCQ_PROOF_MAX_SESSIONS": "2",
+        }):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            self.assertFalse(self.session.run(self._run_args(p2)))
+        self.assertEqual(self._live_records(), {})
+
+        # When evicting idle p1 restores available memory above threshold, p2 spawns and returns True.
+        self.assertIn(
+            "checked Example.v (rocq-lsp)",
+            self._invoke_in(p1, "check", "Example.v", env_extra={"ROCQ_PROOF_MIN_AVAIL_MB": "0"}),
+        )
+        readings = iter([(16384, 100), (16384, 8192)])
+        buf = io.StringIO()
+        spawned: list[subprocess.Popen] = []
+        real_popen = self.session.subprocess.Popen
+
+        def track_popen(*popen_args, **popen_kwargs):
+            proc = real_popen(*popen_args, **popen_kwargs)
+            spawned.append(proc)
+            return proc
+
+        def reap_spawned():
+            self._cleanup_all_sessions()
+            for proc in spawned:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+        self.addCleanup(reap_spawned)
+        with (
+            patch.dict(os.environ, {
+                "TMPDIR": str(self.tmpdir),
+                "ROCQ_PROOF_MIN_AVAIL_MB": "1024",
+                "ROCQ_PROOF_MAX_SESSIONS": "2",
+            }),
+            patch.object(self.session, "meminfo_mb", side_effect=lambda: next(readings)),
+            patch.object(self.session.subprocess, "Popen", side_effect=track_popen),
+            redirect_stdout(buf),
+        ):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            self.assertTrue(self.session.run(self._run_args(p2)))
+        self.assertIn("checked Example.v (rocq-lsp)", buf.getvalue())
+        self.assertEqual(set(self._live_records()), {str(p2)})
+
+    def test_same_root_concurrent_startup_race(self):
+        root = self._make_project("race")
+        scratches = [tempfile.TemporaryDirectory(dir=self.base) for _ in range(4)]
+        for sc in scratches:
+            self.addCleanup(sc.cleanup)
+        procs = []
+        for sc in scratches:
+            env = dict(self.env, SCRATCH_DIR=sc.name, ROCQ_PROOF_MIN_AVAIL_MB="0")
+            procs.append(subprocess.Popen(
+                [sys.executable, TOOL, "check", "Example.v"],
+                cwd=root,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ))
+        outputs = []
+        try:
+            for proc in procs:
+                out, _ = proc.communicate(timeout=60)
+                outputs.append((proc.returncode, out))
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        for code, out in outputs:
+            self.assertEqual(code, 0, out)
+            self.assertIn("checked Example.v (rocq-lsp)", out)
+            self.assertNotIn("Address already in use", out)
+        self.assertEqual(set(self._live_records()), {str(root)})
+
+    def test_rss_limit_kill_and_post_request_recycle(self):
+        root = self._make_project("rss")
+        # Live RSS watchdog kills rocq-lsp immediately when VmRSS exceeds ROCQ_PROOF_LSP_MAX_MEM_MB.
+        err = self._invoke_in(
+            root, "check", "Example.v",
+            env_extra={"ROCQ_PROOF_LSP_MAX_MEM_MB": "1", "ROCQ_PROOF_MIN_AVAIL_MB": "0"},
+            ok=False,
+        )
+        self.assertIn("rocq-lsp memory limit exceeded (RSS", err)
+        self.assertIn("> 1 MiB)", err)
+        rec = self._live_records().get(str(root))
+        if rec and rec.get("pid"):
+            self.assertEqual(_child_pids(rec["pid"]), [])
+
+        # Post-request high-RSS recycle closes session.document immediately when RSS > max_mem_mb // 2.
+        with patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            sess = self.session.Session(root)
+            self.addCleanup(sess.close)
+            req = {
+                "action": "check",
+                "file": "Example.v",
+                "maps": [],
+                "external_maps": [],
+                "coq_args": [],
+                "timeout": 30.0,
+                "jobs": 1,
+                "settings": self.session.settings(),
+                "at": None,
+                "max_mem_mb": 1024,
+            }
+            with patch.object(self.session, "process_rss_kb", return_value=600 * 1024):
+                result = sess.inspect(req)
+            self.assertIsNone(self.session.first_error(result))
+            self.assertIsNone(sess.document)
+            self.assertIsNone(sess.identity)
+
+    def test_client_disconnect_aborts_and_kills_rocq_lsp(self):
+        spin_src = "Ltac spin := match goal with _ => idtac; spin end.\nGoal True. Proof. spin. Qed.\n"
+        root = self._make_project("cancel", spin_src)
+        scratch = tempfile.TemporaryDirectory(dir=self.base)
+        self.addCleanup(scratch.cleanup)
+        env = dict(
+            self.env,
+            SCRATCH_DIR=scratch.name,
+            ROCQ_PROOF_TIMEOUT="30",
+            ROCQ_PROOF_MIN_AVAIL_MB="0",
+        )
+        with subprocess.Popen(
+            [sys.executable, TOOL, "check", "Example.v"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as client_proc:
+            lsp_pid: int | None = None
+            daemon_pid: int | None = None
+            try:
+                deadline_at = time.monotonic() + 10.0
+                while time.monotonic() < deadline_at:
+                    rec = self._live_records().get(str(root))
+                    pid = rec.get("pid") if rec else None
+                    if isinstance(pid, int) and pid > 0:
+                        daemon_pid = pid
+                        children = _child_pids(pid)
+                        if children:
+                            lsp_pid = children[0]
+                            break
+                    time.sleep(0.05)
+                self.assertIsNotNone(lsp_pid, "rocq-lsp child did not start in time")
+                assert lsp_pid is not None and daemon_pid is not None
+
+                # Kill client abruptly -> daemon detects socket disconnect and kills rocq-lsp immediately.
+                client_proc.kill()
+                client_proc.wait(timeout=5)
+                kill_deadline = time.monotonic() + 4.0
+                while time.monotonic() < kill_deadline and _pid_alive(lsp_pid):
+                    time.sleep(0.05)
+                self.assertFalse(_pid_alive(lsp_pid), "rocq-lsp stayed alive after client disconnect")
+
+                # Daemon returns to idle and cleanly serves a valid subsequent check.
+                idle_deadline = time.monotonic() + 4.0
+                while time.monotonic() < idle_deadline:
+                    rec = self._live_records().get(str(root))
+                    if rec and not rec.get("busy"):
+                        break
+                    time.sleep(0.05)
+                rec = self._live_records().get(str(root))
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                self.assertFalse(rec["busy"])
+
+                (root / "Example.v").write_text("Lemma ok : True. exact I. Qed.\n", encoding="utf-8")
+                self.assertIn(
+                    "checked Example.v (rocq-lsp)",
+                    self._invoke_in(root, "check", "Example.v", env_extra={"ROCQ_PROOF_MIN_AVAIL_MB": "0"}),
+                )
+            finally:
+                if client_proc.poll() is None:
+                    client_proc.kill()
+                    client_proc.wait()
+
+    def test_pdeathsig_kills_rocq_lsp_on_daemon_sigkill(self):
+        root = self._make_project("pdeath")
+        self.assertIn(
+            "checked Example.v (rocq-lsp)",
+            self._invoke_in(root, "check", "Example.v", env_extra={"ROCQ_PROOF_MIN_AVAIL_MB": "0"}),
+        )
+        rec = self._live_records().get(str(root))
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        daemon_pid = rec["pid"]
+        children = _child_pids(daemon_pid)
+        self.assertEqual(len(children), 1)
+        lsp_pid = children[0]
+        # Verify child runs in its own process group and raised its OOM score adjustment.
+        self.assertEqual(os.getpgid(lsp_pid), lsp_pid)
+        oom_adj = int((Path("/proc") / str(lsp_pid) / "oom_score_adj").read_text(encoding="ascii").strip())
+        self.assertGreaterEqual(oom_adj, self.rpc.OOM_SCORE_ADJ_TARGET)
+
+        os.kill(daemon_pid, signal.SIGKILL)
+        deadline_at = time.monotonic() + 3.0
+        while time.monotonic() < deadline_at and _pid_alive(lsp_pid):
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(lsp_pid), "rocq-lsp survived daemon SIGKILL despite PR_SET_PDEATHSIG")
+        self.assertEqual(self._live_records(), {})
+
+    def test_probe_prefix_only_skips_trailing_hang_and_reuses_warm_state(self):
+        hanging_src = (
+            "Ltac spin := match goal with _ => idtac; spin end.\n"
+            "Goal True.\n"
+            "Proof.\n"
+            "  spin.\n"
+            "Qed.\n"
+        )
+        fixed_src = (
+            "Ltac spin := match goal with _ => idtac; spin end.\n"
+            "Goal True.\n"
+            "Proof.\n"
+            "  exact I.\n"
+            "Qed.\n"
+        )
+        root = self._make_project("probe_prefix", hanging_src)
+
+        # Cold CLI probe before the hanging tactic completes quickly without executing spin.
+        t0 = time.monotonic()
+        out = self._invoke_in(
+            root, "probe", "Example.v:4",
+            env_extra={"ROCQ_PROOF_TIMEOUT": "3", "ROCQ_PROOF_MIN_AVAIL_MB": "0"},
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertIn("Example.v:4:0:", out)
+        self.assertIn("⊢ True", out)
+
+        # Direct Session checks: cold prefix probe -> check via didChange -> warm probe reuses goals().
+        with patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
+            os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+            sess = self.session.Session(root)
+            self.addCleanup(sess.close)
+            base_req = {
+                "file": "Example.v",
+                "maps": [],
+                "external_maps": [],
+                "coq_args": [],
+                "timeout": 5.0,
+                "jobs": 1,
+                "settings": self.session.settings(),
+            }
+            r_probe = sess.inspect({**base_req, "action": "probe", "at": "4"})
+            self.assertEqual(r_probe["at"], "4:0")
+            self.assertEqual(r_probe["version"], 1)
+            self.assertIsNotNone(r_probe["goals"])
+            lsp_pid = r_probe["lsp_pid"]
+
+            # Subsequent check on fixed full file updates cleanly via didChange on same rocq-lsp.
+            (root / "Example.v").write_text(fixed_src, encoding="utf-8")
+            r_check = sess.inspect({**base_req, "action": "check", "at": None})
+            self.assertIsNone(self.session.first_error(r_check))
+            self.assertEqual(r_check["lsp_pid"], lsp_pid)
+            self.assertEqual(r_check["version"], 2)
+
+            # Warm probe at an earlier offset reuses self.document.goals() directly without bumping version.
+            r_warm = sess.inspect({**base_req, "action": "probe", "at": "4"})
+            self.assertEqual(r_warm["at"], "4:0")
+            self.assertEqual(r_warm["lsp_pid"], lsp_pid)
+            self.assertEqual(r_warm["version"], 2)
+            self.assertIsNotNone(r_warm["goals"])
+

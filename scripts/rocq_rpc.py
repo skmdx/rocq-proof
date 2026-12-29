@@ -1,15 +1,142 @@
 """A synchronous, single-document client for rocq-lsp."""
 
+import ctypes
 import json
 import os
+import select
 import signal
+import socket
 import subprocess
+import sys
+import time
 from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
 from rocq_diagnostics import ProofError, RocqTimeout, byte_offset
+
+
+OOM_SCORE_ADJ_TARGET = 500
+WATCHDOG_TICK = 0.25
+_PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+_CLIENT_DEAD_MASK = (
+    select.POLLHUP
+    | select.POLLERR
+    | select.POLLNVAL
+    | getattr(select, "POLLRDHUP", 0)
+)
+_CLIENT_POLL_EVENTS = select.POLLIN | _CLIENT_DEAD_MASK
+
+
+class ClientDisconnected(ProofError):
+    """Raised when the caller socket closes while waiting for rocq-lsp."""
+
+
+def raise_oom_score_adj(
+    target: int = OOM_SCORE_ADJ_TARGET,
+    path: str | os.PathLike[str] = "/proc/self/oom_score_adj",
+) -> bool:
+    """Raise Linux oom_score_adj toward `target` so the OOM killer targets rocq-lsp first."""
+    try:
+        with open(path, encoding="ascii") as stream:
+            current = int(stream.read().strip())
+        if current >= target:
+            return False
+        with open(path, "w", encoding="ascii") as stream:
+            stream.write(str(target))
+        return True
+    except OSError:
+        return False
+
+
+def meminfo_mb(path: str | os.PathLike[str] = "/proc/meminfo") -> tuple[int, int] | None:
+    """Return `(MemTotal_MiB, MemAvailable_MiB)` from Linux `/proc/meminfo`, or None."""
+    total_kb: int | None = None
+    avail_kb: int | None = None
+    try:
+        with open(path, encoding="ascii") as stream:
+            for line in stream:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb is not None and avail_kb is not None:
+                    return total_kb // 1024, avail_kb // 1024
+    except OSError:
+        return None
+    return None
+
+
+def process_rss_kb(pid: int, proc_root: str | os.PathLike[str] = "/proc") -> int | None:
+    """Return `VmRSS` in KiB from `/proc/<pid>/status`, or None if unavailable."""
+    try:
+        with open(Path(proc_root) / str(pid) / "status", encoding="ascii", errors="replace") as stream:
+            for line in stream:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def lsp_max_mem_mb() -> int:
+    """Return the per-process RSS ceiling for rocq-lsp in MiB."""
+    raw = os.getenv("ROCQ_PROOF_LSP_MAX_MEM_MB")
+    if raw is not None:
+        try:
+            value = int(raw)
+        except ValueError as error:
+            raise ProofError("invalid ROCQ_PROOF_LSP_MAX_MEM_MB") from error
+        if value <= 0:
+            raise ProofError("invalid ROCQ_PROOF_LSP_MAX_MEM_MB")
+        return value
+    mem = meminfo_mb()
+    if mem is None:
+        return 2048
+    return max(512, min(4096, mem[0] // 4))
+
+
+def _make_preexec(parent_pid: int):
+    def _preexec() -> None:
+        if _LIBC is not None:
+            _LIBC.prctl(
+                ctypes.c_int(_PR_SET_PDEATHSIG),
+                ctypes.c_ulong(signal.SIGKILL),
+                ctypes.c_ulong(0),
+                ctypes.c_ulong(0),
+                ctypes.c_ulong(0),
+            )
+            if os.getppid() != parent_pid:
+                os._exit(1)
+        raise_oom_score_adj()
+
+    return _preexec
+
+
+def _terminate_process_group(server: subprocess.Popen, *, immediate: bool = False) -> None:
+    if server.returncode is not None:
+        return
+    if immediate:
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait()
+        return
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        server.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait()
 
 
 def position(data: bytes, offset: int) -> dict:
@@ -68,6 +195,9 @@ def open_document(
     timeout: float | None,
     external_maps: Sequence[tuple[str, str, str]] = (),
     coq_args: Sequence[str] = (),
+    *,
+    max_mem_mb: int | None = None,
+    client: socket.socket | None = None,
 ):
     command = ["rocq-lsp", "--coqlib", coqlib]
     # rocq compile implicitly searches cwd for unqualified imports.
@@ -84,19 +214,23 @@ def open_document(
     if coq_args:
         lines = [_format_coqproject_arg(arg) for arg in coq_args]
         (tree / "_CoqProject").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    parent_pid = os.getpid()
     with (tree / "server.log").open("w+b") as log, subprocess.Popen(
-        command, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log
+        command,
+        cwd=tree,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=log,
+        bufsize=0,
+        start_new_session=True,
+        preexec_fn=_make_preexec(parent_pid),
     ) as server:
         try:
             with deadline(timeout):
-                doc = Document(server, tree, target, log)
+                doc = Document(server, tree, target, log, max_mem_mb=max_mem_mb, client=client)
             yield doc
         finally:
-            server.terminate()
-            try:
-                server.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                server.kill()
+            _terminate_process_group(server)
 
 
 def _messages_text(messages: Sequence) -> str:
@@ -105,7 +239,16 @@ def _messages_text(messages: Sequence) -> str:
 
 
 class Document:
-    def __init__(self, server: subprocess.Popen, tree: Path, target: Path, log: BinaryIO):
+    def __init__(
+        self,
+        server: subprocess.Popen,
+        tree: Path,
+        target: Path,
+        log: BinaryIO,
+        *,
+        max_mem_mb: int | None = None,
+        client: socket.socket | None = None,
+    ):
         self.server = server
         self.log = log
         self.path = tree / target
@@ -115,10 +258,17 @@ class Document:
         self.items = None
         self.progress: dict | None = None
         self.eof: dict = {}
+        self._buf = bytearray()
+        self.max_mem_mb: int = lsp_max_mem_mb() if max_mem_mb is None else max_mem_mb
+        self.client: socket.socket | None = client
+        self._last_rss_check = 0.0
         self.request("initialize", {
             "processId": os.getpid(), "rootUri": tree.as_uri(), "capabilities": {},
             "initializationOptions": {
-                "eager_diagnostics": False, "send_perf_data": False, "goal_after_tactic": False,
+                "eager_diagnostics": False,
+                "send_perf_data": False,
+                "goal_after_tactic": False,
+                "gc_quick_stats": False,
             },
         })
         self.send("initialized", {})
@@ -128,32 +278,115 @@ class Document:
                          ensure_ascii=False).encode()
         stream = self.server.stdin
         assert stream is not None
-        stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+        payload = f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw
+        view = memoryview(payload)
+        while view:
+            written = stream.write(view)
+            assert written is not None
+            view = view[written:]
         stream.flush()
 
-    def receive(self) -> dict:
+    def _check_rss(self) -> None:
+        if self.max_mem_mb <= 0:
+            return
+        rss_kb = process_rss_kb(self.server.pid)
+        if rss_kb is not None and rss_kb > self.max_mem_mb * 1024:
+            self.items = None
+            _terminate_process_group(self.server, immediate=True)
+            raise ProofError(
+                f"rocq-lsp memory limit exceeded (RSS {rss_kb / 1024:.1f} MiB > {self.max_mem_mb} MiB)"
+            )
+
+    def _check_client_event(self, mask: int) -> bool:
+        if mask & _CLIENT_DEAD_MASK:
+            return True
+        if mask & select.POLLIN:
+            assert self.client is not None
+            try:
+                peek = self.client.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+            return peek == b""
+        return False
+
+    def _client_is_closed(self) -> bool:
+        if self.client is None:
+            return False
+        poller = select.poll()
+        poller.register(self.client.fileno(), _CLIENT_POLL_EVENTS)
+        return any(self._check_client_event(mask) for _, mask in poller.poll(0))
+
+    def _abort_client_disconnect(self) -> None:
+        self.items = None
+        _terminate_process_group(self.server, immediate=True)
+        raise ClientDisconnected("client disconnected")
+
+    def _fill_buffer(self) -> bool:
         stream = self.server.stdout
         assert stream is not None
+        stdout_fd = stream.fileno()
+        poller = select.poll()
+        poller.register(stdout_fd, select.POLLIN)
+        client_fd = self.client.fileno() if self.client is not None else None
+        if client_fd is not None:
+            poller.register(client_fd, _CLIENT_POLL_EVENTS)
+        timeout_ms = max(1, int(WATCHDOG_TICK * 1000))
+        while True:
+            now = time.monotonic()
+            if now - self._last_rss_check >= WATCHDOG_TICK:
+                self._last_rss_check = now
+                self._check_rss()
+            events = poller.poll(timeout_ms)
+            if client_fd is not None:
+                for fd, mask in events:
+                    if fd == client_fd and self._check_client_event(mask):
+                        self._abort_client_disconnect()
+            for fd, mask in events:
+                if fd == stdout_fd:
+                    chunk = os.read(stdout_fd, 65536)
+                    if not chunk:
+                        return False
+                    self._buf.extend(chunk)
+                    return True
+
+    def _disconnect_error(self) -> ProofError:
+        self.items = None
+        self.log.seek(max(0, self.log.tell() - 1024))
+        reason = self.log.read().decode(errors="replace").strip()
+        return ProofError(f"rocq-lsp disconnected: {reason or 'no response'}")
+
+    def receive(self) -> dict:
+        while (sep := self._buf.find(b"\r\n\r\n")) == -1:
+            if not self._fill_buffer():
+                raise self._disconnect_error()
+        header_block = bytes(self._buf[:sep])
+        del self._buf[:sep + 4]
         length = None
-        while (header := stream.readline()) != b"\r\n":
-            if not header:
-                self.items = None
-                self.log.seek(max(0, self.log.tell() - 1024))
-                reason = self.log.read().decode(errors="replace").strip()
-                raise ProofError(f"rocq-lsp disconnected: {reason or 'no response'}")
-            name, _, value = header.partition(b":")
+        for line in header_block.split(b"\r\n"):
+            name, _, value = line.partition(b":")
             if name.lower() == b"content-length":
                 length = int(value)
         if length is None or length < 0:
             self.items = None
             raise ProofError("missing or invalid rocq-lsp Content-Length")
-        return json.loads(stream.read(length))
+        while len(self._buf) < length:
+            if not self._fill_buffer():
+                raise self._disconnect_error()
+        body = bytes(self._buf[:length])
+        del self._buf[:length]
+        return json.loads(body)
 
     @property
     def identifier(self) -> dict:
         return {"uri": self.uri, "version": self.version}
 
     def request(self, method: str, params: dict) -> dict:
+        self._last_rss_check = 0.0
+        self._check_rss()
+        if self._client_is_closed():
+            self._abort_client_disconnect()
         self.request_id += 1
         self.send(method, params, id=self.request_id)
         result = None

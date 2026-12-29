@@ -7,6 +7,7 @@ from pathlib import Path
 
 from rocq_diagnostics import ProofError
 from rocq_proof import cache_path, load_coqproject, parse_env_flags, resolve_lsp_objects
+from rocq_rpc import raise_oom_score_adj
 
 
 def lsp_command(
@@ -63,6 +64,7 @@ def main() -> None:
 
     # LSP supplies the workspace URI. Keep tactic caches outside the checkout.
     os.chdir(cache)
+    raise_oom_score_adj()
     os.execvp(args[0], args)
 
 
