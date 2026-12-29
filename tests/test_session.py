@@ -1,10 +1,21 @@
 """The same editing workflow with the real daemon and the batch backend."""
 
+import fcntl
+import hashlib
+import importlib
+import os
 import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from proof_cli import ProofCLI
+from proof_cli import ProofCLI, TOOL
 
 
 HAS_LSP = sys.platform.startswith("linux") and shutil.which("rocq-lsp")
@@ -720,6 +731,115 @@ class SessionTest(ProofCLI):
         self.assertIn("universe inconsistency", univ_err.lower())
         self.assertIn("Poly@{u5 u1 u2 u3 u4 u5}", univ_err)
         self.assertNotIn("@{...}", univ_err)
+
+    def _sigkill_session_daemon(self) -> None:
+        root_arg = os.fsencode(self.root)
+        pids = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if len(argv) >= 3 and os.path.basename(argv[1]) == b"rocq_session.py" and argv[2] == root_arg:
+                pids.append(int(entry.name))
+        self.assertEqual(len(pids), 1, f"expected 1 session daemon for test root, found {pids}")
+        os.kill(pids[0], signal.SIGKILL)
+        key = hashlib.sha256(root_arg).hexdigest()
+        address = f"\0rocq-proof-{os.geteuid()}-{key}"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with socket.socket(socket.AF_UNIX) as probe:
+                try:
+                    probe.connect(address)
+                except ConnectionRefusedError:
+                    return
+            time.sleep(0.01)
+        self.fail("session daemon socket stayed bound after SIGKILL")
+
+    def test_live_session_flock_preserved_and_dead_session_cleaned_after_sigkill(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+
+        self.file.write_text("Lemma ok : True. exact I. Qed.\n")
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        live_dirs = [p for p in cache.iterdir() if p.name.startswith(proof.SESSION_DIR_PREFIX) and p.is_dir()]
+        self.assertEqual(len(live_dirs), 1)
+        session_dir = live_dirs[0]
+
+        # Live daemon holds flock on its .session-* dir: clean and forced prune preserve it.
+        self.assertEqual(self.invoke("clean").strip(), "cache already empty")
+        self.assertEqual(proof.prune_cache(cache, max_age_seconds=0, force=True), (0, 0))
+        self.assertTrue(session_dir.is_dir())
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+        # SIGKILL leaves .session-* on disk with flock released; clean sweeps it completely.
+        self._sigkill_session_daemon()
+        self.assertTrue(session_dir.is_dir())
+        clean_out = self.invoke("clean")
+        self.assertRegex(clean_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
+        self.assertFalse(session_dir.exists())
+
+        # Start a fresh session, SIGKILL it, and verify opportunistic auto-prune sweeps the fresh dead dir.
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+        live_dirs2 = [p for p in cache.iterdir() if p.name.startswith(proof.SESSION_DIR_PREFIX) and p.is_dir()]
+        self.assertEqual(len(live_dirs2), 1)
+        dead_dir2 = live_dirs2[0]
+        self._sigkill_session_daemon()
+        self.assertTrue(dead_dir2.is_dir())
+        stamp = cache / proof.PRUNE_STAMP_NAME
+        if stamp.exists():
+            stamp.unlink()
+        removed, _ = proof.prune_cache(cache, max_age_seconds=7 * 86400)
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse(dead_dir2.exists())
+
+    def test_lsp_broken_pipe_preserves_failure_exit_code(self):
+        # Multi-line failing LSP check (>4KB output) truncated after 1 line on stderr=STDOUT
+        # must exit 1 (not 120, not 0).
+        long_ty = " + ".join(str(k) for k in range(100))
+        hyps = " ".join(f"(h{i} : {long_ty} = {long_ty})" for i in range(15))
+        conj = " /\\ ".join([f"({long_ty} = {long_ty} + 1)"] * 10)
+        self.file.write_text(
+            f"Lemma bad : forall {hyps}, {conj}.\nProof.\n  intros. repeat split.\n  exact O.\nQed.\n"
+            + "".join(f"Definition bad_extra_{i} : nat := true.\n" for i in range(6))
+        )
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.Popen(
+                [sys.executable, TOOL, "check", "Example.v"],
+                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            assert proc.stdout is not None
+            try:
+                if hasattr(fcntl, "F_SETPIPE_SZ"):
+                    fcntl.fcntl(proc.stdout.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+            except OSError:
+                pass
+            first_line = proc.stdout.readline().decode()
+            proc.stdout.close()
+            rc = proc.wait()
+            self.assertIn("Example.v:", first_line)
+            self.assertEqual(rc, 1)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # Pending proof failure in LSP check with an already-broken pipe also exits 1 (not 120, not 0).
+        self.file.write_text("Lemma open_pf : True.\nProof.\n")
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, TOOL, "check", "Example.v"],
+                    cwd=self.root, env=env, stdout=w_fd, stderr=w_fd,
+                )
+            finally:
+                os.close(w_fd)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
 
 
 class StopMessageUnitTest(unittest.TestCase):

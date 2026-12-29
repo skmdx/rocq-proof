@@ -1,9 +1,12 @@
 """Short-lived project sessions for incremental diagnostics and goal queries."""
 
 import argparse
+import errno
+import fcntl
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -11,8 +14,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import rocq_proof as proof
@@ -63,6 +66,36 @@ def format_lsp_timeout(target: Path, data: bytes, offset: int | None, message: s
     return "\n".join(lines)
 
 
+@contextmanager
+def locked_session_dir(cache: Path) -> Iterator[Path]:
+    """Create a `.session-*` directory locked with flock for its entire visible lifetime."""
+    staging = Path(tempfile.mkdtemp(dir=cache, prefix=".staging-"))
+    fd: int | None = None
+    tree = staging
+    try:
+        fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for _ in range(32):
+            candidate = cache / f"{proof.SESSION_DIR_PREFIX}{secrets.token_hex(6)}"
+            if candidate.exists():
+                continue
+            try:
+                os.rename(staging, candidate)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                    continue
+                raise
+            tree = candidate
+            break
+        else:
+            raise ProofError(f"failed to publish session directory in {cache}")
+        yield tree
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+        if fd is not None:
+            os.close(fd)
+
+
 class Session:
     """Keep the server and its isolated object tree alive for one active file."""
 
@@ -96,7 +129,7 @@ class Session:
         # inputs, load paths, compiler args, and external objects in the
         # identity, excluding the edited document.
         with ExitStack() as staging:
-            tree = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=self.cache, prefix=".session-")))
+            tree = staging.enter_context(locked_session_dir(self.cache))
             staged = proof.stage(self.root, tree, maps)
             if target not in staged:
                 raise ProofError("source outside the load paths in _CoqProject")
@@ -356,27 +389,33 @@ def run(args: argparse.Namespace) -> None:
         print(f"{args.file}:{result['at']}: {focused_goals(result['goals'], args.goals)}")
         return
     if pending := result["pending_proof"]:
-        print(format_pending_proof(str(args.file), pending["at"], pending["name"]), file=sys.stderr)
-        print(focused_goals(result["goals"]), file=sys.stderr)
+        try:
+            print(format_pending_proof(str(args.file), pending["at"], pending["name"]), file=sys.stderr)
+            print(focused_goals(result["goals"]), file=sys.stderr)
+        except BrokenPipeError:
+            raise SystemExit(1) from None
         raise SystemExit(1)
     if issue := first_error(result):
         hyps = lsp_hypotheses(result["goals"])
         message = compact_diagnostic_universes(dedup_environment(issue["message"], hyps))
-        print(
-            f"{args.file}:{issue['start']}: error: {bounded(message)}",
-            file=sys.stderr,
-        )
-        for hint in diagnostic_hints(issue):
-            print(bounded(hint), file=sys.stderr)
-        if "signature_error" in result:
-            print("signature unavailable:", bounded(result["signature_error"]), file=sys.stderr)
-        print(focused_goals(result["goals"]), file=sys.stderr)
-        if more := result["more_errors"]:
-            print("additional errors:", file=sys.stderr)
-            for extra in more:
-                print(f"  {args.file}:{extra['start']}: {concise_error(extra['message'])}", file=sys.stderr)
-            if omitted := result["omitted_errors"]:
-                print(f"  … {omitted} more error(s)", file=sys.stderr)
+        try:
+            print(
+                f"{args.file}:{issue['start']}: error: {bounded(message)}",
+                file=sys.stderr,
+            )
+            for hint in diagnostic_hints(issue):
+                print(bounded(hint), file=sys.stderr)
+            if "signature_error" in result:
+                print("signature unavailable:", bounded(result["signature_error"]), file=sys.stderr)
+            print(focused_goals(result["goals"]), file=sys.stderr)
+            if more := result["more_errors"]:
+                print("additional errors:", file=sys.stderr)
+                for extra in more:
+                    print(f"  {args.file}:{extra['start']}: {concise_error(extra['message'])}", file=sys.stderr)
+                if omitted := result["omitted_errors"]:
+                    print(f"  … {omitted} more error(s)", file=sys.stderr)
+        except BrokenPipeError:
+            raise SystemExit(1) from None
         raise SystemExit(1)
     for issue in result["diagnostics"][:5]:
         print(
