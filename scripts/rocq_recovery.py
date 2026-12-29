@@ -398,6 +398,16 @@ def timeout_command_offset(data: bytes, offset: int) -> int | None:
     return _next_command(data, offset)[0]
 
 
+def format_timeout_command(data: bytes, offset: int) -> str | None:
+    """Return the compacted hung command after `offset`, with `(at LINE:COL)` if on a later line."""
+    cmd_offset, command = _next_command(data, offset)
+    if command is None:
+        return None
+    if cmd_offset is not None and b"\n" in data[offset:cmd_offset]:
+        return f"{command} (at {location(data, cmd_offset)})"
+    return command
+
+
 def timeout_context(data: bytes, offset: int) -> tuple[str | None, str | None]:
     """Return (last_completed_excerpt, hung_command) around completed byte `offset`."""
     last = None
