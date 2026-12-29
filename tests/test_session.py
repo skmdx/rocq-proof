@@ -887,6 +887,312 @@ class SessionTest(ProofCLI):
         self.assertNotIn("signature:", hyp_err)
         self.assertNotIn("Other.u", hyp_err)
 
+    def test_lsp_signature_multiline_bullets_braces_and_point_zero_cli(self):
+        # First-sentence (point == 0) external stdlib error.
+        self.file.write_text("Definition bad0 := Nat.add true.\n")
+        out0 = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: Nat.add : nat -> nat -> nat", out0)
+        # Immediate unchanged re-check keeps working on the live session.
+        self.assertIn("signature: Nat.add : nat -> nat -> nat", self.invoke("check", "Example.v", ok=False))
+
+        # Multiline Definition error.
+        self.file.write_text(
+            "Definition ok := 0.\n"
+            "Definition bad_multi (x : nat) : nat :=\n"
+            "  Nat.add\n"
+            "    true\n"
+            "    x.\n"
+        )
+        out_multi = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: Nat.add : nat -> nat -> nat", out_multi)
+
+        # Proof bullet (-) and { ... } subgoal block errors.
+        self.file.write_text(
+            "Goal True /\\ (nat -> 0 = 0).\n"
+            "Proof.\n"
+            "  split.\n"
+            "  - exact I.\n"
+            "  - { intro x.\n"
+            "      exact (Nat.add true). }\n"
+            "Qed.\n"
+        )
+        out_bullet = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: Nat.add : nat -> nat -> nat", out_bullet)
+        self.assertIn("x : nat", out_bullet)
+
+        # Immediate edited fix succeeds on the same session.
+        self.file.write_text("Definition good := Nat.add 1 2.\n")
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+
+
+@unittest.skipUnless(HAS_LSP, "requires Linux and rocq-lsp")
+class LspSignatureSessionTest(unittest.TestCase):
+    def setUp(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            self.session_mod = importlib.import_module("rocq_session")
+            self.rpc_mod = importlib.import_module("rocq_rpc")
+            self.diag_mod = importlib.import_module("rocq_diagnostics")
+            self.recovery_mod = importlib.import_module("rocq_recovery")
+            self.proof_mod = self.session_mod.proof
+        temp = tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR"))
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cache = self.root / "cache"
+        self.cache.mkdir(mode=0o700)
+        self.file = self.root / "Example.v"
+        cache_patch = patch.object(self.proof_mod, "cache_dir", return_value=self.cache)
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        self.session = self.session_mod.Session(self.root)
+        self.addCleanup(self.session.close)
+
+    def _request(self, target: str = "Example.v", *, timeout: float | None = 30.0) -> dict:
+        return {
+            "action": "check",
+            "file": target,
+            "maps": [("-Q", ".", "")],
+            "external_maps": [],
+            "coq_args": [],
+            "timeout": timeout,
+            "jobs": 1,
+            "settings": self.session_mod.settings(),
+            "at": None,
+        }
+
+    def test_incremental_signature_avoids_batch_compile_and_preserves_staged_file(self):
+        # Two dependency modules define `dup` so source lookup stays ambiguous and uses LSP About.
+        (self.root / "LibA.v").write_text("Definition dup (n : nat) : nat := n.\n")
+        (self.root / "LibB.v").write_text("Definition dup (b : bool) : bool := b.\n")
+        compiled_sources: list[Path] = []
+        orig_compile = self.proof_mod.Project.compile
+
+        def spy_compile(proj, src, *args, **kwargs):
+            compiled_sources.append(Path(src))
+            self.assertNotEqual(Path(src), Path("Example.v"), "Session.inspect must not call Project.compile(target)")
+            return orig_compile(proj, src, *args, **kwargs)
+
+        spy_compile_patch = patch.object(self.proof_mod.Project, "compile", autospec=True, side_effect=spy_compile)
+        no_query = patch.object(
+            self.proof_mod.Project,
+            "query_each",
+            side_effect=AssertionError("Session.inspect must not call Project.query_each"),
+        )
+        with spy_compile_patch, no_query:
+            # 1. External stdlib symbol at first sentence (point == 0).
+            src_stdlib = b"Definition bad0 := Nat.add true.\n"
+            self.file.write_bytes(src_stdlib)
+            r0 = self.session.inspect(self._request())
+            issue0 = self.session_mod.first_error(r0)
+            assert issue0 is not None
+            self.assertIn("Nat.add : nat -> nat -> nat", issue0.get("signature", ""))
+            self.assertNotIn("signature_error", r0)
+            self.assertEqual(compiled_sources, [])
+            assert self.session.document is not None
+            self.assertEqual(self.session.document.path.read_bytes(), src_stdlib)
+            self.assertNotIn(b"About ", self.session.document.path.read_bytes())
+            self.assertNotEqual(self.session.document.source, src_stdlib)
+            pid0 = r0["lsp_pid"]
+
+            # 2. Immediate unchanged re-check reuses the active server and still resolves signature.
+            r0_again = self.session.inspect(self._request())
+            issue0_again = self.session_mod.first_error(r0_again)
+            assert issue0_again is not None
+            self.assertEqual(r0_again["lsp_pid"], pid0)
+            self.assertIn("Nat.add : nat -> nat -> nat", issue0_again.get("signature", ""))
+            self.assertEqual(self.session.document.path.read_bytes(), src_stdlib)
+
+            # 3. Multiline Definition + proof bullet (-) / { ... } subgoal block errors.
+            src_multi = (
+                b"Definition ok := 0.\n"
+                b"Definition bad_multi (x : nat) : nat :=\n"
+                b"  Nat.add\n"
+                b"    true\n"
+                b"    x.\n"
+            )
+            self.file.write_bytes(src_multi)
+            r_multi = self.session.inspect(self._request())
+            issue_multi = self.session_mod.first_error(r_multi)
+            assert issue_multi is not None
+            self.assertEqual(r_multi["lsp_pid"], pid0)
+            self.assertIn("Nat.add : nat -> nat -> nat", issue_multi.get("signature", ""))
+            self.assertEqual(self.session.document.path.read_bytes(), src_multi)
+
+            src_proof = (
+                b"Goal True /\\ (nat -> 0 = 0).\n"
+                b"Proof.\n"
+                b"  split.\n"
+                b"  - exact I.\n"
+                b"  - { intro x.\n"
+                b"      exact (Nat.add true). }\n"
+                b"Qed.\n"
+            )
+            self.file.write_bytes(src_proof)
+            r_proof = self.session.inspect(self._request())
+            issue_proof = self.session_mod.first_error(r_proof)
+            assert issue_proof is not None
+            self.assertEqual(r_proof["lsp_pid"], pid0)
+            self.assertIn("Nat.add : nat -> nat -> nat", issue_proof.get("signature", ""))
+            self.assertEqual(self.session.document.path.read_bytes(), src_proof)
+
+            # 4. Immediate edited fix leaves the session healthy with zero errors.
+            src_fixed = b"Definition fixed := Nat.add 1 2.\n"
+            self.file.write_bytes(src_fixed)
+            r_fixed = self.session.inspect(self._request())
+            self.assertEqual(r_fixed["lsp_pid"], pid0)
+            self.assertIsNone(self.session_mod.first_error(r_fixed))
+            self.assertEqual(self.session.document.path.read_bytes(), src_fixed)
+            self.assertEqual(compiled_sources, [])
+
+            # 5. Ambiguous multi-file symbol resolves in the active import context; only dependencies compile once.
+            src_ambig = b"Require Import LibA LibB.\nImport LibA.\nDefinition bad := dup true.\n"
+            self.file.write_bytes(src_ambig)
+            r_ambig = self.session.inspect(self._request())
+            issue_ambig = self.session_mod.first_error(r_ambig)
+            assert issue_ambig is not None
+            self.assertIn("dup : nat -> nat", issue_ambig.get("signature", ""))
+            self.assertIn("LibA.dup", issue_ambig.get("signature", ""))
+            self.assertNotIn("signature_error", r_ambig)
+            self.assertEqual(set(compiled_sources), {Path("LibA.v"), Path("LibB.v")})
+            assert self.session.document is not None
+            self.assertEqual(self.session.document.path.read_bytes(), src_ambig)
+
+            # Warm re-check of ambiguous multi-file symbol invokes zero Project.compile calls.
+            compiled_sources.clear()
+            r_ambig_warm = self.session.inspect(self._request())
+            issue_ambig_warm = self.session_mod.first_error(r_ambig_warm)
+            assert issue_ambig_warm is not None
+            self.assertEqual(r_ambig_warm["lsp_pid"], r_ambig["lsp_pid"])
+            self.assertEqual(compiled_sources, [])
+            self.assertIn("LibA.dup", issue_ambig_warm.get("signature", ""))
+            self.assertEqual(self.session.document.path.read_bytes(), src_ambig)
+
+    def test_local_hypothesis_and_nonexistent_symbol_suppress_signature(self):
+        # Local goal hypothesis suppresses signature even when Document.about is queried directly.
+        src_hyp = b"Goal forall h : nat, nat.\nProof.\n  intro h.\n  exact (h 0).\nQed.\n"
+        self.file.write_bytes(src_hyp)
+        r_hyp = self.session.inspect(self._request())
+        issue_hyp = self.session_mod.first_error(r_hyp)
+        assert issue_hyp is not None
+        self.assertNotIn("signature", issue_hyp)
+        self.assertNotIn("signature_error", r_hyp)
+        assert self.session.document is not None
+        err_off = self.proof_mod.byte_offset(src_hyp, issue_hyp["start"])
+        point = self.session_mod.sentence_prefix_offset(src_hyp, err_off)
+        hyp_info = self.session.document.about(src_hyp, point, "h")
+        self.assertIn("Hypothesis of the goal context.", hyp_info)
+        self.assertFalse(self.recovery_mod.should_attach_signature("h", hyp_info, showing_goals=True))
+        self.assertEqual(self.session.document.path.read_bytes(), src_hyp)
+
+        # Nonexistent top-level symbol (shadowed by inner let) triggers Document.about and suppresses signature.
+        src_missing = b"Definition bad_missing := let ghost_fn := fun n : nat => n in ghost_fn true.\n"
+        self.file.write_bytes(src_missing)
+        r_missing = self.session.inspect(self._request())
+        issue_missing = self.session_mod.first_error(r_missing)
+        assert issue_missing is not None
+        self.assertNotIn("signature", issue_missing)
+        self.assertNotIn("signature_error", r_missing)
+        self.assertEqual(self.session.document.path.read_bytes(), src_missing)
+
+    def test_about_timeout_and_disconnect_close_session_and_preserve_primary_diagnostic(self):
+        src = b"Definition bad := Nat.add true.\n"
+        self.file.write_bytes(src)
+
+        # Real deadline expiration during Document.about caps at ABOUT_TIMEOUT, closes the session,
+        # and still returns the primary diagnostic.
+        def slow_about(doc, data, point, name):
+            time.sleep(1.0)
+            return ""
+
+        with (
+            patch.object(self.session_mod, "ABOUT_TIMEOUT", 0.1),
+            patch.object(self.rpc_mod.Document, "about", autospec=True, side_effect=slow_about),
+        ):
+            r_timeout = self.session.inspect(self._request(timeout=30.0))
+        issue = self.session_mod.first_error(r_timeout)
+        assert issue is not None
+        self.assertNotIn("signature", issue)
+        self.assertIn("timeout", r_timeout.get("signature_error", ""))
+        self.assertIsNone(self.session.document)
+        self.assertIsNone(self.session.identity)
+        old_pid = r_timeout["lsp_pid"]
+
+        # Subsequent inspect transparently restarts a fresh server and attaches the signature.
+        r_recovered = self.session.inspect(self._request())
+        issue_recovered = self.session_mod.first_error(r_recovered)
+        assert issue_recovered is not None
+        self.assertNotEqual(r_recovered["lsp_pid"], old_pid)
+        self.assertIn("Nat.add : nat -> nat -> nat", issue_recovered.get("signature", ""))
+        self.assertNotIn("signature_error", r_recovered)
+        mid_pid = r_recovered["lsp_pid"]
+
+        # OSError / broken pipe during Document.about also closes the session and keeps the primary error.
+        with patch.object(self.rpc_mod.Document, "about", side_effect=BrokenPipeError("broken pipe")):
+            r_os = self.session.inspect(self._request())
+        self.assertIsNotNone(self.session_mod.first_error(r_os))
+        self.assertIn("broken pipe", r_os.get("signature_error", ""))
+        self.assertIsNone(self.session.document)
+        self.assertIsNone(self.session.identity)
+
+        # Server death causing disconnect ProofError during Document.about also closes the session cleanly.
+        r_after_os = self.session.inspect(self._request())
+        self.assertNotEqual(r_after_os["lsp_pid"], mid_pid)
+        issue_after_os = self.session_mod.first_error(r_after_os)
+        assert issue_after_os is not None
+        self.assertIn("Nat.add : nat -> nat -> nat", issue_after_os.get("signature", ""))
+        third_pid = r_after_os["lsp_pid"]
+
+        orig_about = self.rpc_mod.Document.about
+
+        def dying_about(doc, data, point, name):
+            doc.server.kill()
+            doc.server.wait(timeout=2)
+            return orig_about(doc, data, point, name)
+
+        with patch.object(self.rpc_mod.Document, "about", autospec=True, side_effect=dying_about):
+            r_dead = self.session.inspect(self._request())
+        self.assertIsNotNone(self.session_mod.first_error(r_dead))
+        self.assertIn("signature_error", r_dead)
+        self.assertIsNone(self.session.document)
+        self.assertIsNone(self.session.identity)
+
+        r_final = self.session.inspect(self._request())
+        self.assertNotEqual(r_final["lsp_pid"], third_pid)
+        issue_final = self.session_mod.first_error(r_final)
+        assert issue_final is not None
+        self.assertIn("Nat.add : nat -> nat -> nat", issue_final.get("signature", ""))
+
+
+class SentencePrefixUnitTest(unittest.TestCase):
+    def test_sentence_prefix_offset_edge_cases(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            session = importlib.import_module("rocq_session")
+            diag = importlib.import_module("rocq_diagnostics")
+
+        # Line 1 error (no prior sentence) -> 0.
+        src0 = b"Definition bad := Nat.add true.\n"
+        self.assertEqual(session.sentence_prefix_offset(src0, diag.byte_offset(src0, "1:26")), 0)
+
+        # Comment with dots on line 1 still returns 0.
+        src_comment = b"(* a. b. *) Definition bad := Nat.add true.\n"
+        self.assertEqual(session.sentence_prefix_offset(src_comment, diag.byte_offset(src_comment, "1:38")), 0)
+
+        # Qualified name dot right before err_off must not be mistaken for a sentence terminator.
+        src_qual = b"Definition ok := 0.\nDefinition bad := Nat.add true.\n"
+        qual_off = src_qual.index(b"add")
+        self.assertEqual(session.sentence_prefix_offset(src_qual, qual_off), len(b"Definition ok := 0."))
+
+        # UTF-8 bytes before previous sentence end are converted back to exact byte offsets.
+        src_utf8 = "(* 🐬日本語 *) Definition ok := 0.\nDefinition bad := Nat.add true.\n".encode("utf-8")
+        utf8_off = diag.byte_offset(src_utf8, "2:26")
+        self.assertEqual(
+            session.sentence_prefix_offset(src_utf8, utf8_off),
+            len("(* 🐬日本語 *) Definition ok := 0.".encode("utf-8")),
+        )
+
+        # Error directly on the terminating period lands at the previous sentence end.
+        dot_off = len(src_qual) - 2
+        self.assertEqual(session.sentence_prefix_offset(src_qual, dot_off), len(b"Definition ok := 0."))
+
 
 class StopMessageUnitTest(unittest.TestCase):
     def test_stop_reports_running_vs_idle_session(self):

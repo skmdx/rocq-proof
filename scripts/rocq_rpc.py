@@ -99,6 +99,11 @@ def open_document(
                 server.kill()
 
 
+def _messages_text(messages: Sequence) -> str:
+    parts = [item["text"] if isinstance(item, dict) else item for item in messages]
+    return "\n".join(part for part in parts if part).strip()
+
+
 class Document:
     def __init__(self, server: subprocess.Popen, tree: Path, target: Path, log: BinaryIO):
         self.server = server
@@ -109,6 +114,7 @@ class Document:
         self.source = None
         self.items = None
         self.progress: dict | None = None
+        self.eof: dict = {}
         self.request("initialize", {
             "processId": os.getpid(), "rootUri": tree.as_uri(), "capabilities": {},
             "initializationOptions": {
@@ -131,6 +137,7 @@ class Document:
         length = None
         while (header := stream.readline()) != b"\r\n":
             if not header:
+                self.items = None
                 self.log.seek(max(0, self.log.tell() - 1024))
                 reason = self.log.read().decode(errors="replace").strip()
                 raise ProofError(f"rocq-lsp disconnected: {reason or 'no response'}")
@@ -138,6 +145,7 @@ class Document:
             if name.lower() == b"content-length":
                 length = int(value)
         if length is None or length < 0:
+            self.items = None
             raise ProofError("missing or invalid rocq-lsp Content-Length")
         return json.loads(stream.read(length))
 
@@ -164,9 +172,11 @@ class Document:
                         self.progress = items[0]["range"]["start"]
             elif "id" in msg:
                 if msg["id"] != self.request_id or not isinstance(msg.get("result"), dict):
+                    self.items = None
                     raise ProofError(f"rocq-lsp {method}: {msg.get('error', 'unexpected response')}")
                 result = msg["result"]
                 if self.version and result["textDocument"] != self.identifier:
+                    self.items = None
                     raise ProofError("rocq-lsp answered for a different document or version")
         return result
 
@@ -180,25 +190,37 @@ class Document:
             return None
         return byte_offset(data, lsp_location(data.split(b"\n"), self.progress))
 
+    def _change(self, data: bytes) -> None:
+        self.items = None
+        self.progress = None
+        self.eof = {}
+        self.version += 1
+        self.source = data
+        self.send("textDocument/didChange", {
+            "textDocument": self.identifier, "contentChanges": [{"text": data.decode()}],
+        })
+
     def inspect(self, data: bytes, offset: int | None) -> dict:
         if self.server.poll() is not None:
             raise ProofError(f"rocq-lsp exited with status {self.server.returncode}")
         if data != self.source:
-            self.items = None
-            self.progress = None
-            self.version += 1
-            self.source = data
-            if self.version == 1:
+            if self.version == 0:
+                self.items = None
+                self.progress = None
+                self.eof = {}
+                self.version = 1
+                self.source = data
                 self.send("textDocument/didOpen", {
                     "textDocument": {**self.identifier, "languageId": "rocq", "text": data.decode()},
                 })
             else:
                 self.path.write_bytes(data)
-                self.send("textDocument/didChange", {
-                    "textDocument": self.identifier, "contentChanges": [{"text": data.decode()}],
-                })
+                self._change(data)
             self.eof = self.goals(data, len(data))
             self.progress = None
+        elif not self.eof:
+            self.path.write_bytes(data)
+            self.eof = self.goals(data, len(data))
         result: dict = {"version": self.version, "lsp_pid": self.server.pid}
         if offset is not None:
             state = self.eof if offset == len(data) else self.goals(data, offset)
@@ -206,3 +228,22 @@ class Document:
         assert self.items is not None
         result["diagnostics"] = diagnostics(data, self.items)
         return result
+
+    def about(self, data: bytes, point: int, name: str) -> str:
+        """Query `About <name>.` incrementally at `point` without rewriting `self.path`."""
+        assert self.version > 0
+        assert 0 <= point <= len(data)
+        if self.server.poll() is not None:
+            raise ProofError(f"rocq-lsp exited with status {self.server.returncode}")
+        prefix = data[:point]
+        sep = b"\n" if prefix and not prefix.endswith(b"\n") else b""
+        probe = prefix + sep + f"About {name}.\n".encode()
+        # rocq-lsp reads didChange in memory, so self.path on disk stays at data.
+        # Keep self.source equal to probe so the next inspect() sends didChange
+        # and reuses the shared prefix data[:point].
+        self._change(probe)
+        state = self.goals(probe, len(probe) - 2)
+        self.progress = None
+        if err := state.get("error"):
+            raise ProofError(f"rocq-lsp About {name}: {err}")
+        return _messages_text(state.get("messages") or ())

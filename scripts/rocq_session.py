@@ -20,7 +20,7 @@ from pathlib import Path
 
 import rocq_proof as proof
 from rocq_diagnostics import (
-    ProofError, Report, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
+    ProofError, RocqTimeout, admitted_note, annotate_context_hints, annotate_types, bounded,
     compact_diagnostic_universes, concise_error, dedup_environment, diagnostic_hints,
     format_pending_proof, render_goals,
     render_selected_goals,
@@ -30,10 +30,11 @@ from rocq_recovery import (
     should_attach_signature, source_hints, subsequent_errors, timeout_context,
 )
 from rocq_rpc import Document, deadline, open_document
-from rocq_source import probe_offset, unclosed_scopes
+from rocq_source import SENTENCE_END, probe_offset, strip_comments_and_strings, unclosed_scopes
 
 
 IDLE_TIMEOUT = 1800
+ABOUT_TIMEOUT = 5.0
 
 
 def settings() -> str:
@@ -49,6 +50,20 @@ def settings() -> str:
 
 def first_error(result: dict) -> dict | None:
     return next((issue for issue in result["diagnostics"] if issue["severity"] == "error"), None)
+
+
+def sentence_prefix_offset(data: bytes, offset: int) -> int:
+    """Return the byte offset right after the last sentence end strictly before `offset`, or 0."""
+    source = data.decode("utf-8")
+    masked = strip_comments_and_strings(source)
+    limit = len(data[:offset].decode("utf-8"))
+    last_end = 0
+    for match in SENTENCE_END.finditer(masked):
+        if match.end() <= limit:
+            last_end = match.end()
+        else:
+            break
+    return len(source[:last_end].encode("utf-8"))
 
 
 def format_lsp_timeout(target: Path, data: bytes, offset: int | None, message: str) -> str:
@@ -150,8 +165,7 @@ class Session:
                 project.external_digests(target),
                 {p: key for p, key in keys.items() if p != target},
             )
-            reused = identity == self.identity
-            if not reused:
+            if identity != self.identity:
                 self.close()
                 project.build_graph(graph, exclude={target}, keys=keys)
                 coqlib = project.run("c", "-where").stdout.strip()
@@ -198,22 +212,26 @@ class Session:
                     # Re-scan current sources even if the active document did not change.
                     name = source_hints(issue, data, tree, staged, maps, target=target, hypotheses=hyps)
                     if name:
-                        # Resolve a non-local or ambiguous application in its precise
-                        # prefix, using the session's already compiled dependencies.
+                        err_off = proof.byte_offset(data, issue["start"])
+                        point = sentence_prefix_offset(data, err_off)
+                        about_timeout = (
+                            min(args.timeout, ABOUT_TIMEOUT)
+                            if args.timeout is not None
+                            else ABOUT_TIMEOUT
+                        )
                         try:
-                            if reused:
-                                project.build_graph(graph, exclude={target}, keys=keys)
-                            failure = project.compile(target)
-                            point = proof.failure_offset(data, failure, Report("check", str(target)))
-                            (tree / target).write_bytes(data[:point])
-                            info, = project.query_each(target, [f"About {name}."])
+                            with deadline(about_timeout):
+                                info = self.document.about(data, point, name)
                             showing_goals = bool(result["goals"] and result["goals"]["goals"])
-                            if should_attach_signature(name, info, showing_goals=showing_goals):
+                            if info and should_attach_signature(name, info, showing_goals=showing_goals):
                                 issue["signature"] = compact_signature(info)
-                        except ProofError as error:
+                        except (RocqTimeout, OSError) as error:
+                            self.close()
                             result["signature_error"] = str(error)
-                        finally:
-                            (tree / target).write_bytes(data)
+                        except ProofError as error:
+                            if self.document.server.poll() is not None or self.document.items is None:
+                                self.close()
+                            result["signature_error"] = str(error)
                     more, omitted = subsequent_errors(data, result["diagnostics"])
                     result["more_errors"] = more
                     result["omitted_errors"] = omitted
