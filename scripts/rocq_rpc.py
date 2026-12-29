@@ -239,6 +239,9 @@ def _messages_text(messages: Sequence) -> str:
 
 
 class Document:
+    max_mem_mb: int = 0
+    client: socket.socket | None = None
+
     def __init__(
         self,
         server: subprocess.Popen,
