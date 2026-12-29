@@ -5,7 +5,7 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 
 # Rocq の証明と検証
 
-[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーとキャッシュはすべて `$SCRATCH_DIR` / `$TMPDIR`（`tempfile.gettempdir()`）配下のみに作り、チェックアウトや `/tmp` は汚さない。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R`・`-arg`（`-noinit`・`-indices-matter` 等）を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。`outline`・`about`・`search`・`check`・`probe`・`verify` では `-Q DIR LOGICAL`・`-R DIR LOGICAL`・`--arg FLAG` を追加指定できる（プロジェクト外のビルド済みライブラリを使うために `.v` を `$SCRATCH_DIR` へ手動コピーして仮 `_CoqProject` を作る必要はない。`export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'` または CLI の `-Q` を直接渡せばコピーなしで読み取り専用参照し、外部 `.vo` 更新でキャッシュと `rocq-lsp` セッションを自動更新する）。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。`about`・`search`・`check`・`probe`・`verify`・`stop` では `--root DIR` でルートを指定できる（`--root` 配下のファイルはルート相対でも CWD 相対でも受け付ける）。
+[rocq-proof](scripts/rocq_proof.py) は信頼できるプロジェクトを隔離コピーで検査する。隔離作業ツリーは `$SCRATCH_DIR`、共有コンパイルキャッシュは `$ROCQ_PROOF_CACHE_DIR` または `$TMPDIR/rocq-proof-<uid>` 配下のみに作り、チェックアウトや `/tmp` は汚さない（**`TMPDIR` を `$SCRATCH_DIR` で上書きしないこと**: ワーカーごとのキャッシュ孤立を防ぐため、`ROCQ_PROOF_CACHE_DIR` 未設定時に `TMPDIR` が `$SCRATCH_DIR` 配下を指していても共有領域へ自動退避する）。`.v` の型検査・ゴール確認・反復試行には、ファイルを素の `rocq repl` へパイプする代わりに `rocq-proof check` / `probe` を使う。ファイルやディレクトリから上にたどって最寄りの `_CoqProject` を読み、そこにある `-Q`・`-R`・`-arg`（`-noinit`・`-indices-matter` 等）を使う。見つからなければファイルの親、指定ディレクトリ、または現在のディレクトリを使う。`outline`・`about`・`search`・`check`・`probe`・`verify` では `-Q DIR LOGICAL`・`-R DIR LOGICAL`・`--arg FLAG` を追加指定できる（プロジェクト外のビルド済みライブラリを使うために `.v` を `$SCRATCH_DIR` へ手動コピーして仮 `_CoqProject` を作る必要はない。`export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'` または CLI の `-Q` を直接渡せばコピーなしで読み取り専用参照し、外部 `.vo` 更新でキャッシュと `rocq-lsp` セッションを自動更新する）。表示位置はルート相対で、行は 1 始まり、列は 0 始まりの UTF-8 バイト数。`outline`・`about`・`search`・`check`・`probe`・`verify`・`stop` では `--root DIR` でルートを指定できる（`--root` 配下のファイルはルート相対でも CWD 相対でも受け付ける）。
 
 ## 証明に使うものを探す
 
@@ -13,12 +13,12 @@ description: Rocq（Coq）の .v ファイルで、定義・記法・補題の�
 | --- | --- |
 | 証明本体を省いて公開宣言を一覧する | `rocq-proof outline Syntax.v Typing.v`、`rocq-proof outline src --kind Theorem --kind Corollary` |
 | 名前・型から補題を探す | `rocq-proof search add_succ`、`rocq-proof search '(_ && _ = _)'`、`rocq-proof search -q add_succ -q divide_dec` |
-| 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod` |
+| 正確な型、暗黙引数、定義元や記法のスコープを調べる | `rocq-proof about Nat.add_comm '+' mod`、`rocq-proof about --brief Nat.add_comm eq` |
 | 使用位置で見える名前や宇宙制約を確認する | `rocq-proof about H lemma1 --in File.v:42`、`rocq-proof about --universes lemma1 --in File.v:end` |
 
 `search` はプロジェクト内の名前をシグネチャより優先する。型パターンや名前が見つからない場合は Corelib・Stdlib も検索する（`-noinit` 指定時は Stdlib を自動ロードせず、プロジェクト宣言の検索か `--in MODULE` / `--in File.v:LINE` を使う）。`--in PeanoNat` でモジュール、`--in File.v` でファイルに絞り、`--in File.v:42` や `--in File.v:end` で指定位置までの未コンパイル文脈（そのファイルが import 済みの範囲のみ）で検索できる。結果は既定 15 件。`--limit N` で増やせる。複数クエリを調べるときは `-q`（`--query`）を繰り返すと 1 回の Rocq 起動でまとめて検索し（`--in File.v:LINE` との併用にも対応）、クエリごとに `--limit` とエラー分離を行う（位置引数と `-q` の併用は不可）。
 
-`about --in` は `:LINE` で指定行の直前まで、`:end` または行省略で末尾まで読む。`--universes` を付けると `Set Printing Universes.` 有効で宇宙レベルと制約も表示する。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
+`about --in` は `:LINE` で指定行の直前まで、`:end` または行省略で末尾まで読む。`--brief` はシグネチャ・`Arguments`・定義位置だけを簡潔に出し、複数対象で一部が見つからない場合も発見済み項目と未発見項目を分けて表示する。`--universes` を付けると `Set Printing Universes.` 有効で宇宙レベルと制約も表示する。未コンパイルのモジュールでは `about` の `(source)` とファイル指定の型検索はソース上の宣言に基づく。使用位置の型推論は `about --in` で確かめる。
 
 ## 失敗を調べ、候補を比較する
 
@@ -52,5 +52,5 @@ rocq-proof verify --entry Entry.v --no-section-vars --closed Entry.v Demo.Main.s
 ### CI と計測
 
 - `verify --static` は Rocq を起動せずソースだけを監査し、違反時は終了コード 1 を返す。`--json` を加えると標準出力に `files`、`total_loc`、`largest_files`（各要素は `file` と `loc`）、`critical_path_depth` などを出す。依存関係はソースの Require から推定する。
-- `check` と `verify` はキャッシュを再利用し、期限切れ・容量超過エントリを自動で間引く（手動削除には `rocq-proof clean` / `rocq-proof clean --max-age-days N` を使う）。`--rebuild` で再コンパイルし、`verify --slow [N]` で遅いモジュールを既定 5 件表示する。`verify --export-vo DIR` は成功後に相対パスを保ってオブジェクトを出力する。
-- `ROCQ_PROOF_FLAGS` は全サブコマンド共通で前置する `-Q`/`-R`/`--arg`（例: `export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'`）、`ROCQ_PROOF_JOBS` は並列数（既定は CPU 数と 8 の小さい方）、`ROCQ_PROOF_TIMEOUT` は 1 回の起動あたりの秒数（既定 120、0 は無制限）。各コマンドの `--timeout SEC` および `verify -j N` が優先される。
+- `check` と `verify` はキャッシュを再利用し、期限切れ・容量超過エントリを自動で間引く（状態確認は `rocq-proof clean --status`、`.vo` を残して孤立 `.session-*` のみ削除するには `rocq-proof clean --stale-sessions`、キャッシュ削除は `rocq-proof clean` / `rocq-proof clean --max-age-days N` を使う）。`--rebuild` で再コンパイルし、`verify --slow [N]` で遅いモジュールを既定 5 件表示する。`verify --export-vo DIR` は成功後に相対パスを保ってオブジェクトを出力する（`rocq_lsp.py` は `--export-vo` が無い場合も共有キャッシュの索引から整合する `.vo` と外部 `-Q`/`-R` を自動解決する）。
+- `ROCQ_PROOF_CACHE_DIR` は共有キャッシュ配置先の明示指定（未設定時は `$TMPDIR/rocq-proof-<uid>`、`TMPDIR` を `$SCRATCH_DIR` へ上書きしないこと）、`ROCQ_PROOF_FLAGS` は全サブコマンド共通で前置する `-Q`/`-R`/`--arg`（例: `export ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'`）、`ROCQ_PROOF_JOBS` は並列数（既定は CPU 数と 8 の小さい方）、`ROCQ_PROOF_TIMEOUT` は 1 回の起動あたりの秒数（既定 120、0 は無制限）。各コマンドの `--timeout SEC` および `verify -j N` が優先される。

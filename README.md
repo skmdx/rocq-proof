@@ -28,22 +28,23 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 
 | コマンド | 用途 | 例 |
 | --- | --- | --- |
-| `outline` | `.v` ファイル・ディレクトリの公開宣言一覧（`--kind` 絞り込み対応、証明本体抜き） | `rocq-proof outline Syntax.v Typing.v`<br>`rocq-proof outline src --kind Theorem` |
-| `about` | シンボルの型・暗黙引数・定義元、演算子記法のスコープ・宇宙制約確認 | `rocq-proof about Nat.add_comm '+' mod`<br>`rocq-proof about --universes lem --in File.v:end` |
+| `outline` | `.v` ファイル・ディレクトリの公開宣言一覧（`--kind` 絞り込み・`--root` 対応、証明本体抜き） | `rocq-proof outline Syntax.v Typing.v`<br>`rocq-proof outline --root proj --kind Theorem` |
+| `about` | シンボルの型・暗黙引数・定義元、演算子記法のスコープ・宇宙制約確認（`--brief` で簡潔出力） | `rocq-proof about Nat.add_comm '+' mod`<br>`rocq-proof about --brief --universes lem --in File.v:end` |
 | `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索（`-q` で 1 起動バッチ検索、`--in File.v:LINE` で未コンパイル文脈検索） | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)' --in File.v:42`<br>`rocq-proof search -q add_succ -q '(_ && _ = _)' --limit 5` |
 | `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --closed-all`<br>`rocq-proof check File.v --slow` |
 | `probe` | 指定位置のゴール表示（`--goal N` で任意サブゴールの仮定表示）・タクティク候補の独立比較 | `rocq-proof probe File.v:42`<br>`rocq-proof probe File.v:42 --goal 2 --goal 4`<br>`rocq-proof probe File.v:42 --try 'rewrite H' --try 'lia'` |
 | `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify A.v B.v --closed-all`<br>`rocq-proof verify --dependents Common.v --closed-all`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed-all`<br>`rocq-proof verify --static --entry Entry.v --json` |
 | `stop` | 常駐 `rocq-lsp` デーモンの明示停止 | `rocq-proof stop` |
-| `clean` | 共有キャッシュの削除（`--max-age-days` で期限指定可） | `rocq-proof clean`<br>`rocq-proof clean --max-age-days 7` |
+| `clean` | 共有キャッシュの状態確認・孤立セッション削除・キャッシュ削除 | `rocq-proof clean --status`<br>`rocq-proof clean --stale-sessions`<br>`rocq-proof clean --max-age-days 7` |
 
 共通オプション（`outline` / `about` / `search` / `check` / `probe` / `verify`）:
 - `-Q DIR LOGICAL` / `-R DIR LOGICAL`: 追加のロードパス（プロジェクト外のビルド済みライブラリは隔離先へコピーせず読み取り専用参照、`.vo` 変更でキャッシュ自動無効化）
 - `--arg FLAG`: Rocq コンパイラ・REPL・`rocq-lsp` への追加フラグ（例: `--arg -noinit --arg -indices-matter`。`rocq check` には安全な理論オプションのみ転送）
 - `--timeout SEC`（`about` / `search` / `check` / `probe` / `verify`）: 1 回の Rocq 呼出し制限秒数（`0` で無制限、`ROCQ_PROOF_TIMEOUT` より優先）
-- `--root DIR`（`about` / `search` / `check` / `probe` / `verify` / `stop`）: プロジェクトルートの明示指定（`--root` 配下なら CWD 相対・ルート相対のどちらも受理）
+- `--root DIR`（`outline` / `about` / `search` / `check` / `probe` / `verify` / `stop`）: プロジェクトルートの明示指定（`--root` 配下なら CWD 相対・ルート相対のどちらも受理）
 
 実行環境変数の上書き:
+- `ROCQ_PROOF_CACHE_DIR`: 共有キャッシュディレクトリの明示指定（未設定時は `$TMPDIR/rocq-proof-<uid>`。`TMPDIR` を `$SCRATCH_DIR` で上書きしないこと）
 - `ROCQ_PROOF_FLAGS`: 全サブコマンド共通で前置する `-Q` / `-R` / `--arg` 指定（例: `ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'`）
 - `ROCQ_PROOF_JOBS`: 並列ジョブ数（既定: `min(CPU数, 8)`）
 - `ROCQ_PROOF_TIMEOUT`: 1 回の Rocq 呼出し制限秒数（既定: `120`、`0` で無制限）

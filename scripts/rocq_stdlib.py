@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rocq_diagnostics import IDENTIFIER, ProofError, RocqTimeout, compact_signature, qualified_names
+from rocq_diagnostics import (
+    IDENTIFIER, ProofError, RocqTimeout, _compact_universe_constraints, compact_signature, qualified_names,
+)
 from rocq_recovery import suggestions
 from rocq_source import SENTENCE_END, candidates, library_name, logical_prefix, probe_offset, strip_comments_and_strings
 
@@ -581,8 +583,66 @@ def _about_suggestions(
     return ranked
 
 
+def _group_wrapped_lines(text: str) -> list[str]:
+    """Join indented continuation lines onto their leading entry."""
+    entries: list[str] = []
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        if raw[0].isspace() and entries:
+            entries[-1] = f"{entries[-1]} {raw.strip()}"
+        else:
+            entries.append(raw.strip())
+    return entries
+
+
+def brief_about(info: str) -> str:
+    """Distill Rocq `About`/`Locate` output to concise signature, Arguments, and location."""
+    text = info.strip()
+    if not text:
+        return text
+    head, sep, tail = text.partition("\n\n")
+    head_lines = _group_wrapped_lines(_compact_universe_constraints(head))
+    if not sep and head_lines and (head_lines[0].startswith("Notation ") or head_lines[0].startswith('"')):
+        has_declared = any(entry.startswith("Declared in ") for entry in head_lines)
+        out = [
+            " ".join(entry.split())
+            for entry in head_lines
+            if entry.startswith(("Notation ", '"', "Arguments ", "Declared in ", "Require Import "))
+            or (not has_declared and entry.startswith("Expands to: "))
+        ]
+        return "\n".join(out) if out else "\n".join(head_lines)
+
+    sig = " ".join(_compact_universe_constraints(head).split())
+    if len(sig) > 600:
+        sig = sig[:420] + " … " + sig[-160:]
+    out = [sig]
+    meta_entries = _group_wrapped_lines(tail) if sep else []
+    arguments_lines: list[str] = []
+    declared_lines: list[str] = []
+    expands_lines: list[str] = []
+    require_lines: list[str] = []
+    for entry in meta_entries:
+        compact = " ".join(entry.split())
+        if compact.startswith("Arguments "):
+            if len(compact) > 280:
+                compact = compact[:240] + " …"
+            arguments_lines.append(compact)
+        elif compact.startswith("Declared in "):
+            declared_lines.append(compact)
+        elif compact.startswith("Expands to: "):
+            expands_lines.append(compact)
+        elif compact.startswith("Require Import "):
+            require_lines.append(compact)
+    out.extend(arguments_lines)
+    out.extend(declared_lines or expands_lines)
+    out.extend(require_lines)
+    return "\n".join(out)
+
+
 def about(job: "Project", staged: list[Path]) -> None:
     args = job.args
+    brief = bool(getattr(args, "brief", False))
     file_context: Path | None = None
     if args.file:
         file_context = _prepare_file_context(job, args.file, args.at)
@@ -592,6 +652,20 @@ def about(job: "Project", staged: list[Path]) -> None:
     project = defaultdict(list)
     remaining = []
     local_notation = set()
+    printed = False
+    found_count = 0
+    missing_names: list[str] = []
+
+    def emit_block(text: str) -> None:
+        nonlocal printed
+        if printed:
+            print()
+        print(text)
+        printed = True
+
+    def format_entry(info: str) -> str:
+        return brief_about(info) if brief else info
+
     for target in args.targets:
         ident = NAME.fullmatch(target)
         hits = [item for item in items if ident and item["name"] != "-"
@@ -601,19 +675,23 @@ def about(job: "Project", staged: list[Path]) -> None:
                 project[Path(hit["file"])].append(hit)
             continue
         symbol = target.strip('"').strip("_ ")
-        for item in items:
-            if item["name"] == "-":
-                pattern = item["statement"].partition('"')[2].partition('"')[0]
-                if symbol in pattern.split():
-                    print(f"{item['file']}:{item['line']}  {item['statement']}")
-                    local_notation.add(target)
+        notation_lines = [
+            f"{item['file']}:{item['line']}  {item['statement']}"
+            for item in items
+            if item["name"] == "-" and symbol in item["statement"].partition('"')[2].partition('"')[0].split()
+        ]
+        if notation_lines:
+            emit_block("\n".join(notation_lines))
+            local_notation.add(target)
+            found_count += 1
         remaining.append(target)
 
     failed = False
     for src, hits in project.items():
         if not compiled(job, src):
             for hit in hits:
-                print(f"{src}:{hit['line']}  {hit['statement']} (source)")
+                emit_block(f"{src}:{hit['line']}  {hit['statement']} (source)")
+                found_count += 1
             continue
         library = library_name(src, args.maps)
         prefix, _, module = library.rpartition(".")
@@ -621,8 +699,9 @@ def about(job: "Project", staged: list[Path]) -> None:
         answers = describe(job, environment(job, [require]), [hit["name"] for hit in hits],
                            universes=args.universes)
         for hit, (name, info) in zip(hits, answers, strict=True):
-            print(f"{src}:{hit['line']}  {name}")
-            print(info or f"{hit['statement']} (source)")
+            body = format_entry(info) if info else f"{hit['statement']} (source)"
+            emit_block(f"{src}:{hit['line']}  {name}\n{body}")
+            found_count += 1
 
     if remaining:
         context = file_context or prelude(job, inspect=True)
@@ -632,15 +711,20 @@ def about(job: "Project", staged: list[Path]) -> None:
         try:
             for name, info in answers:
                 if info:
-                    print(info)
+                    emit_block(format_entry(info))
+                    found_count += 1
                 elif name not in local_notation:
-                    print(f"{name}: not found")
+                    missing_names.append(name)
+                    lines = [f"{name}: not found"]
                     if project_candidates is None:
                         project_candidates = list(
                             candidates(job.tree, staged, args.maps, public=True, include_local=False)
                         )
                     if hints := _about_suggestions(name, project_candidates, args.file, args.maps):
-                        print(f"  did you mean: {', '.join(hints)}")
+                        lines.append(f"  did you mean: {', '.join(hints)}")
+                    emit_block("\n".join(lines))
+            if found_count > 0 and missing_names:
+                emit_block(f"missing ({len(missing_names)}): {', '.join(missing_names)}")
         except BrokenPipeError:
             if failed:
                 raise SystemExit(1) from None

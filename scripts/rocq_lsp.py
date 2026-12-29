@@ -6,22 +6,47 @@ import sys
 from pathlib import Path
 
 from rocq_diagnostics import ProofError
-from rocq_proof import load_coqproject, parse_env_flags
+from rocq_proof import cache_path, load_coqproject, parse_env_flags, resolve_lsp_objects
 
 
-def lsp_command(root: Path, cache: Path, coqlib: str) -> list[str]:
+def lsp_command(
+    root: Path,
+    cache: Path,
+    coqlib: str,
+    *,
+    shared_cache: Path | None = None,
+) -> list[str]:
     args = ["rocq-lsp", "--coqlib", coqlib]
     # rocq-proof verify --export-vo "${XDG_CACHE_HOME:-$HOME/.cache}/rocq-lsp$PWD/vo"
-    objects = (cache / "vo").resolve()
-    if not (root / "_RocqProject").exists():
-        env_maps, env_args = parse_env_flags()
-        cfg = load_coqproject(root, env_maps, env_args, cli_base=root)
-        if objects.is_dir():
+    if (root / "_RocqProject").exists():
+        return args
+    env_maps, env_args = parse_env_flags()
+    cfg = load_coqproject(root, env_maps, env_args, cli_base=root)
+    exported = (cache / "vo").resolve()
+    shared = shared_cache if shared_cache is not None else cache_path()
+    shared_ext: list[tuple[str, str, str]] = []
+    if exported.is_dir():
+        vo_root: Path | None = exported
+        _, shared_ext = resolve_lsp_objects(root, cfg, shared, None)
+    else:
+        shared_vo = (cache / "shared-vo").resolve()
+        has_vo, shared_ext = resolve_lsp_objects(root, cfg, shared, shared_vo)
+        vo_root = shared_vo if has_vo else None
+
+    if vo_root is not None:
+        if cfg.maps:
             for flag, folder, logical in cfg.maps:
-                path = (objects / folder).resolve()
-                if path.is_relative_to(objects) and path.is_dir():
+                path = (vo_root / folder).resolve()
+                if path.is_relative_to(vo_root) and path.is_dir():
                     args.extend([flag, f"{path},{logical}"])
-        for flag, folder, logical in cfg.external_maps:
+        elif any(vo_root.glob("*.vo")):
+            args.extend(["-Q", f"{vo_root},"])
+
+    seen_ext: set[tuple[str, str, str]] = set()
+    for flag, folder, logical in (*cfg.external_maps, *shared_ext):
+        entry = (flag, folder, logical)
+        if entry not in seen_ext:
+            seen_ext.add(entry)
             args.extend([flag, f"{folder},{logical}"])
     return args
 

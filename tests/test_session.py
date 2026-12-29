@@ -796,6 +796,43 @@ class SessionTest(ProofCLI):
         self.assertGreaterEqual(removed, 1)
         self.assertFalse(dead_dir2.exists())
 
+    def test_lsp_check_populates_shared_index_and_clean_status_tracks_daemon(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+            lsp = importlib.import_module("rocq_lsp")
+
+        (self.root / "_CoqProject").write_text("-Q . Demo\n")
+        (self.root / "Base.v").write_text("Definition base_val : nat := 42.\n")
+        self.file.write_text("From Demo Require Import Base.\nLemma ok : base_val = 42. reflexivity. Qed.\n")
+        self.assertIn("checked Example.v (rocq-lsp)", self.invoke("check", "Example.v"))
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+
+        # Live daemon is reported as active by clean --status and Base.vo is indexed for rocq_lsp.py.
+        status_live = self.invoke("clean", "--status")
+        self.assertIn(f"cache: {cache}\n", status_live)
+        self.assertIn("objects: 1 .vo (", status_live)
+        self.assertIn("sessions: 1 active (", status_live)
+        self.assertIn("0 stale (0.0 MB)", status_live)
+
+        lsp_cache = self.root / "lsp-cache"
+        with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache), "ROCQ_PROOF_FLAGS": ""}):
+            cmd = lsp.lsp_command(self.root, lsp_cache, "/coqlib")
+        shared_vo = (lsp_cache / "shared-vo").resolve()
+        self.assertEqual(cmd, ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo"])
+        self.assertTrue((shared_vo / "Base.vo").is_symlink())
+
+        # After SIGKILL, clean --status sees 1 stale session and clean --stale-sessions removes only it.
+        self._sigkill_session_daemon()
+        status_dead = self.invoke("clean", "--status")
+        self.assertIn("objects: 1 .vo (", status_dead)
+        self.assertIn("sessions: 0 active (0.0 MB), 1 stale (", status_dead)
+
+        stale_out = self.invoke("clean", "--stale-sessions")
+        self.assertRegex(stale_out, r"removed 1 stale session \(\d+\.\d+ MB\)")
+        status_after = self.invoke("clean", "--status")
+        self.assertIn("objects: 1 .vo (", status_after)
+        self.assertIn("sessions: 0 active (0.0 MB), 0 stale (0.0 MB)", status_after)
+
     def test_lsp_broken_pipe_preserves_failure_exit_code(self):
         # Multi-line failing LSP check (>4KB output) truncated after 1 line on stderr=STDOUT
         # must exit 1 (not 120, not 0).

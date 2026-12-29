@@ -1517,3 +1517,69 @@ class AboutTest(ProofCLI):
         # Missing symbol with no project matches prints only `<name>: not found` with no extra line.
         miss_none = self.invoke("about", "TotallyAbsentSymbolXYZ", "--in", f"{nerve}:end", ok=False)
         self.assertEqual(miss_none, "TotallyAbsentSymbolXYZ: not found\n")
+
+    def test_about_brief_and_partial_not_found_separation(self):
+        # Default about keeps boilerplate; --brief distills to single-line signature, Arguments, and location.
+        full_std = self.invoke("about", "Nat.add_comm")
+        self.assertIn("Nat.add_comm is not universe polymorphic", full_std)
+        self.assertIn("Nat.add_comm is opaque", full_std)
+
+        brief_std = self.invoke("about", "--brief", "Nat.add_comm")
+        self.assertIn("Nat.add_comm : forall n m : nat, n + m = m + n", brief_std)
+        self.assertIn("Arguments Nat.add_comm", brief_std)
+        self.assertIn("Declared in library", brief_std)
+        self.assertIn("Require Import Stdlib.Arith.PeanoNat.", brief_std)
+        self.assertNotIn("is not universe polymorphic", brief_std)
+        self.assertNotIn("is opaque", brief_std)
+        self.assertNotIn("Expands to:", brief_std)
+
+        # --brief on polymorphic record/lemma and local hypothesis inside --in FILE.v[:LINE|:end].
+        self.file.write_text(
+            "Polymorphic Lemma multi_line_thm {A : Type} (x y z : A) :\n"
+            "  x = y -> y = z -> x = z.\n"
+            "Proof. intros -> ->. reflexivity. Qed.\n"
+            "Goal forall (n : nat), n = n.\n"
+            "Proof. intro n.\n"
+            "reflexivity. Qed.\n"
+        )
+        brief_end = self.invoke("about", "--brief", "multi_line_thm", "--in", "Example.v:end")
+        self.assertIn("multi_line_thm@{", brief_end)
+        self.assertIn("x = y -> y = z -> x = z", brief_end)
+        self.assertIn("Arguments multi_line_thm", brief_end)
+        self.assertIn("Declared in File", brief_end)
+        self.assertNotIn("is universe polymorphic", brief_end)
+        self.assertNotIn("is opaque", brief_end)
+
+        brief_hyp = self.invoke("about", "--brief", "n", "--in", "Example.v:6")
+        self.assertRegex(brief_hyp.strip(), r"^n\s*:\s*nat$")
+        self.assertNotIn("Hypothesis of the goal context", brief_hyp)
+
+        # Compiled project declaration with --brief stays concise.
+        sub = self.root / "sub_brief"
+        sub.mkdir()
+        (sub / "_CoqProject").write_text("-Q . Demo\n")
+        (sub / "Base.v").write_text("Lemma sample_lem (x : nat) : x = x.\nProof. reflexivity. Qed.\n")
+        self.invoke("check", str(sub / "Base.v"))
+        proj_brief = self.invoke("about", "--brief", "sample_lem", "--root", "sub_brief")
+        self.assertIn("Base.v:1  Demo.Base.sample_lem\n", proj_brief)
+        self.assertIn("Arguments Base.sample_lem", proj_brief)
+        self.assertNotIn("is not universe polymorphic", proj_brief)
+        self.assertNotIn("is opaque", proj_brief)
+
+        # Partial not found across multiple targets clearly prints all found items, separates blocks,
+        # and emits a concise missing summary while exiting non-zero.
+        partial = self.invoke(
+            "about", "--brief", "Nat.add_comm", "RocqProofMissOne", "eq", "RocqProofMissTwo", ok=False,
+        )
+        self.assertIn("Nat.add_comm : forall n m : nat, n + m = m + n", partial)
+        self.assertIn("eq : forall {A : Type}, A -> A -> Prop", partial)
+        self.assertIn("\n\nRocqProofMissOne: not found\n\n", partial)
+        self.assertIn("\n\nRocqProofMissTwo: not found\n\nmissing (2): RocqProofMissOne, RocqProofMissTwo\n", partial)
+
+        # brief_about bounds oversized signatures cleanly.
+        huge_sig = "big : " + " -> ".join(f"arg_{i}" for i in range(200)) + "\n\nbig is opaque\nDeclared in File \"X.v\", line 1\n"
+        distilled = stdlib.brief_about(huge_sig)
+        self.assertLess(len(distilled.splitlines()[0]), 620)
+        self.assertIn(" … ", distilled.splitlines()[0])
+        self.assertIn('Declared in File "X.v", line 1', distilled)
+        self.assertNotIn("is opaque", distilled)

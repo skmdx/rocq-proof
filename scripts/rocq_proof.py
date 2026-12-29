@@ -4,9 +4,11 @@
 import argparse
 import collections
 import concurrent.futures
+import errno
 import functools
 import graphlib
 import hashlib
+import json
 import math
 import os
 import re
@@ -18,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,8 +95,11 @@ REQUIRE_SENTENCE_RE = re.compile(
 VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
 KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
+SEMANTIC_COQ_ARGS = frozenset({"-noinit", *KERNEL_COQ_ARGS})
 CACHE_ENTRY_RE = re.compile(r"^([0-9a-f]{64})\..+$")
 SESSION_DIR_PREFIX = ".session-"
+LSP_INDEX_DIR = ".lsp-index"
+LSP_INDEX_VERSION = 1
 CACHE_PRUNE_INTERVAL = 3600
 CACHE_MAX_AGE = 7 * 86400
 CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -270,14 +275,193 @@ def stage(root: Path, tree: Path, mappings: list[tuple[str, str, str]]) -> list[
     return staged
 
 
+def _scratch_ancestor(path: Path) -> Path | None:
+    """Return the `.scratch` ancestor directory if `path` lies inside a scratch tree."""
+    for candidate in (path, *path.parents):
+        if candidate.name == ".scratch":
+            return candidate
+    return None
+
+
+def _shared_fallback_base(hint: Path) -> Path:
+    """Pick a stable shared volatile/temp base outside a per-job scratch directory."""
+    if marker := _scratch_ancestor(hint):
+        sibling = marker.parent / "volatile"
+        if sibling.is_dir() and not sibling.is_symlink() and os.access(sibling, os.W_OK | os.X_OK):
+            return sibling
+    for candidate in (Path("/tmp"), Path("/var/tmp")):
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+            return candidate
+    return Path(tempfile.gettempdir())
+
+
+def cache_path() -> Path:
+    """Resolve the shared cache directory path without creating it."""
+    if explicit := os.getenv("ROCQ_PROOF_CACHE_DIR"):
+        return Path(os.path.abspath(os.path.expanduser(explicit)))
+    raw_tmp = os.getenv("TMPDIR") or os.getenv("TEMP") or os.getenv("TMP")
+    base = Path(raw_tmp) if raw_tmp else Path(tempfile.gettempdir())
+    resolved_base = base.resolve()
+    scratch_env = os.getenv("SCRATCH_DIR")
+    resolved_scratch = Path(scratch_env).resolve() if scratch_env else None
+    if resolved_scratch is not None:
+        if resolved_base.is_relative_to(resolved_scratch):
+            base = _shared_fallback_base(resolved_base)
+    elif _scratch_ancestor(resolved_base) is not None:
+        base = _shared_fallback_base(resolved_base)
+    return base / f"rocq-proof-{os.getuid()}"
+
+
+def _validate_private_cache(cache: Path) -> None:
+    info = cache.lstat()
+    if cache.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ProofError(f"expected a private, owned cache directory: {cache}")
+
+
 def cache_dir() -> Path:
     # Scratch belongs to one job. Keep compiled dependencies across jobs.
-    cache = Path(tempfile.gettempdir()) / f"rocq-proof-{os.getuid()}"
+    cache = cache_path()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = cache.lstat()
-    if cache.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ProofError(f"expected a private, owned cache directory: {cache}")
+    _validate_private_cache(cache)
     return cache
+
+
+@dataclass(frozen=True)
+class CacheStatus:
+    path: Path
+    exists: bool
+    total_bytes: int
+    vo_count: int
+    vo_bytes: int
+    active_sessions: int
+    active_session_bytes: int
+    stale_sessions: int
+    stale_session_bytes: int
+
+
+def _session_dir_is_live(path: Path) -> bool | None:
+    """Return True if a live daemon holds flock on `path`, False if stale, None if unavailable."""
+    if fcntl is None:
+        return False
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return True
+            return None
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None
+        return None if st.st_nlink == 0 else False
+    finally:
+        os.close(fd)
+
+
+def cache_status(cache: Path) -> CacheStatus:
+    """Inspect cache statistics read-only without creating or mutating files."""
+    if not cache.exists() and not cache.is_symlink():
+        return CacheStatus(cache, False, 0, 0, 0, 0, 0, 0, 0)
+    _validate_private_cache(cache)
+    total_bytes = vo_count = vo_bytes = 0
+    active_sessions = active_session_bytes = stale_sessions = stale_session_bytes = 0
+    with os.scandir(cache) as it:
+        for entry in it:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir and entry.name.startswith(SESSION_DIR_PREFIX):
+                live = _session_dir_is_live(Path(entry.path))
+                if live is None:
+                    continue
+                _, sbytes = _dir_usage(Path(entry.path))
+                total_bytes += sbytes
+                if live:
+                    active_sessions += 1
+                    active_session_bytes += sbytes
+                else:
+                    stale_sessions += 1
+                    stale_session_bytes += sbytes
+            elif is_dir:
+                _, dbytes = _dir_usage(Path(entry.path))
+                total_bytes += dbytes
+            elif is_file:
+                try:
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                total_bytes += size
+                if CACHE_ENTRY_RE.match(entry.name) and entry.name.endswith(".vo"):
+                    vo_count += 1
+                    vo_bytes += size
+    return CacheStatus(
+        path=cache,
+        exists=True,
+        total_bytes=total_bytes,
+        vo_count=vo_count,
+        vo_bytes=vo_bytes,
+        active_sessions=active_sessions,
+        active_session_bytes=active_session_bytes,
+        stale_sessions=stale_sessions,
+        stale_session_bytes=stale_session_bytes,
+    )
+
+
+def format_cache_status(status: CacheStatus) -> str:
+    mb = 1024 * 1024
+    suffix = "" if status.exists else " (not created)"
+    return "\n".join([
+        f"cache: {status.path}{suffix}",
+        f"size: {status.total_bytes / mb:.1f} MB ({status.total_bytes} bytes)",
+        f"objects: {status.vo_count} .vo ({status.vo_bytes / mb:.1f} MB)",
+        f"sessions: {status.active_sessions} active ({status.active_session_bytes / mb:.1f} MB), "
+        f"{status.stale_sessions} stale ({status.stale_session_bytes / mb:.1f} MB)",
+    ])
+
+
+def prune_stale_sessions(
+    cache: Path,
+    *,
+    max_age_seconds: float | None = 0.0,
+) -> tuple[int, int, int]:
+    """Remove unlocked (non-running) `.session-*` directories without touching `.vo` cache."""
+    if not cache.exists():
+        return 0, 0, 0
+    _validate_private_cache(cache)
+    now = time.time()
+    removed_sessions = removed_files = removed_bytes = 0
+    try:
+        with os.scandir(cache) as it:
+            for entry in it:
+                if not entry.name.startswith(SESSION_DIR_PREFIX):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_dir:
+                    continue
+                files, nbytes = _prune_session_dir(
+                    Path(entry.path),
+                    now=now,
+                    max_age_seconds=max_age_seconds,
+                    force=True,
+                )
+                if files:
+                    removed_sessions += 1
+                    removed_files += files
+                    removed_bytes += nbytes
+    except OSError:
+        return removed_sessions, removed_files, removed_bytes
+    return removed_sessions, removed_files, removed_bytes
 
 
 def _dir_usage(root: Path) -> tuple[int, int]:
@@ -421,7 +605,294 @@ def prune_cache(
             evict(members)
             total_bytes -= size
 
+    if force and max_age_seconds is not None and max_age_seconds <= 0:
+        index_dir = cache / LSP_INDEX_DIR
+        if index_dir.is_dir() and not index_dir.is_symlink():
+            for entry in index_dir.glob("*.json"):
+                try:
+                    entry.unlink()
+                except OSError:
+                    continue
+
     return removed_files, removed_bytes
+
+
+def _semantic_args(coq_args: Iterable[str]) -> frozenset[str]:
+    return frozenset(arg for arg in coq_args if arg in SEMANTIC_COQ_ARGS)
+
+
+def _lsp_index_file(cache: Path, root: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+    return cache / LSP_INDEX_DIR / f"{key}.json"
+
+
+def record_lsp_index(
+    cache: Path,
+    root: Path,
+    maps: Sequence[tuple[str, str, str]],
+    external_maps: Sequence[tuple[str, str, str]],
+    coq_args: Sequence[str],
+    entries: dict[str, dict[str, object]],
+) -> None:
+    """Persist lightweight project-root metadata so rocq_lsp.py resolves shared cache objects."""
+    if not entries and not external_maps:
+        return
+    resolved_root = root.resolve()
+    index_dir = cache / LSP_INDEX_DIR
+    index_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = _lsp_index_file(cache, resolved_root)
+    maps_list = [list(m) for m in maps]
+    ext_list = [list(m) for m in external_maps]
+    args_list = list(coq_args)
+
+    lock_fd: int | None = None
+    try:
+        if fcntl is not None:
+            lock_fd = os.open(index_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        merged: dict[str, dict[str, object]] = {}
+        if target.is_file():
+            try:
+                existing = json.loads(target.read_text(encoding="utf-8"))
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("version") == LSP_INDEX_VERSION
+                    and existing.get("maps") == maps_list
+                    and existing.get("external_maps") == ext_list
+                    and existing.get("coq_args") == args_list
+                    and isinstance(existing.get("objects"), dict)
+                ):
+                    merged = dict(existing["objects"])
+            except (OSError, ValueError):
+                merged = {}
+        merged.update(entries)
+        live = {
+            rel: info
+            for rel, info in merged.items()
+            if isinstance(info, dict)
+            and isinstance(info.get("key"), str)
+            and (cache / f"{info['key']}.vo").is_file()
+        }
+        payload = {
+            "version": LSP_INDEX_VERSION,
+            "root": str(resolved_root),
+            "maps": maps_list,
+            "external_maps": ext_list,
+            "coq_args": args_list,
+            "updated_at": time.time(),
+            "objects": live,
+        }
+        fd, tmp_name = tempfile.mkstemp(dir=index_dir, prefix=".idx-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, sort_keys=True)
+            tmp_path.replace(target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def _load_lsp_record(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != LSP_INDEX_VERSION:
+        return None
+    if not isinstance(data.get("objects"), dict):
+        return None
+    return data
+
+
+def _record_compatible(record: dict, cfg: CoqProject) -> bool:
+    rec_maps = [tuple(m) for m in record.get("maps", ()) if isinstance(m, list) and len(m) == 3]
+    if rec_maps != list(cfg.maps):
+        return False
+    rec_args = [str(a) for a in record.get("coq_args", ())]
+    if _semantic_args(rec_args) != _semantic_args(cfg.coq_args):
+        return False
+    rec_ext = [tuple(m) for m in record.get("external_maps", ()) if isinstance(m, list) and len(m) == 3]
+    for _, folder, _ in rec_ext:
+        if not Path(folder).is_dir():
+            return False
+    if cfg.external_maps and not set(cfg.external_maps).issubset(rec_ext):
+        return False
+    return True
+
+
+def _consistent_objects(
+    objects: dict[str, object],
+    cache: Path,
+    local_set: set[str],
+) -> dict[str, dict]:
+    selected: dict[str, dict] = {}
+    for rel, info in objects.items():
+        if rel not in local_set or not isinstance(info, dict):
+            continue
+        key = info.get("key")
+        if not isinstance(key, str) or not key:
+            continue
+        vo = cache / f"{key}.vo"
+        try:
+            if not vo.is_file() or vo.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        selected[rel] = info
+    while True:
+        dropped = [
+            rel for rel, info in selected.items()
+            if any(
+                dep not in selected or selected[dep].get("key") != dep_key
+                for dep, dep_key in (info.get("deps") or {}).items()
+            )
+        ]
+        if not dropped:
+            break
+        for rel in dropped:
+            selected.pop(rel)
+    return selected
+
+
+def _sync_vo_symlinks(target_dir: Path, desired: dict[Path, Path]) -> bool:
+    """Synchronize `target_dir` symlinks to `desired` relative `.vo` -> cache `.vo` targets."""
+    if not desired:
+        if target_dir.is_dir() and not target_dir.is_symlink():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        return False
+    target_dir.mkdir(parents=True, exist_ok=True)
+    wanted = {target_dir / rel for rel in desired}
+    for dirpath, dirnames, filenames in os.walk(target_dir, topdown=False, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            if path not in wanted:
+                path.unlink(missing_ok=True)
+        for name in dirnames:
+            sub = base / name
+            try:
+                sub.rmdir()
+            except OSError:
+                pass
+    for rel, src_vo in desired.items():
+        link = target_dir / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if link.is_symlink() and os.readlink(link) == str(src_vo):
+                continue
+        except OSError:
+            pass
+        link.unlink(missing_ok=True)
+        link.symlink_to(src_vo)
+    return True
+
+
+def resolve_lsp_objects(
+    root: Path,
+    cfg: CoqProject,
+    shared_cache: Path,
+    target_vo_dir: Path | None,
+) -> tuple[bool, list[tuple[str, str, str]]]:
+    """Resolve consistent `.vo` objects and external maps from `shared_cache` for `root`."""
+    try:
+        info = shared_cache.lstat()
+    except OSError:
+        return False, []
+    if (
+        shared_cache.is_symlink()
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        return False, []
+    index_dir = shared_cache / LSP_INDEX_DIR
+    if not index_dir.is_dir() or index_dir.is_symlink():
+        return False, []
+
+    resolved_root = root.resolve()
+    try:
+        local_set = {str(rel) for rel in local_sources(resolved_root, cfg.maps)}
+    except ProofError:
+        local_set = set()
+
+    source_hashes: dict[str, str | None] = {}
+
+    def source_sha256(rel: str) -> str | None:
+        if rel not in source_hashes:
+            try:
+                source_hashes[rel] = hashlib.sha256((resolved_root / rel).read_bytes()).hexdigest()
+            except OSError:
+                source_hashes[rel] = None
+        return source_hashes[rel]
+
+    chosen: dict | None = None
+    chosen_objects: dict[str, dict] = {}
+    exact_file = _lsp_index_file(shared_cache, resolved_root)
+    exact_rec: dict | None = None
+    if exact_file.is_file():
+        rec = _load_lsp_record(exact_file)
+        if rec is not None and _record_compatible(rec, cfg):
+            exact_rec = rec
+
+    def best_peer_record(required_ext: list | None = None) -> tuple[dict | None, dict[str, dict]]:
+        best_rec: dict | None = None
+        best_objs: dict[str, dict] = {}
+        best_rank: tuple[int, float] = (0, 0.0)
+        for path in index_dir.glob("*.json"):
+            if path == exact_file:
+                continue
+            rec = _load_lsp_record(path)
+            if rec is None or not _record_compatible(rec, cfg):
+                continue
+            if required_ext is not None and rec.get("external_maps") != required_ext:
+                continue
+            consistent = _consistent_objects(rec.get("objects", {}), shared_cache, local_set)
+            verified_hits = sum(
+                1 for rel, entry in consistent.items()
+                if entry.get("source_sha256") and source_sha256(rel) == entry.get("source_sha256")
+            )
+            if verified_hits <= 0:
+                continue
+            rank = (verified_hits, float(rec.get("updated_at", 0.0)))
+            if rank > best_rank:
+                best_rank = rank
+                best_rec = rec
+                best_objs = consistent
+        return best_rec, best_objs
+
+    if exact_rec is not None:
+        chosen = exact_rec
+        merged: dict[str, object] = {}
+        _, peer_objs = best_peer_record(required_ext=exact_rec.get("external_maps"))
+        for rel, entry in peer_objs.items():
+            if entry.get("source_sha256") and source_sha256(rel) == entry.get("source_sha256"):
+                merged[rel] = entry
+        merged.update(exact_rec.get("objects", {}))
+        chosen_objects = _consistent_objects(merged, shared_cache, local_set)
+    else:
+        chosen, chosen_objects = best_peer_record()
+
+    if chosen is None:
+        if target_vo_dir is not None:
+            _sync_vo_symlinks(target_vo_dir, {})
+        return False, []
+
+    rec_ext = [
+        (str(flag), str(folder), str(logical))
+        for flag, folder, logical in chosen.get("external_maps", ())
+    ]
+    if target_vo_dir is None:
+        return bool(chosen_objects), rec_ext
+
+    desired = {
+        Path(rel).with_suffix(".vo"): (shared_cache / f"{entry['key']}.vo").resolve()
+        for rel, entry in chosen_objects.items()
+    }
+    materialized = _sync_vo_symlinks(target_vo_dir, desired)
+    return materialized, rec_ext
 
 
 def object_digest(obj: Path) -> bytes:
@@ -459,6 +930,26 @@ class Project:
         self.built = self.reused = 0
         self.target_key: str | None = None
         self.target_reused = False
+        self._target_deps: dict[str, str] = {}
+
+    def _record_lsp_index(self, entries: dict[Path, tuple[str, dict[str, str]]]) -> None:
+        root = getattr(self.args, "root", None)
+        if root is None:
+            return
+        resolved_root = Path(root).resolve()
+        records: dict[str, dict[str, object]] = {}
+        for src, (key, deps) in entries.items():
+            if not (resolved_root / src).is_file():
+                continue
+            staged_src = self.tree / src
+            if not staged_src.is_file():
+                continue
+            records[str(src)] = {
+                "key": key,
+                "source_sha256": hashlib.sha256(staged_src.read_bytes()).hexdigest(),
+                "deps": deps,
+            }
+        record_lsp_index(self.cache, resolved_root, self.args.maps, self.external_maps, self.coq_args, records)
 
     def _is_external_path(self, path: Path) -> bool:
         if not self._external_dirs or not path.is_absolute():
@@ -664,6 +1155,7 @@ class Project:
         sorter = graphlib.TopologicalSorter({s: deps for s, deps in graph.items() if not exclude or s not in exclude})
         sorter.prepare()
         timings: list[tuple[float, Path]] = []
+        succeeded: list[Path] = []
         failures: dict[Path, str] = {}
         blocked: dict[Path, Path] = {}
         ready = collections.deque(sorter.get_ready())
@@ -693,6 +1185,7 @@ class Project:
                             raise type(err)(message) from None
                         failures[src] = message
                     else:
+                        succeeded.append(src)
                         if elapsed is None:
                             self.reused += 1
                         else:
@@ -701,6 +1194,10 @@ class Project:
                     sorter.done(src)
                 ready.extend(sorter.get_ready())
 
+        self._record_lsp_index({
+            src: (keys[src], {str(dep): keys[dep] for dep in graph[src]})
+            for src in succeeded
+        })
         if failures:
             limit = 10
             try:
@@ -788,9 +1285,11 @@ class Project:
         reuse = self.args.mode == "check" and not self.args.closed and not self.args.slow
         if len(graph) == 1 and not reuse:
             self.external_digests(target)
+            self._record_lsp_index({})
             return
         keys = self.cache_keys(graph)
         self.target_key = keys[target] if reuse else None
+        self._target_deps = {str(dep): keys[dep] for dep in graph[target]} if reuse else {}
         self.build_graph(graph, exclude={target}, keys=keys)
 
     def compile_check(self, target: Path) -> Compilation:
@@ -798,10 +1297,12 @@ class Project:
             return self.compile(target)
         if self.restore(target, self.target_key):
             self.target_reused = True
+            self._record_lsp_index({target: (self.target_key, self._target_deps)})
             return Compilation(0, "", [])
         result = self.compile(target)
         if not result.returncode:
             self._publish_cache(target, self.target_key, audited=False)
+            self._record_lsp_index({target: (self.target_key, self._target_deps)})
         return result
 
     def check_kernel(self, sources: Iterable[Path], output: Report | None = None) -> None:
@@ -1284,7 +1785,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="rocq-proof", description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="mode", required=True)
     outline = sub.add_parser("outline", help="list public source signatures", allow_abbrev=False)
-    outline.add_argument("files", type=Path, nargs="+", metavar="DIR|FILE.v")
+    outline.add_argument("files", type=Path, nargs="*", metavar="DIR|FILE.v")
     outline.add_argument("--kind", dest="kinds", action="append", default=[], metavar="KIND",
                          help="filter declarations by kind, e.g. Theorem or Definition (repeatable)")
 
@@ -1292,6 +1793,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     about.add_argument("targets", nargs="+", metavar="TARGET")
     about.add_argument("--in", dest="context", metavar="FILE.v[:LINE|:end]")
     about.add_argument("--universes", action="store_true", help="print universe levels and constraints")
+    about.add_argument("--brief", action="store_true",
+                       help="print concise signature, Arguments, and location")
     search = sub.add_parser("search", help="find declarations by name or type", allow_abbrev=False)
     search.add_argument("query", nargs="*", metavar="QUERY")
     search.add_argument("-q", "--query", dest="queries", action="append", nargs="+", metavar="QUERY",
@@ -1339,14 +1842,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                          help="allow these fully qualified axioms in rocq check only")
         cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
-    clean = sub.add_parser("clean", help="remove cached compiled objects", allow_abbrev=False)
+    clean = sub.add_parser("clean", help="inspect or remove cached compiled objects", allow_abbrev=False)
     clean.add_argument("--max-age-days", type=float, metavar="DAYS",
                        help="remove cache entries older than DAYS (default: remove all)")
+    clean.add_argument("--status", action="store_true",
+                       help="report cache path, size, .vo count, and active/stale sessions without deleting")
+    clean.add_argument("--stale-sessions", action="store_true",
+                       help="remove only non-running orphan .session-* directories without touching .vo cache")
     for cmd in (outline, about, search, check, probe, verify):
         add_coq_options(cmd)
     for cmd in (about, search, check, probe, verify):
         cmd.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
-    for cmd in (about, search, check, probe, verify, stop):
+    for cmd in (outline, about, search, check, probe, verify, stop):
         cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(_normalize_arg_flags(raw_argv))
@@ -1355,8 +1862,15 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         args.cli_maps = [*env_maps, *args.cli_maps]
         args.cli_args = [*env_args, *args.cli_args]
     if args.mode == "outline":
+        if not args.files:
+            if args.root is not None:
+                args.files = [Path(".")]
+            else:
+                parser.error("the following arguments are required: DIR|FILE.v")
         return args
     if args.mode == "clean":
+        if args.status and (args.stale_sessions or args.max_age_days is not None):
+            parser.error("--status cannot be combined with --stale-sessions or --max-age-days")
         if args.max_age_days is not None and (not math.isfinite(args.max_age_days) or args.max_age_days < 0):
             parser.error("--max-age-days must be finite and nonnegative")
         return args
@@ -1584,8 +2098,21 @@ def main() -> None:
         from rocq_source import candidates
 
         kinds = {kind.lower() for kind in args.kinds}
+        fixed_root = project_root(args.root, None, args.cli_maps) if args.root is not None else None
+        fixed_cfg = load_coqproject(fixed_root, args.cli_maps, args.cli_args) if fixed_root is not None else None
         for file in args.files:
-            if file.is_dir():
+            if fixed_root is not None:
+                assert fixed_cfg is not None
+                root = fixed_root
+                cfg = fixed_cfg
+                is_dir, rel = closed_all_path(resolve_under_root(file, root, root), root)
+                if is_dir:
+                    sources = [src for src in local_sources(root, cfg.maps) if src.is_relative_to(rel)]
+                    if not sources:
+                        raise ProofError(f"no .v sources found in {file}")
+                else:
+                    sources = [rel]
+            elif file.is_dir():
                 directory = file.resolve()
                 root = discover_root(directory, args.cli_maps)
                 cfg = load_coqproject(root, args.cli_maps, args.cli_args)
@@ -1603,7 +2130,18 @@ def main() -> None:
                 print(f"{item['file']}:{item['line']}  {item['name']}  {item['statement']}")
         return
     if args.mode == "clean":
+        if args.status:
+            print(format_cache_status(cache_status(cache_path())))
+            return
         max_age = 0.0 if args.max_age_days is None else args.max_age_days * 86400
+        if args.stale_sessions:
+            sessions, _, nbytes = prune_stale_sessions(cache_path(), max_age_seconds=max_age)
+            if sessions:
+                noun = "session" if sessions == 1 else "sessions"
+                print(f"removed {sessions} stale {noun} ({nbytes / (1024 * 1024):.1f} MB)")
+            else:
+                print("no stale sessions" if args.max_age_days is None else "no matching stale sessions")
+            return
         files, nbytes = prune_cache(
             cache_dir(), max_age_seconds=max_age, max_bytes=None, target_bytes=None, force=True,
         )

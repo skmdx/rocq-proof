@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import io
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2108,6 +2109,191 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             )
             self.assertEqual(len(chdir_calls), 1)
 
+    def test_rocq_lsp_resolves_shared_cache_and_cross_worktree_objects(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            ext = base / "ext"
+            _build_noinit_extlib(ext)
+            shared_cache = base / "shared_cache"
+
+            checkout_a = base / "checkout_a"
+            (checkout_a / "src").mkdir(parents=True)
+            (checkout_a / "_CoqProject").write_text("-arg -noinit -arg -indices-matter\n-Q src Demo\n")
+            (checkout_a / "src" / "Base.v").write_text(
+                "From ExtLib Require Export ExtMod.\n"
+                "Definition base_val : Unit := id_unit tt.\n"
+            )
+            (checkout_a / "src" / "Main.v").write_text(
+                "From Demo Require Import Base.\n"
+                "Definition main_val : Unit := base_val.\n"
+            )
+
+            # Warm shared cache via rocq_proof check with CLI -Q (no --export-vo, no ROCQ_PROOF_FLAGS).
+            env = dict(os.environ, ROCQ_PROOF_CACHE_DIR=str(shared_cache), ROCQ_PROOF_NO_LSP="1")
+            env.pop("ROCQ_PROOF_FLAGS", None)
+            res = subprocess.run(
+                [sys.executable, str(TOOL), "check", "src/Main.v", "-Q", str(ext), "ExtLib"],
+                cwd=checkout_a, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+
+            lsp_cache_a = base / "lsp_cache_a"
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_a = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+            shared_vo_a = (lsp_cache_a / "shared-vo" / "src").resolve()
+            self.assertEqual(
+                cmd_a,
+                [
+                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "-Q", f"{shared_vo_a},Demo",
+                    "-Q", f"{ext},ExtLib",
+                ],
+            )
+            self.assertTrue((shared_vo_a / "Base.vo").is_symlink())
+            self.assertTrue((shared_vo_a / "Main.vo").is_symlink())
+
+            # Fresh second worktree (never ran rocq-proof) resolves both .vo and external -Q automatically.
+            checkout_b = base / "checkout_b"
+            shutil.copytree(checkout_a, checkout_b)
+            lsp_cache_b = base / "lsp_cache_b"
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_b = lsp.lsp_command(checkout_b, lsp_cache_b, "/coqlib")
+            shared_vo_b = (lsp_cache_b / "shared-vo" / "src").resolve()
+            self.assertEqual(
+                cmd_b,
+                [
+                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "-Q", f"{shared_vo_b},Demo",
+                    "-Q", f"{ext},ExtLib",
+                ],
+            )
+            self.assertTrue((shared_vo_b / "Base.vo").is_symlink())
+            self.assertTrue((shared_vo_b / "Main.vo").is_symlink())
+
+            # Unrelated project with the same logical name (-Q src Demo) but different sources gets zero false match.
+            unrelated = base / "unrelated"
+            (unrelated / "src").mkdir(parents=True)
+            (unrelated / "_CoqProject").write_text("-arg -noinit -arg -indices-matter\n-Q src Demo\n")
+            (unrelated / "src" / "Other.v").write_text("Inductive Other := mk.\n")
+            lsp_cache_u = base / "lsp_cache_u"
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_u = lsp.lsp_command(unrelated, lsp_cache_u, "/coqlib")
+            self.assertEqual(cmd_u, ["rocq-lsp", "--coqlib", "/coqlib"])
+            self.assertFalse((lsp_cache_u / "shared-vo").exists())
+
+            # Explicit --export-vo dir (cache/vo) takes precedence over shared-vo while still forwarding external maps.
+            exported_src = (lsp_cache_a / "vo" / "src").resolve()
+            exported_src.mkdir(parents=True)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_exported = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+            self.assertEqual(
+                cmd_exported,
+                [
+                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "-Q", f"{exported_src},Demo",
+                    "-Q", f"{ext},ExtLib",
+                ],
+            )
+            shutil.rmtree(lsp_cache_a / "vo")
+
+            # Missing dependency .vo in shared cache causes dependent Main.vo to be excluded (consistency).
+            base_vo_target = Path(os.readlink(shared_vo_a / "Base.vo"))
+            base_vo_target.unlink()
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_missing_dep = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+            self.assertEqual(
+                cmd_missing_dep,
+                ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{ext},ExtLib"],
+            )
+            self.assertFalse((lsp_cache_a / "shared-vo").exists())
+
+            # Full cache clean clears .lsp-index so subsequent lsp_command returns no stale external maps.
+            proof.prune_cache(shared_cache, max_age_seconds=0, force=True)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
+                self.assertEqual(
+                    lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib"),
+                    ["rocq-lsp", "--coqlib", "/coqlib"],
+                )
+
+    def test_cache_dir_env_override_and_scratch_tmpdir_protection(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+
+            # Explicit ROCQ_PROOF_CACHE_DIR wins even when TMPDIR == SCRATCH_DIR.
+            explicit = base / "explicit_cache"
+            scratch = base / "tmp" / ".scratch" / "tmpfs" / "lease-1"
+            volatile = base / "tmp" / "volatile"
+            scratch.mkdir(parents=True)
+            volatile.mkdir(parents=True)
+            with patch.dict(
+                os.environ,
+                {
+                    "ROCQ_PROOF_CACHE_DIR": str(explicit),
+                    "SCRATCH_DIR": str(scratch),
+                    "TMPDIR": str(scratch),
+                },
+                clear=False,
+            ):
+                self.assertEqual(proof.cache_path(), explicit)
+                resolved = proof.cache_dir()
+                self.assertEqual(resolved, explicit)
+                self.assertEqual(resolved.lstat().st_mode & 0o777, 0o700)
+
+            # Reject symlink and group/world-accessible explicit cache directories.
+            sym_cache = base / "sym_cache"
+            sym_cache.symlink_to(explicit)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(sym_cache)}, clear=False):
+                with self.assertRaises(diagnostics.ProofError):
+                    proof.cache_dir()
+            open_cache = base / "open_cache"
+            open_cache.mkdir(mode=0o755)
+            os.chmod(open_cache, 0o755)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(open_cache)}, clear=False):
+                with self.assertRaises(diagnostics.ProofError):
+                    proof.cache_dir()
+
+            # Unset ROCQ_PROOF_CACHE_DIR: TMPDIR inside SCRATCH_DIR redirects to sibling volatile dir.
+            uid_dir = f"rocq-proof-{os.getuid()}"
+            sub_scratch = scratch / "sub"
+            sub_scratch.mkdir()
+            for tmp_val in (str(scratch), str(sub_scratch)):
+                with patch.dict(
+                    os.environ,
+                    {"ROCQ_PROOF_CACHE_DIR": "", "SCRATCH_DIR": str(scratch), "TMPDIR": tmp_val},
+                    clear=False,
+                ):
+                    self.assertEqual(proof.cache_path(), volatile / uid_dir)
+
+            # Unset SCRATCH_DIR with TMPDIR inside .scratch also redirects to sibling volatile dir.
+            env_no_scratch = {k: v for k, v in os.environ.items() if k not in ("SCRATCH_DIR", "ROCQ_PROOF_CACHE_DIR")}
+            env_no_scratch["TMPDIR"] = str(scratch)
+            with patch.dict(os.environ, env_no_scratch, clear=True):
+                self.assertEqual(proof.cache_path(), volatile / uid_dir)
+
+            # Disjoint TMPDIR and SCRATCH_DIR (ProofCLI test isolation pattern, even under .scratch) keeps TMPDIR.
+            nested_volatile = scratch / "run" / "volatile"
+            nested_scratch = scratch / "run" / "job"
+            nested_volatile.mkdir(parents=True)
+            nested_scratch.mkdir(parents=True)
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_CACHE_DIR": "", "SCRATCH_DIR": str(nested_scratch), "TMPDIR": str(nested_volatile)},
+                clear=False,
+            ):
+                self.assertEqual(proof.cache_path(), nested_volatile / uid_dir)
+
+            # Generic SCRATCH_DIR without .scratch/../volatile falls back outside SCRATCH_DIR.
+            plain_scratch = base / "plain_scratch"
+            plain_scratch.mkdir()
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_CACHE_DIR": "", "SCRATCH_DIR": str(plain_scratch), "TMPDIR": str(plain_scratch)},
+                clear=False,
+            ):
+                fallback = proof.cache_path()
+                self.assertFalse(fallback.resolve().is_relative_to(plain_scratch))
+                self.assertEqual(fallback.name, uid_dir)
+
 
 class CoqProjectExternalLibCLITest(ProofCLI):
     def test_coqproject_noinit_indices_matter_and_external_lib_workflow(self):
@@ -2546,6 +2732,94 @@ class CoqProjectExternalLibCLITest(ProofCLI):
             self.assertEqual(self.invoke("clean").strip(), "cache already empty")
         finally:
             os.close(session_fd)
+
+    def test_outline_root_override_and_clean_status_stale_sessions(self):
+        cubical = self.root / "cubical"
+        sub = cubical / "sub"
+        other = self.root / "other"
+        sub.mkdir(parents=True)
+        other.mkdir()
+        (cubical / "_CoqProject").write_text("-Q . Cubical\n")
+        (cubical / "Base.v").write_text("Definition base_val := 1.\n")
+        (sub / "Extra.v").write_text("From Cubical Require Import Base.\nTheorem extra_ok : base_val = 1. reflexivity. Qed.\n")
+        (other / "Outside.v").write_text("Theorem outside : True. exact I. Qed.\n")
+
+        # outline --root accepts root-relative, CWD-relative, and omitted positional target.
+        all_out = self.invoke("outline", "--root", "cubical")
+        self.assertIn("Base.v:1  Cubical.Base.base_val", all_out)
+        self.assertIn("sub/Extra.v:2  Cubical.sub.Extra.extra_ok", all_out)
+
+        for target in ("sub/Extra.v", "cubical/sub/Extra.v", "sub", "cubical/sub"):
+            with self.subTest(outline_target=target):
+                out = self.invoke("outline", "--root", "cubical", target, "--kind", "Theorem")
+                self.assertIn("sub/Extra.v:2  Cubical.sub.Extra.extra_ok", out)
+                self.assertNotIn("Cubical.Base.base_val", out)
+
+        for bad in (
+            ("outline",),
+            ("outline", "--root", "cubical", "other/Outside.v"),
+            ("outline", "--root", "cubical", "other"),
+            ("outline", "--root", "cubical", "Missing.v"),
+        ):
+            with self.subTest(outline_rejected=bad):
+                self.invoke(*bad, ok=False)
+
+        # clean --status is strictly read-only even before cache dir exists.
+        custom_cache = self.root / "explicit_cache"
+        self.env["ROCQ_PROOF_CACHE_DIR"] = str(custom_cache)
+        try:
+            empty_status = self.invoke("clean", "--status")
+            self.assertFalse(custom_cache.exists())
+            self.assertIn(f"cache: {custom_cache} (not created)", empty_status)
+            self.assertIn("size: 0.0 MB (0 bytes)", empty_status)
+            self.assertIn("objects: 0 .vo (0.0 MB)", empty_status)
+            self.assertIn("sessions: 0 active (0.0 MB), 0 stale (0.0 MB)", empty_status)
+            self.assertEqual(self.invoke("clean", "--stale-sessions").strip(), "no stale sessions")
+            self.assertFalse(custom_cache.exists())
+
+            # Mutual exclusion checks on clean --status.
+            self.assertIn("--status", self.invoke("clean", "--status", "--stale-sessions", ok=False))
+            self.assertIn("--status", self.invoke("clean", "--status", "--max-age-days", "1", ok=False))
+
+            # Populate .vo cache via verify, plus 1 active locked session and 1 stale orphan session.
+            self.invoke("verify", "--root", "cubical")
+            self.assertTrue(custom_cache.is_dir())
+            vo_before = sorted(p.name for p in custom_cache.glob("*.vo"))
+            self.assertEqual(len(vo_before), 2)
+
+            live_dir = custom_cache / ".session-live"
+            live_dir.mkdir()
+            (live_dir / "Live.v").write_bytes(b"a" * 2048)
+            stale_dir = custom_cache / ".session-stale"
+            stale_dir.mkdir()
+            (stale_dir / "Stale.v").write_bytes(b"b" * 4096)
+
+            live_fd = os.open(live_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(live_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status = self.invoke("clean", "--status")
+                self.assertIn(f"cache: {custom_cache}\n", status)
+                self.assertIn("objects: 2 .vo (", status)
+                self.assertIn("sessions: 1 active (", status)
+                self.assertIn("1 stale (", status)
+                self.assertTrue(stale_dir.is_dir())
+
+                # clean --stale-sessions deletes only stale sessions; preserves .vo cache and live session.
+                stale_out = self.invoke("clean", "--stale-sessions")
+                self.assertRegex(stale_out, r"removed 1 stale session \(\d+\.\d+ MB\)")
+                self.assertFalse(stale_dir.exists())
+                self.assertTrue(live_dir.is_dir())
+                self.assertEqual(sorted(p.name for p in custom_cache.glob("*.vo")), vo_before)
+                self.assertEqual(self.invoke("clean", "--stale-sessions").strip(), "no stale sessions")
+
+                after_status = self.invoke("clean", "--status")
+                self.assertIn("objects: 2 .vo (", after_status)
+                self.assertIn("sessions: 1 active (", after_status)
+                self.assertIn("0 stale (0.0 MB)", after_status)
+            finally:
+                os.close(live_fd)
+        finally:
+            self.env.pop("ROCQ_PROOF_CACHE_DIR", None)
 
 
 class CachePruneUnitTest(unittest.TestCase):

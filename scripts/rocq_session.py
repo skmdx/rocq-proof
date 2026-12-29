@@ -134,6 +134,7 @@ class Session:
         external_maps = [(flag, folder, logical) for flag, folder, logical in request["external_maps"]]
         coq_args = list(request["coq_args"])
         args = argparse.Namespace(
+            root=self.root,
             maps=maps,
             external_maps=external_maps,
             coq_args=coq_args,
