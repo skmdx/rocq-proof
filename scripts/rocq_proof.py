@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,11 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from rocq_assumptions import (
     AssumptionQueries, ModuleDeclarationQueries, parse_kernel_context, require_safe_context,
@@ -88,6 +94,7 @@ VERIFIED_SUFFIX = ".verified-v3"
 COMPILED_SUFFIX = ".compiled"
 KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
 CACHE_ENTRY_RE = re.compile(r"^([0-9a-f]{64})\..+$")
+SESSION_DIR_PREFIX = ".session-"
 CACHE_PRUNE_INTERVAL = 3600
 CACHE_MAX_AGE = 7 * 86400
 CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -273,6 +280,61 @@ def cache_dir() -> Path:
     return cache
 
 
+def _dir_usage(root: Path) -> tuple[int, int]:
+    """Count regular files and bytes inside root without following symlinks."""
+    files = 0
+    nbytes = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                files += 1
+                nbytes += st.st_size
+    return files, nbytes
+
+
+def _prune_session_dir(
+    path: Path,
+    *,
+    now: float,
+    max_age_seconds: float | None,
+    force: bool,
+) -> tuple[int, int]:
+    """Remove an unlocked (dead) `.session-*` directory if eligible; skip live locked ones."""
+    if fcntl is None:
+        return 0, 0
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return 0, 0
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # BlockingIOError means a live daemon holds the lock.
+            return 0, 0
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return 0, 0
+        if st.st_nlink == 0:
+            return 0, 0
+        if force and max_age_seconds is not None and max_age_seconds > 0:
+            if now - st.st_mtime <= max_age_seconds:
+                return 0, 0
+        dir_files, dir_bytes = _dir_usage(path)
+        shutil.rmtree(path, ignore_errors=True)
+    finally:
+        os.close(fd)
+    if path.exists():
+        return 0, 0
+    return dir_files or 1, dir_bytes
+
+
 def prune_cache(
     cache: Path,
     *,
@@ -281,7 +343,7 @@ def prune_cache(
     target_bytes: int | None = CACHE_TARGET_BYTES,
     force: bool = False,
 ) -> tuple[int, int]:
-    """Evict expired and oldest hash-stem cache groups without touching non-cache entries."""
+    """Evict expired/oldest hash-stem cache groups and dead `.session-*` dirs."""
     now = time.time()
     if not force:
         stamp = cache / PRUNE_STAMP_NAME
@@ -295,10 +357,27 @@ def prune_cache(
         except OSError:
             pass
 
+    removed_files = 0
+    removed_bytes = 0
     groups: dict[str, list[tuple[Path, int, float]]] = {}
     try:
         with os.scandir(cache) as it:
             for entry in it:
+                if entry.name.startswith(SESSION_DIR_PREFIX):
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        dir_files, dir_bytes = _prune_session_dir(
+                            Path(entry.path),
+                            now=now,
+                            max_age_seconds=max_age_seconds,
+                            force=force,
+                        )
+                        removed_files += dir_files
+                        removed_bytes += dir_bytes
+                    continue
                 match = CACHE_ENTRY_RE.match(entry.name)
                 if not match:
                     continue
@@ -310,10 +389,7 @@ def prune_cache(
                     continue
                 groups.setdefault(match[1], []).append((Path(entry.path), st.st_size, st.st_mtime))
     except OSError:
-        return 0, 0
-
-    removed_files = 0
-    removed_bytes = 0
+        return removed_files, removed_bytes
 
     def evict(members: list[tuple[Path, int, float]]) -> None:
         nonlocal removed_files, removed_bytes
@@ -627,10 +703,13 @@ class Project:
 
         if failures:
             limit = 10
-            for src in sorted(failures)[:limit]:
-                print(failures[src], file=sys.stderr)
-            for src in sorted(blocked)[:limit]:
-                print(f"BLOCKED {src} by {blocked[src]}", file=sys.stderr)
+            try:
+                for src in sorted(failures)[:limit]:
+                    print(failures[src], file=sys.stderr)
+                for src in sorted(blocked)[:limit]:
+                    print(f"BLOCKED {src} by {blocked[src]}", file=sys.stderr)
+            except BrokenPipeError:
+                pass
             raise ProofError(f"{len(failures)} failed, {len(blocked)} blocked, "
                              f"{self.built} built, {self.reused} cached")
         return timings
@@ -1413,7 +1492,12 @@ def run_file(job: Project, staged: list[Path]) -> None:
         raise
     except (OSError, ProofError, UnicodeError) as error:
         output.error = str(error)
-    output.emit()
+    try:
+        output.emit()
+    except BrokenPipeError:
+        if output.error is not None:
+            raise SystemExit(1) from None
+        raise
     if output.error is not None:
         raise SystemExit(1)
 
@@ -1484,16 +1568,54 @@ def main() -> None:
         run_file(job, staged)
 
 
-if __name__ == "__main__":
+def _silence_broken_streams() -> None:
+    """Redirect stdout and stderr fds to devnull so Python shutdown flush exits cleanly."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
     try:
-        try:
-            main()
-        finally:
-            sys.stdout.flush()
-    except BrokenPipeError:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        for stream in (sys.stdout, sys.stderr):
+            if stream is None:
+                continue
+            try:
+                os.dup2(devnull, stream.fileno())
+            except (OSError, ValueError):
+                pass
+    finally:
         os.close(devnull)
-        sys.exit(0)
-    except (OSError, ProofError, UnicodeError) as e:
-        sys.exit(f"rocq-proof: {e}")
+
+
+def _run_cli() -> int:
+    code = 0
+    try:
+        main()
+    except SystemExit as exc:
+        if exc.code is None:
+            code = 0
+        elif isinstance(exc.code, int):
+            code = int(exc.code)
+        else:
+            code = 1
+            try:
+                print(exc.code, file=sys.stderr)
+            except BrokenPipeError:
+                _silence_broken_streams()
+    except BrokenPipeError:
+        _silence_broken_streams()
+        return 0
+    except (OSError, ProofError, UnicodeError) as exc:
+        code = 1
+        try:
+            print(f"rocq-proof: {exc}", file=sys.stderr)
+        except BrokenPipeError:
+            _silence_broken_streams()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except BrokenPipeError:
+            _silence_broken_streams()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(_run_cli())

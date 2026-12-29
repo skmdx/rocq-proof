@@ -378,29 +378,37 @@ def search(job: "Project", staged: list[Path]) -> None:
             pending = [e for e in entries if e.semantic or not e.names or args.module]
     semantic_search(job, pending)
 
-    failed = False
-    for index, entry in enumerate(entries):
+    resolved: list[tuple[SearchQuery, str | None, list[dict]]] = []
+    for entry in entries:
         source_results = entry.names + entry.signatures
         error = entry.error
         if error is not None and not args.file and source_results and SOFT_SEARCH_ERROR.search(error):
             error = None
         if error is not None and not batched:
             raise ProofError(error)
-        if batched:
-            if index:
-                print()
-            print(f"== {entry.label} ==")
-        if error is not None:
-            print(error if error.startswith("Error:") else f"Error: {error}")
-            failed = True
-            continue
         if entry.hits is None:
             results = source_results
         elif args.file:
             results = entry.hits
         else:
             results = entry.names + entry.hits + entry.signatures
-        print_results(results, args.limit, args.file)
+        resolved.append((entry, error, results))
+
+    failed = any(error is not None for _, error, _ in resolved)
+    try:
+        for index, (entry, error, results) in enumerate(resolved):
+            if batched:
+                if index:
+                    print()
+                print(f"== {entry.label} ==")
+            if error is not None:
+                print(error if error.startswith("Error:") else f"Error: {error}")
+                continue
+            print_results(results, args.limit, args.file)
+    except BrokenPipeError:
+        if failed:
+            raise SystemExit(1) from None
+        raise
     if failed:
         raise SystemExit(1)
 
@@ -555,11 +563,17 @@ def about(job: "Project", staged: list[Path]) -> None:
 
     if remaining:
         context = args.file or prelude(job, inspect=True)
-        for name, info in describe(job, context, remaining, standard=not args.file, universes=args.universes):
-            if info:
-                print(info)
-            elif name not in local_notation:
-                print(f"{name}: not found")
-                failed = True
+        answers = describe(job, context, remaining, standard=not args.file, universes=args.universes)
+        failed = any(not info and name not in local_notation for name, info in answers)
+        try:
+            for name, info in answers:
+                if info:
+                    print(info)
+                elif name not in local_notation:
+                    print(f"{name}: not found")
+        except BrokenPipeError:
+            if failed:
+                raise SystemExit(1) from None
+            raise
     if failed:
         raise SystemExit(1)

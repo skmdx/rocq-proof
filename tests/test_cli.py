@@ -1,5 +1,6 @@
 """End-to-end tests. Require a working Rocq installation."""
 
+import fcntl
 import importlib
 import json
 import os
@@ -1647,6 +1648,77 @@ class RocqProofTest(ProofCLI):
             with self.assertRaises(BrokenPipeError):
                 proof.run_file(job, [Path("Example.v")])
 
+    def test_broken_pipe_preserves_failure_exit_code(self):
+        def run_closed_pipe(cli_args: list[str]) -> int:
+            with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                env = dict(self.env, SCRATCH_DIR=scratch)
+                r_fd, w_fd = os.pipe()
+                os.close(r_fd)
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, TOOL, *cli_args],
+                        cwd=self.root, env=env, stdout=w_fd, stderr=w_fd,
+                    )
+                finally:
+                    os.close(w_fd)
+                self.assertEqual(list(Path(scratch).iterdir()), [])
+                return proc.returncode
+
+        # Failing batch check with --slow and >4KB error/goal output truncated after 1 line
+        # on merged stderr+stdout (2>&1 | head -1) must exit 1 (not 120, not 0).
+        long_ty = " + ".join(str(k) for k in range(100))
+        hyps = " ".join(f"(h{i} : {long_ty} = {long_ty})" for i in range(15))
+        conj = " /\\ ".join([f"({long_ty} = {long_ty} + 1)"] * 10)
+        self.file.write_text(
+            f"Lemma bad : forall {hyps}, {conj}.\nProof.\n  intros. repeat split.\n  exact O.\nQed.\n"
+        )
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            env = dict(self.env, SCRATCH_DIR=scratch)
+            proc = subprocess.Popen(
+                [sys.executable, TOOL, "check", "--slow", "Example.v"],
+                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            assert proc.stdout is not None
+            try:
+                if hasattr(fcntl, "F_SETPIPE_SZ"):
+                    fcntl.fcntl(proc.stdout.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+            except OSError:
+                pass
+            first_line = proc.stdout.readline().decode()
+            proc.stdout.close()
+            rc = proc.wait()
+            self.assertIn("Example.v", first_line)
+            self.assertEqual(rc, 1)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # ProofError (missing file) with stderr already broken exits 1 (not 120).
+        self.assertEqual(run_closed_pipe(["check", "Missing.v"]), 1)
+
+        # verify hitting Project.build_graph() failure with broken stderr exits 1 (not 120).
+        self.file.write_text("Lemma bad : False. exact O. Qed.\n")
+        self.assertEqual(run_closed_pipe(["verify"]), 1)
+
+        # Failing about (not found) and batched search (query error) with broken pipe exit 1.
+        self.file.write_text("Lemma ok : True. exact I. Qed.\n")
+        self.assertEqual(run_closed_pipe(["about", "DefinitelyMissingSymbol99999"]), 1)
+        self.assertEqual(run_closed_pipe(["search", "-q", "True", "-q", "((("]), 1)
+
+        # run_file converts BrokenPipeError during output.emit() to SystemExit(1) when output.error is set.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            (tree / "Example.v").write_text("Lemma ok : True. exact I. Qed.\n")
+            args = types.SimpleNamespace(
+                mode="check", root=tree, maps=[], file=Path("Example.v"),
+                closed=[], closed_all=False, allow_axiom=[], allow_kernel_axiom=[],
+                slow=None, rebuild=False, timeout=30.0, jobs=1,
+            )
+            job = proof.Project(tree, tree / "cache", args)
+            job.prepare = lambda _target: (_ for _ in ()).throw(proof.ProofError("boom"))
+            with patch.object(proof.Report, "emit", side_effect=BrokenPipeError(32, "Broken pipe")):
+                with self.assertRaises(SystemExit) as ctx:
+                    proof.run_file(job, [Path("Example.v")])
+            self.assertEqual(ctx.exception.code, 1)
+
 
 def _build_noinit_extlib(ext: Path, logical: str = "ExtLib",
                          extra_mod: str = "") -> None:
@@ -2295,7 +2367,7 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         self.assertEqual(self.invoke("clean").strip(), "cache already empty")
         self.assertIn("--max-age-days", self.invoke("clean", "--max-age-days", "-1", ok=False))
 
-        # Populate cache via verify, plus create a simulated live LSP session and non-cache file.
+        # Populate cache via verify, plus create a flock-locked live session, dead sessions, and non-cache file.
         self.file.write_text("Theorem ok : True. exact I. Qed.\n")
         self.invoke("verify")
         cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
@@ -2304,33 +2376,50 @@ class CoqProjectExternalLibCLITest(ProofCLI):
         session_dir.mkdir()
         session_file = session_dir / "Example.v"
         session_file.write_text("Goal True.\n")
+        dead_fresh = cache / ".session-dead-fresh"
+        dead_fresh.mkdir()
+        (dead_fresh / "Example.v").write_text("Goal True.\n")
         keep_file = cache / "custom.note"
         keep_file.write_text("keep")
 
-        # --max-age-days skips fresh entries and removes only expired stem groups.
-        self.assertEqual(self.invoke("clean", "--max-age-days", "7").strip(), "no matching cache files")
-        self.assertTrue(list(cache.glob("*.vo")))
-        old_time = time.time() - 10 * 86400
-        for entry in cache.glob("*.*"):
-            if proof.CACHE_ENTRY_RE.match(entry.name):
-                os.utime(entry, (old_time, old_time))
-        aged_out = self.invoke("clean", "--max-age-days", "7")
-        self.assertRegex(aged_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
-        self.assertEqual(list(cache.glob("*.vo")), [])
-        self.assertTrue(session_file.is_file())
-        self.assertTrue(keep_file.is_file())
+        session_fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        # Repopulate and run default full purge.
-        self.invoke("verify")
-        self.assertTrue(list(cache.glob("*.vo")))
-        purge_out = self.invoke("clean")
-        self.assertRegex(purge_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
-        self.assertEqual(list(cache.glob("*.vo")), [])
-        self.assertEqual(list(cache.glob("*.verified-v3")), [])
-        self.assertTrue(cache.is_dir())
-        self.assertTrue(session_file.is_file())
-        self.assertTrue(keep_file.is_file())
-        self.assertEqual(self.invoke("clean").strip(), "cache already empty")
+            # --max-age-days skips fresh cache files, fresh dead sessions, and live locked sessions.
+            self.assertEqual(self.invoke("clean", "--max-age-days", "7").strip(), "no matching cache files")
+            self.assertTrue(list(cache.glob("*.vo")))
+            self.assertTrue(dead_fresh.is_dir())
+            old_time = time.time() - 10 * 86400
+            for entry in cache.glob("*.*"):
+                if proof.CACHE_ENTRY_RE.match(entry.name):
+                    os.utime(entry, (old_time, old_time))
+            dead_old = cache / ".session-dead-old"
+            dead_old.mkdir()
+            (dead_old / "Old.v").write_text("Goal True.\n")
+            os.utime(dead_old, (old_time, old_time))
+            aged_out = self.invoke("clean", "--max-age-days", "7")
+            self.assertRegex(aged_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
+            self.assertEqual(list(cache.glob("*.vo")), [])
+            self.assertFalse(dead_old.exists())
+            self.assertTrue(dead_fresh.is_dir())
+            self.assertTrue(session_file.is_file())
+            self.assertTrue(keep_file.is_file())
+
+            # Repopulate and run default full purge: removes cache files and fresh dead sessions, preserves live lock.
+            self.invoke("verify")
+            self.assertTrue(list(cache.glob("*.vo")))
+            purge_out = self.invoke("clean")
+            self.assertRegex(purge_out, r"removed [1-9]\d* cache files? \(\d+\.\d+ MB\)")
+            self.assertEqual(list(cache.glob("*.vo")), [])
+            self.assertEqual(list(cache.glob("*.verified-v3")), [])
+            self.assertFalse(dead_fresh.exists())
+            self.assertTrue(cache.is_dir())
+            self.assertTrue(session_file.is_file())
+            self.assertTrue(keep_file.is_file())
+            self.assertEqual(self.invoke("clean").strip(), "cache already empty")
+        finally:
+            os.close(session_fd)
 
 
 class CachePruneUnitTest(unittest.TestCase):
@@ -2363,60 +2452,99 @@ class CachePruneUnitTest(unittest.TestCase):
             session = cache / ".session-abc"
             session.mkdir()
             (session / "x.v").write_text("Goal True.\n")
+            dead_auto = cache / ".session-dead-auto"
+            dead_auto.mkdir()
+            (dead_auto / "dead.v").write_bytes(b"d" * 17)
+            ext_dir = Path(ws) / "external-target"
+            ext_dir.mkdir()
+            (ext_dir / "keep.txt").write_text("outside")
+            session_link = cache / ".session-link"
+            session_link.symlink_to(ext_dir)
             non_cache = cache / "not-a-hash.vo"
             non_cache.write_bytes(b"keep")
 
-            # Opportunistic prune removes expired stem group (both .vo and marker), keeps mixed/mid/new/non-cache.
-            removed, nbytes = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000, target_bytes=5_000)
-            self.assertEqual((removed, nbytes), (2, 232))
-            self.assertFalse(vo_old.exists() or mk_old.exists())
-            self.assertTrue(vo_mix.exists() and mk_mix.exists())
-            self.assertTrue(vo_mid.exists() and mk_mid.exists())
-            self.assertTrue(vo_new.exists() and mk_new.exists())
-            self.assertTrue((cache / proof.PRUNE_STAMP_NAME).is_file())
+            session_fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-            # Second opportunistic run within 1 hour is throttled even if a new expired group appears.
-            s_old2 = "e" * 64
-            vo_old2, mk_old2 = self._write_group(cache, s_old2, 100, age_seconds=10 * 86400)
-            self.assertEqual(proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000), (0, 0))
-            self.assertTrue(vo_old2.exists())
+                # Opportunistic prune removes expired stem group AND fresh unlocked dead session,
+                # while keeping live locked session, symlinks, mixed/mid/new, and non-cache files.
+                removed, nbytes = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000, target_bytes=5_000)
+                self.assertEqual((removed, nbytes), (3, 249))
+                self.assertFalse(vo_old.exists() or mk_old.exists())
+                self.assertFalse(dead_auto.exists())
+                self.assertTrue(session.is_dir() and (session / "x.v").is_file())
+                self.assertTrue(session_link.is_symlink() and (ext_dir / "keep.txt").is_file())
+                self.assertTrue(vo_mix.exists() and mk_mix.exists())
+                self.assertTrue(vo_mid.exists() and mk_mid.exists())
+                self.assertTrue(vo_new.exists() and mk_new.exists())
+                self.assertTrue((cache / proof.PRUNE_STAMP_NAME).is_file())
 
-            # Backdating .prune-stamp > 1 hour allows opportunistic prune to run again.
-            stale = time.time() - 3700
-            os.utime(cache / proof.PRUNE_STAMP_NAME, (stale, stale))
-            removed2, _ = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000)
-            self.assertEqual(removed2, 2)
-            self.assertFalse(vo_old2.exists() or mk_old2.exists())
+                # Second opportunistic run within 1 hour is throttled even if a new expired group appears.
+                s_old2 = "e" * 64
+                vo_old2, mk_old2 = self._write_group(cache, s_old2, 100, age_seconds=10 * 86400)
+                self.assertEqual(proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000), (0, 0))
+                self.assertTrue(vo_old2.exists())
 
-            # Size cap hysteresis: total is 232 + 332 + 332 = 896 <= max_bytes=900 -> no eviction.
-            self.assertEqual(
-                proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=900, target_bytes=400, force=True),
-                (0, 0),
-            )
-            # Exceeding max_bytes=800 evicts oldest groups first (mid @100s, then mix @10s) until <= target_bytes=400.
-            removed3, _ = proof.prune_cache(
-                cache, max_age_seconds=7 * 86400, max_bytes=800, target_bytes=400, force=True,
-            )
-            self.assertEqual(removed3, 4)
-            self.assertFalse(vo_mid.exists() or mk_mid.exists())
-            self.assertFalse(vo_mix.exists() or mk_mix.exists())
-            self.assertTrue(vo_new.exists() and mk_new.exists())
-            self.assertTrue(session.is_dir() and (session / "x.v").is_file())
-            self.assertTrue(non_cache.is_file())
+                # Backdating .prune-stamp > 1 hour allows opportunistic prune to run again.
+                stale = time.time() - 3700
+                os.utime(cache / proof.PRUNE_STAMP_NAME, (stale, stale))
+                removed2, _ = proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=10_000)
+                self.assertEqual(removed2, 2)
+                self.assertFalse(vo_old2.exists() or mk_old2.exists())
 
-            # Concurrent unlink FileNotFoundError is tolerated cleanly.
-            orig_unlink = Path.unlink
+                # Forced age-bounded prune honors max_age_seconds for dead sessions too.
+                dead_fresh = cache / ".session-dead-fresh"
+                dead_fresh.mkdir()
+                (dead_fresh / "f.v").write_bytes(b"f" * 11)
+                dead_old = cache / ".session-dead-old"
+                dead_old.mkdir()
+                (dead_old / "o.v").write_bytes(b"o" * 13)
+                old_ts = time.time() - 10 * 86400
+                os.utime(dead_old, (old_ts, old_ts))
 
-            def flaky_unlink(self_path, *a, **kw):
-                if self_path.suffix == ".vo":
-                    raise FileNotFoundError(self_path)
-                return orig_unlink(self_path, *a, **kw)
+                # Size cap hysteresis: total is 232 + 332 + 332 = 896 <= max_bytes=900 -> no stem eviction,
+                # only expired dead_old is swept (dead_fresh is skipped by max_age_seconds=7d).
+                self.assertEqual(
+                    proof.prune_cache(cache, max_age_seconds=7 * 86400, max_bytes=900, target_bytes=400, force=True),
+                    (1, 13),
+                )
+                self.assertFalse(dead_old.exists())
+                self.assertTrue(dead_fresh.is_dir())
+                # Exceeding max_bytes=800 evicts oldest groups first (mid @100s, then mix @10s) until <= target_bytes=400.
+                removed3, _ = proof.prune_cache(
+                    cache, max_age_seconds=7 * 86400, max_bytes=800, target_bytes=400, force=True,
+                )
+                self.assertEqual(removed3, 4)
+                self.assertFalse(vo_mid.exists() or mk_mid.exists())
+                self.assertFalse(vo_mix.exists() or mk_mix.exists())
+                self.assertTrue(vo_new.exists() and mk_new.exists())
+                self.assertTrue(dead_fresh.is_dir())
+                self.assertTrue(session.is_dir() and (session / "x.v").is_file())
+                self.assertTrue(non_cache.is_file())
 
-            with patch.object(Path, "unlink", flaky_unlink):
-                removed4, _ = proof.prune_cache(cache, max_age_seconds=0, force=True)
-            self.assertEqual(removed4, 1)
-            self.assertFalse(mk_new.exists())
-            self.assertTrue(cache.is_dir())
+                # Empty dead session dir counts as 1 removed file on full clean, while concurrent unlink ENOENT is tolerated.
+                dead_empty = cache / ".session-dead-empty"
+                dead_empty.mkdir()
+                orig_unlink = Path.unlink
+
+                def flaky_unlink(self_path, *a, **kw):
+                    if self_path.suffix == ".vo":
+                        raise FileNotFoundError(self_path)
+                    return orig_unlink(self_path, *a, **kw)
+
+                with patch.object(Path, "unlink", flaky_unlink):
+                    removed4, nbytes4 = proof.prune_cache(cache, max_age_seconds=0, force=True)
+                self.assertEqual((removed4, nbytes4), (3, 43))
+                self.assertFalse(mk_new.exists())
+                self.assertFalse(dead_fresh.exists())
+                self.assertFalse(dead_empty.exists())
+                self.assertTrue(session.is_dir() and (session / "x.v").is_file())
+                self.assertTrue(session_link.is_symlink() and (ext_dir / "keep.txt").is_file())
+                self.assertTrue(non_cache.is_file())
+                self.assertTrue(cache.is_dir())
+            finally:
+                os.close(session_fd)
 
 
 class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
