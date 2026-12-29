@@ -16,6 +16,7 @@ from proof_cli import ProofCLI, TOOL
 with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
     diagnostics = importlib.import_module("rocq_diagnostics")
     proof = importlib.import_module("rocq_proof")
+    source = importlib.import_module("rocq_source")
     stdlib = importlib.import_module("rocq_stdlib")
 
 
@@ -923,6 +924,191 @@ class AboutUnitTest(unittest.TestCase):
             self.assertEqual(verbatim[1], ("small", short_output))
             self.assertEqual(verbatim[2], ("BigAbbr", abbr_output))
 
+    def test_brief_about_preserves_type_body_under_huge_universes(self):
+        univs = " ".join(["u", *(f"u{i}" for i in range(200))])
+        constraint_lines = "\n".join(f"  u{i} <= u{i + 1}" for i in range(120))
+        huge_univ_about = (
+            f"HugeRec@{{{univs}}} :\n"
+            f"forall (A : Type@{{u0}}) (x : A), Ret@{{{univs}}} A x = x\n"
+            f"(* {univs} |= {constraint_lines} *)\n\n"
+            "HugeRec is universe polymorphic\n"
+            "Arguments HugeRec A%_type_scope x\n"
+            "HugeRec is transparent\n"
+            "Expands to: Constant Demo.HugeRec\n"
+            "Declared in library Demo, line 10, characters 11-18\n"
+        )
+        distilled = stdlib.brief_about(huge_univ_about)
+        lines = distilled.splitlines()
+        self.assertLess(len(lines[0]), 620)
+        self.assertIn("HugeRec@{u u0 u1 … (197 more) … u199} :", lines[0])
+        self.assertIn("forall (A : Type@{u0}) (x : A), Ret@{u u0 u1 … (197 more) … u199} A x = x", lines[0])
+        self.assertTrue(lines[1].startswith("(* u u0 u1 … (197 more) … u199 |= "), lines[1])
+        self.assertIn("more constraint lines", lines[1])
+        self.assertLess(len(lines[1]), 300)
+        self.assertIn("Arguments HugeRec A%_type_scope x", lines)
+        self.assertIn("Declared in library Demo, line 10, characters 11-18", lines)
+        self.assertNotIn("is universe polymorphic", distilled)
+        self.assertNotIn("is transparent", distilled)
+
+        # Wide (>80 chars) list with <=8 levels also compresses; short lists stay intact.
+        wide_levels = " ".join(f"Very.Long.Module.Path.u{i}" for i in range(5))
+        wide_about = (
+            f"Wide@{{{wide_levels}}} : Type@{{u0}} -> nat\n"
+            f"(* {wide_levels} |= *)\n\n"
+            "Declared in library Demo, line 1, characters 0-4\n"
+        )
+        wide_lines = stdlib.brief_about(wide_about).splitlines()
+        self.assertIn(
+            "Wide@{Very.Long.Module.Path.u0 Very.Long.Module.Path.u1 Very.Long.Module.Path.u2 "
+            "… (1 more) … Very.Long.Module.Path.u4} : Type@{u0} -> nat",
+            wide_lines[0],
+        )
+
+        short_about = (
+            "Short@{u0 u1 u2 u3} :\n"
+            "Type@{u0} -> Type@{u1} -> Type@{max(u0,u1)}\n"
+            "(* u0 u1 u2 u3 |= u0 <= u1 *)\n\n"
+            "Declared in library Demo, line 2, characters 0-5\n"
+        )
+        short_lines = stdlib.brief_about(short_about).splitlines()
+        self.assertEqual(short_lines[0], "Short@{u0 u1 u2 u3} : Type@{u0} -> Type@{u1} -> Type@{max(u0,u1)}")
+        self.assertEqual(short_lines[1], "(* u0 u1 u2 u3 |= u0 <= u1 *)")
+
+    def test_eof_import_header_allow_top_local_defs(self):
+        local_defs_src = (
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Local Open Scope nat_scope.\n"
+            "Local Definition d := 1.\n"
+            "#[local] Lemma l : d = 1. Proof. reflexivity. Qed.\n"
+            "#[universes(polymorphic), local] Definition p := Type.\n"
+            "Local Theorem t : True. Proof. exact I. Qed.\n"
+            "Local Fact fa : True. Proof. exact I. Qed.\n"
+            "Local Remark rk : True. Proof. exact I. Qed.\n"
+            "Local Corollary co : True. Proof. exact I. Qed.\n"
+            "Local Proposition pr : True. Proof. exact I. Qed.\n"
+            "Local Property py : True. Proof. exact I. Qed.\n"
+            "Local Example ex : True. Proof. exact I. Qed.\n"
+            "Local Fixpoint fx (n : nat) := n.\n"
+            "Local CoFixpoint cfx : nat := 0.\n"
+            "Local Inductive ind := C.\n"
+            "Local CoInductive coind := CC.\n"
+            "Local Variant var := V.\n"
+            "Local Record rec := { r_x : nat }.\n"
+            "Local Structure st := { s_x : nat }.\n"
+            "Local Class cl := { c_x : nat }.\n"
+            "Local Axiom ax : True.\n"
+            "Local Parameter pm : nat.\n"
+            "Local Conjecture cj : True.\n"
+            "Definition pub := d.\n"
+        )
+        # Default remains conservative (rejects top-level Local definitions).
+        self.assertIsNone(source.eof_import_header(local_defs_src))
+        self.assertEqual(
+            source.eof_import_header(local_defs_src, allow_top_local_defs=True),
+            ["From Stdlib Require Import Arith.PeanoNat.", "Local Open Scope nat_scope."],
+        )
+
+        # Unsafe top-level local commands, section/module imports, late headers, and unclosed scopes stay rejected.
+        still_rejected = [
+            ("local_notation", 'Local Notation "x ++ y" := (x + y).\n'),
+            ("local_infix", 'Local Infix "++" := Nat.add.\n'),
+            ("local_ltac", "Local Ltac mytac := idtac.\n"),
+            ("local_instance", "Local Instance inst : True := I.\n"),
+            ("local_existing_instance", "Local Existing Instance inst.\n"),
+            ("local_coercion", "Local Coercion id : nat >-> nat.\n"),
+            ("local_hint", "Local Hint Resolve eq_refl : core.\n"),
+            ("local_arguments", "Local Arguments id {A} x.\n"),
+            ("local_module", "Local Module M. Definition x := 1. End M.\n"),
+            ("local_where_notation", 'Local Fixpoint f (n : nat) := n where "x @@ y" := (f x).\n'),
+            ("attr_local_scope", "#[local] Open Scope nat_scope.\n"),
+            ("late_local_set", "Local Definition d := 1.\nLocal Set Implicit Arguments.\n"),
+            ("late_local_unset", "Local Definition d := 1.\nLocal Unset Implicit Arguments.\n"),
+            ("late_local_scope", "Local Definition d := 1.\nLocal Open Scope nat_scope.\n"),
+            ("late_local_import", "Local Definition d := 1.\nLocal Import Nat.\n"),
+            ("late_local_export", "Local Definition d := 1.\nLocal Export Nat.\n"),
+            ("top_module_import", "Module Import M. Definition x := 1. End M.\n"),
+            ("top_let", "Let x := 1.\n"),
+            ("top_variable", "Variable A : Type.\n"),
+            ("top_variables", "Variables A B : Type.\n"),
+            ("top_hypothesis", "Hypothesis H : True.\n"),
+            ("top_hypotheses", "Hypotheses H1 H2 : True.\n"),
+            ("top_context", "Context (A : Type).\n"),
+            ("unclosed_section", "Local Definition d := 1.\nSection S.\nDefinition x := d.\n"),
+            ("unclosed_proof", "Local Lemma l : True.\nProof.\n"),
+        ]
+        for label, src in still_rejected:
+            with self.subTest(case=label):
+                self.assertIsNone(source.eof_import_header(src, allow_top_local_defs=True))
+
+    def test_about_suggestions_qualified_prefix_and_local_ranking(self):
+        maps = [("-Q", ".", "Presheaf")]
+
+        def cand(name: str, file: str, *, local: bool = False) -> dict:
+            mod, _, leaf = name.rpartition(".")
+            return {
+                "kind": "Definition",
+                "file": file,
+                "line": 1,
+                "module": mod,
+                "name": name,
+                "statement": f"Definition {leaf}",
+                "local": local,
+            }
+
+        cands = [
+            cand("Presheaf.EffRelativeCode.RelativeCode.encode", "EffRelativeCode.v", local=True),
+            cand("Presheaf.EffRelativeCode.RelativeCode.encode_spec", "EffRelativeCode.v"),
+            cand("Presheaf.EffRelativeCode.RelativeCode.encode_helper", "EffRelativeCode.v", local=True),
+            cand("Presheaf.EffRelativeCode.RelativeCode.decode", "EffRelativeCode.v"),
+            cand("Presheaf.Other.Other.encode", "Other.v"),
+            cand("Presheaf.Other.Other.encode_alt", "Other.v"),
+            cand("Presheaf.Consumer.LocalMod.shared", "Consumer.v", local=True),
+            cand("Presheaf.Consumer.PubMod.shared", "Consumer.v"),
+            cand("Presheaf.Other.Other.shared", "Other.v"),
+            cand("Presheaf.Consumer.LocalMod.only_local", "Consumer.v", local=True),
+        ]
+
+        # Qualified query: exact suffix match ranks first even when local, ahead of same-module & other-file public.
+        hints_exact = stdlib._about_suggestions("RelativeCode.encode", cands, Path("Consumer.v"), maps)
+        self.assertEqual(hints_exact[0], "EffRelativeCode.RelativeCode.encode (local)")
+        self.assertEqual(hints_exact[1], "EffRelativeCode.RelativeCode.encode_spec")
+        self.assertEqual(hints_exact[2], "EffRelativeCode.RelativeCode.encode_helper (local)")
+        self.assertLess(hints_exact.index("EffRelativeCode.RelativeCode.decode"), hints_exact.index("Other.Other.encode"))
+        self.assertEqual(len(hints_exact), 5)
+
+        # Public exact suffix match still ranks ahead of local exact suffix match.
+        both_cands = [
+            cand("Presheaf.A.RelativeCode.encode", "A.v", local=True),
+            cand("Presheaf.B.RelativeCode.encode", "B.v", local=False),
+        ]
+        self.assertEqual(
+            stdlib._about_suggestions("RelativeCode.encode", both_cands, Path("Consumer.v"), maps),
+            ["B.RelativeCode.encode", "A.RelativeCode.encode (local)"],
+        )
+
+        # Qualified query from the same file still widens to module-prefixed display instead of repeating query.
+        hints_same = stdlib._about_suggestions("RelativeCode.encode", cands, Path("EffRelativeCode.v"), maps)
+        self.assertEqual(hints_same[0], "EffRelativeCode.RelativeCode.encode (local)")
+
+        # Qualified typo ranks same-module candidates (public before local on equal similarity) before other-file matches.
+        hints_mod = stdlib._about_suggestions("RelativeCode.encod", cands, Path("Consumer.v"), maps)
+        self.assertEqual(hints_mod[:3], [
+            "EffRelativeCode.RelativeCode.encode_spec",
+            "EffRelativeCode.RelativeCode.encode (local)",
+            "EffRelativeCode.RelativeCode.encode_helper (local)",
+        ])
+        self.assertIn("Other.Other.encode", hints_mod[3:])
+        self.assertLessEqual(len(hints_mod), 5)
+
+        # Unqualified query: same-file public -> other-file public -> exact local (local), and fuzzy is public-only.
+        hints_unqual = stdlib._about_suggestions("shared", cands, Path("Consumer.v"), maps)
+        self.assertEqual(hints_unqual, ["PubMod.shared", "Other.Other.shared", "LocalMod.shared (local)"])
+        self.assertEqual(
+            stdlib._about_suggestions("only_local", cands, Path("Consumer.v"), maps),
+            ["LocalMod.only_local (local)"],
+        )
+        self.assertEqual(stdlib._about_suggestions("only_locl", cands, Path("Consumer.v"), maps), [])
+
 
 class AboutTest(ProofCLI):
     def test_project_source_then_cached_and_prefix(self):
@@ -1430,7 +1616,34 @@ class AboutTest(ProofCLI):
             self.assertTrue(all(t != Path("SetNerve.v") for t in seen_search))
             self.assertIn("SetNerve.v  SetNerve.Name : nat", buf.getvalue())
 
-        # Fallback path: compiled file with top-level Local Definition replays directly and stays visible.
+        # Fallback path: compiled file with top-level Local Definition replays directly for unqualified Local
+        # lookup, while public and qualified Local lookups reuse the compiled .vo fast-path without replaying.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="about", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("WithLocal.v"), at="end",
+                targets=["visible_top", "WithLocal.hidden_top"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_fast_local: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_fast_local(target, script, marker, timeout=proof._UNSET):
+                seen_fast_local.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_fast_local
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.about(job, staged)
+            self.assertEqual(len(seen_fast_local), 1)
+            self.assertNotEqual(seen_fast_local[0], Path("WithLocal.v"))
+            self.assertIn("Expands to: Constant Presheaf.WithLocal.visible_top", buf.getvalue())
+            self.assertIn("Expands to: Constant Presheaf.WithLocal.hidden_top", buf.getvalue())
+
         with tempfile.TemporaryDirectory(dir=self.root) as ws:
             tree = Path(ws)
             staged = proof.stage(proj, tree, maps)
@@ -1455,6 +1668,83 @@ class AboutTest(ProofCLI):
             self.assertEqual(seen_local, [Path("WithLocal.v")])
             self.assertIn("Expands to: Constant Presheaf.WithLocal.hidden_top", buf.getvalue())
 
+        # Dynamic fallback on top-level Local file: unresolved target on relaxed .vo fast-path
+        # transparently replays WithLocal.v (resolving module-local or reporting missing accurately).
+        shadow_file = proj / "ShadowLocal.v"
+        shadow_file.write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Import Nat.\n"
+            "Local Definition add_comm : nat := 123.\n"
+            "Module Inner.\n"
+            "  Local Definition inner_secret : nat := 7.\n"
+            "End Inner.\n"
+            "Definition pub_shadow : nat := add_comm.\n"
+        )
+        local_not_file = proj / "WithLocalNotation.v"
+        local_not_file.write_text(
+            'Local Notation "x +++ y" := (x + y) (at level 50).\n'
+            "Definition use_not := 1 +++ 2.\n"
+        )
+        self.invoke("check", str(shadow_file))
+        self.invoke("check", str(local_not_file))
+
+        # Shadowed unqualified top-level Local resolves to ShadowLocal.add_comm, NOT Stdlib Nat.add_comm.
+        shadow_out = self.invoke("about", "add_comm", "--in", f"{shadow_file}:end")
+        self.assertIn("Expands to: Constant Presheaf.ShadowLocal.add_comm", shadow_out)
+        self.assertNotIn("Stdlib.Arith.PeanoNat.Nat.add_comm", shadow_out)
+
+        # Unresolved Inner.inner_secret on relaxed .vo context falls back to source replay and resolves.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="about", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("ShadowLocal.v"), at="end",
+                targets=["Inner.inner_secret"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_dyn: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_dyn(target, script, marker, timeout=proof._UNSET):
+                seen_dyn.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_dyn
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.about(job, staged)
+            self.assertEqual(len(seen_dyn), 2)
+            self.assertNotEqual(seen_dyn[0], Path("ShadowLocal.v"))
+            self.assertEqual(seen_dyn[1], Path("ShadowLocal.v"))
+            self.assertIn("Expands to: Constant Presheaf.ShadowLocal.Inner.inner_secret", buf.getvalue())
+
+        # Local Notation still skips fast-path completely (single direct replay).
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="about", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("WithLocalNotation.v"), at="end",
+                targets=["use_not"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_not: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_not(target, script, marker, timeout=proof._UNSET):
+                seen_not.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_not
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.about(job, staged)
+            self.assertEqual(seen_not, [Path("WithLocalNotation.v")])
+            self.assertIn("Expands to: Constant Presheaf.WithLocalNotation.use_not", buf.getvalue())
+
         self.assertIn("WithLocal.v  hidden_top : nat", self.invoke("search", "hidden_top", "--in", f"{local_file}:end"))
         self.assertRegex(self.invoke("about", "sec_var", "--in", f"{open_sec}:end"), r"\bsec_var\s*:\s*nat\b")
         self.assertIn("OpenSec.v  sec_var : nat", self.invoke("search", "sec_var", "--in", f"{open_sec}:end"))
@@ -1477,6 +1767,13 @@ class AboutTest(ProofCLI):
             "  Definition Name : nat := 10.\n"
             "  Definition alpha_item : nat := 1.\n"
             "End SetNerve.\n"
+            "Module Type SecretSig.\n"
+            "  Parameter exposed : nat.\n"
+            "End SecretSig.\n"
+            "Module Sealed : SecretSig.\n"
+            "  Local Definition sealed_secret : nat := 77.\n"
+            "  Definition exposed : nat := sealed_secret.\n"
+            "End Sealed.\n"
             "Module M1. Definition dup : nat := 1. End M1.\n"
             "Module M2. Definition dup : nat := 2. End M2.\n"
             "Module M3. Definition dup : nat := 3. End M3.\n"
@@ -1484,7 +1781,23 @@ class AboutTest(ProofCLI):
             "Module M5. Definition dup : nat := 5. End M5.\n"
             "Module M6. Definition dup : nat := 6. End M6.\n"
         )
+        eff = proj / "EffRelativeCode.v"
+        eff.write_text(
+            "Module RelativeCode.\n"
+            "  Local Definition encode (n : nat) : nat := n.\n"
+            "  Definition encode_spec (n : nat) : encode n = n := eq_refl.\n"
+            "  Local Definition encode_helper (n : nat) : nat := n + 1.\n"
+            "End RelativeCode.\n"
+        )
+        other_code = proj / "OtherCode.v"
+        other_code.write_text(
+            "Module Other.\n"
+            "  Definition encode (n : nat) : nat := n + 2.\n"
+            "End Other.\n"
+        )
         self.invoke("check", str(nerve))
+        self.invoke("check", str(eff))
+        self.invoke("check", str(other_code))
 
         # Short name hidden behind closed Module suggests same-file match first, and suggested name works.
         miss_name = self.invoke("about", "Name", "--in", f"{nerve}:end", ok=False)
@@ -1510,9 +1823,28 @@ class AboutTest(ProofCLI):
         self.assertIn("dup: not found\n  did you mean: M1.dup, M2.dup, M3.dup, M4.dup, M5.dup\n", miss_dup)
         self.assertNotIn("M6.dup", miss_dup)
 
-        # Local definition inside closed Module is NOT suggested.
+        # Kernel-accessible Local definition inside closed Module is suggested with (local) on exact match,
+        # while fuzzy unqualified typos and sealed-module locals are NOT suggested.
         miss_secret = self.invoke("about", "secret", "--in", f"{nerve}:end", ok=False)
-        self.assertEqual(miss_secret, "secret: not found\n")
+        self.assertEqual(miss_secret, "secret: not found\n  did you mean: SetNerve.secret (local)\n")
+        miss_secret_typo = self.invoke("about", "secrt", "--in", f"{nerve}:end", ok=False)
+        self.assertEqual(miss_secret_typo, "secrt: not found\n")
+        miss_sealed = self.invoke("about", "sealed_secret", "--in", f"{nerve}:end", ok=False)
+        self.assertEqual(miss_sealed, "sealed_secret: not found\n")
+
+        # Qualified query matching a Local declaration ranks exact qualified local first,
+        # followed by same-module candidates ahead of other-file leaf-only matches.
+        miss_qual_local = self.invoke("about", "RelativeCode.encode", "--in", f"{nerve}:end", ok=False)
+        self.assertEqual(
+            miss_qual_local,
+            "RelativeCode.encode: not found\n"
+            "  did you mean: EffRelativeCode.RelativeCode.encode (local), "
+            "EffRelativeCode.RelativeCode.encode_spec, "
+            "EffRelativeCode.RelativeCode.encode_helper (local), "
+            "OtherCode.Other.encode\n",
+        )
+        resolved_local = self.invoke("about", "EffRelativeCode.RelativeCode.encode", "--in", f"{eff}:end")
+        self.assertIn("Expands to: Constant Presheaf.EffRelativeCode.RelativeCode.encode", resolved_local)
 
         # Missing symbol with no project matches prints only `<name>: not found` with no extra line.
         miss_none = self.invoke("about", "TotallyAbsentSymbolXYZ", "--in", f"{nerve}:end", ok=False)
@@ -1583,3 +1915,17 @@ class AboutTest(ProofCLI):
         self.assertIn(" … ", distilled.splitlines()[0])
         self.assertIn('Declared in File "X.v", line 1', distilled)
         self.assertNotIn("is opaque", distilled)
+
+        # Real CLI --brief --universes on a polymorphic declaration with many universes preserves `: <type>`.
+        univs = " ".join(f"u{i}" for i in range(12))
+        constraints = ", ".join(f"u{i} <= u{i + 1}" for i in range(11))
+        self.file.write_text(
+            "Set Universe Polymorphism.\n"
+            f"Definition many_u@{{{univs} | {constraints}}} (A : Type@{{u0}}) (x : A) : A := x.\n"
+        )
+        brief_univ = self.invoke("about", "--brief", "--universes", "many_u", "--in", "Example.v:end")
+        brief_lines = brief_univ.splitlines()
+        self.assertIn("many_u@{u0 u1 u2 … (8 more) … u11} : forall A : Type@{u0}, A -> A", brief_lines[0])
+        self.assertTrue(brief_lines[1].startswith("(* u0 u1 u2 … (8 more) … u11 |= "), brief_lines[1])
+        self.assertIn("more constraint lines", brief_lines[1])
+        self.assertNotIn("is universe polymorphic", brief_univ)
