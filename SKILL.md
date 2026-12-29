@@ -37,8 +37,8 @@ Linux で `rocq-lsp` があれば、通常の `check` とゴール表示はプ�
 
 ## 検証範囲を選ぶ
 
-- **定理・全宣言の仮定**を確認するには `rocq-proof check File.v --closed lemma1 lemma2`・`rocq-proof check File.v --closed-all`、または `rocq-proof verify --closed ...` / `--closed-all FILE.v|DIR` を使う。**手動の `Print Assumptions` および宣言名抽出のための手動 `rocq compile`/`Print Module` は禁止**（`.v` ソースへの直書き、一時 `Audit.v` / `rocq repl` 実行、`probe -e 'Print Assumptions ...'` のいずれも禁止し、`verify` と `probe -e` は検出時にエラー終了する）。
-- **変更の影響**は `rocq-proof verify --dependents Common.v` で変更元から利用先まで、対象を絞るなら `rocq-proof verify A.v B.v` で指定モジュールと必要な依存先をビルドする。全体監査は省略する。`--closed` を付けると対象のカーネルと仮定も検査する。
+- **定理・全宣言の仮定**を確認するには `rocq-proof check File.v --closed lemma1 lemma2`・`rocq-proof check File.v --closed-all`、または `rocq-proof verify File.v --closed-all`（対象を絞る場合は位置引数を先に置く）・`rocq-proof verify --closed ...` / `--closed-all [FILE.v|DIR ...]` を使う（位置引数なしで `--closed-all FILE.v` を渡すとプロジェクト全体検証になる）。**手動の `Print Assumptions` および宣言名抽出のための手動 `rocq compile`/`Print Module` は禁止**（`.v` ソースへの直書き、一時 `Audit.v` / `rocq repl` 実行、`probe -e 'Print Assumptions ...'` のいずれも禁止し、`verify` と `probe -e` は検出時にエラー終了する）。
+- **変更の影響**は `rocq-proof verify --dependents Common.v` で変更元から利用先まで、対象を絞るなら `rocq-proof verify A.v B.v` で指定モジュールと必要な依存先をビルドする。全体監査は省略する。`--closed` や引数なしの `--closed-all` を付けると対象のカーネルと仮定も検査する。
 - **最終検証**は指定のハーネス、またはプロジェクト全体に対して次を実行する。増分診断や部分ビルドだけで全体の成立を報告しない。
 
 ```sh

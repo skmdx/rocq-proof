@@ -33,7 +33,7 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 | `search` | 名前・型パターンによるプロジェクト＋Corelib/Stdlib 横断検索（`-q` で 1 起動バッチ検索、`--in File.v:LINE` で未コンパイル文脈検索） | `rocq-proof search add_succ`<br>`rocq-proof search '(_ && _ = _)' --in File.v:42`<br>`rocq-proof search -q add_succ -q '(_ && _ = _)' --limit 5` |
 | `check` | 1 ファイルの検査（自動 LSP・自動失敗診断・閉性/計測） | `rocq-proof check File.v`<br>`rocq-proof check File.v --closed thm`<br>`rocq-proof check File.v --closed-all`<br>`rocq-proof check File.v --slow` |
 | `probe` | 指定位置のゴール表示（`--goal N` で任意サブゴールの仮定表示）・タクティク候補の独立比較 | `rocq-proof probe File.v:42`<br>`rocq-proof probe File.v:42 --goal 2 --goal 4`<br>`rocq-proof probe File.v:42 --try 'rewrite H' --try 'lia'` |
-| `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify --dependents Common.v`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed-all src`<br>`rocq-proof verify --static --entry Entry.v --json` |
+| `verify` | 影響範囲の並列ビルド・静的監査・カーネル＆閉性検証 | `rocq-proof verify A.v B.v --closed-all`<br>`rocq-proof verify --dependents Common.v --closed-all`<br>`rocq-proof verify --entry Entry.v --no-section-vars --closed-all`<br>`rocq-proof verify --static --entry Entry.v --json` |
 | `stop` | 常駐 `rocq-lsp` デーモンの明示停止 | `rocq-proof stop` |
 | `clean` | 共有キャッシュの削除（`--max-age-days` で期限指定可） | `rocq-proof clean`<br>`rocq-proof clean --max-age-days 7` |
 
