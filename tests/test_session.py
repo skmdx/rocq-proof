@@ -841,6 +841,52 @@ class SessionTest(ProofCLI):
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(list(Path(scratch).iterdir()), [])
 
+    def test_lsp_multifile_signature_hints_respect_local_visibility_and_hypotheses(self):
+        (self.root / "Other.v").write_text(
+            "Local Definition z := 0.\n"
+            "Definition u (n : nat) : nat := n.\n"
+        )
+
+        # (a) Local Definition z in Other.v must not attach as signature on pose/let errors in Example.v.
+        self.file.write_text(
+            "Goal True.\n"
+            "Proof.\n"
+            "  pose (z := 0).\n"
+            "  exact (z 1).\n"
+            "Qed.\n"
+        )
+        pose_err = self.invoke("check", "Example.v", ok=False)
+        self.assertNotIn("signature:", pose_err)
+        self.assertNotIn("Other.z", pose_err)
+
+        self.file.write_text(
+            "Definition bad_z := let z := fun n : nat => n in z true.\n"
+        )
+        let_err = self.invoke("check", "Example.v", ok=False)
+        self.assertNotIn("signature:", let_err)
+        self.assertNotIn("Other.z", let_err)
+
+        # (b) Same-file Local Definition helper still attaches signature: Example.helper in a multi-file project.
+        self.file.write_text(
+            "Local Definition helper (n : nat) : nat := n.\n"
+            "Definition bad_helper := helper true.\n"
+        )
+        local_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("signature: Example.helper", local_err)
+
+        # (c) Local proof hypothesis u : nat suppresses unrelated public Other.u signature on Illegal application.
+        self.file.write_text(
+            "Goal forall u : nat, nat.\n"
+            "Proof.\n"
+            "  intro u.\n"
+            "  exact (u 0).\n"
+            "Qed.\n"
+        )
+        hyp_err = self.invoke("check", "Example.v", ok=False)
+        self.assertIn("Illegal application", hyp_err)
+        self.assertNotIn("signature:", hyp_err)
+        self.assertNotIn("Other.u", hyp_err)
+
 
 class StopMessageUnitTest(unittest.TestCase):
     def test_stop_reports_running_vs_idle_session(self):

@@ -193,9 +193,10 @@ class Session:
             if request["action"] == "check":
                 if issue:
                     annotate_types(issue)
-                    annotate_context_hints(issue, lsp_hypotheses(result["goals"]))
+                    hyps = lsp_hypotheses(result["goals"])
+                    annotate_context_hints(issue, hyps)
                     # Re-scan current sources even if the active document did not change.
-                    name = source_hints(issue, data, tree, staged, maps)
+                    name = source_hints(issue, data, tree, staged, maps, target=target, hypotheses=hyps)
                     if name:
                         # Resolve a non-local or ambiguous application in its precise
                         # prefix, using the session's already compiled dependencies.
