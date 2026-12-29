@@ -24,14 +24,14 @@ from pathlib import Path
 from rocq_assumptions import (
     AssumptionQueries, ModuleDeclarationQueries, parse_kernel_context, require_safe_context,
 )
-from rocq_recovery import count_admitted, explain, pending_proof_name
+from rocq_recovery import count_admitted, explain, format_timeout_command, pending_proof_name, timeout_context
 from rocq_source import (
     SENTENCE_END, kernel_declaration_names, lemma_names, library_name, parse_trial, probe_offset,
     selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
-    clean_command_error, compact_diagnostic_universes, compact_signature, excerpt, failure_offset, format_axioms,
+    clean_command_error, compact_diagnostic_universes, compact_signature, failure_offset, format_axioms,
     is_eof_diagnostic, location, marker_text, parse_show_goals, qualified_names, read_trials,
     render_selected_goals, trace, trial_commands,
 )
@@ -41,6 +41,26 @@ def project_path(path: Path) -> Path:
     if path.is_absolute() or ".." in path.parts or re.search(r"[\s:#$\\]", str(path)):
         raise ProofError(f"expected a project-relative path without Make metacharacters: {path}")
     return path
+
+
+def _failure_offset(
+    source: bytes,
+    result: Compilation,
+    output: Report,
+    *,
+    user_data: bytes | None = None,
+) -> int:
+    view = source if user_data is None else user_data
+    if result.timeout and not result.spans:
+        output.command = format_timeout_command(view, 0)
+    offset = failure_offset(source, result, output)
+    if offset <= len(view):
+        if result.timeout:
+            output.command = format_timeout_command(view, offset)
+        elif not any(s.start == offset for s in result.spans):
+            if cmd := format_timeout_command(view, offset):
+                output.command = cmd
+    return offset
 
 
 DEFAULT_TIMEOUT = 120.0
@@ -472,13 +492,20 @@ class Project:
                     pending.append(src)
         return sorted(selected)
 
-    def compile(self, path: Path) -> Compilation:
+    def compile(self, path: Path, *, include_command: bool = False) -> Compilation:
         try:
             result = self.run("compile", "-q", *self.compile_flags, "-time", str(path), allow_failure=True)
         except RocqTimeout as error:
             log, spans = trace(error.output)
-            if spans:
-                log += "\nlast completed: " + excerpt((self.tree / path).read_bytes(), spans[-1])
+            if spans or include_command:
+                data = (self.tree / path).read_bytes()
+                offset = spans[-1].end if spans else 0
+                if spans:
+                    last, _ = timeout_context(data, offset)
+                    if last:
+                        log += f"\nlast completed: {last}"
+                if include_command and (cmd := format_timeout_command(data, offset)):
+                    log += f"\ncommand: {cmd}"
             return Compilation(124, f"{log}\n{error}", spans, timeout=True)
         return Compilation(result.returncode, *trace(result.stdout))
 
@@ -543,7 +570,7 @@ class Project:
         if self.restore(src, key, verified=audit_assumptions):
             return None
         start = time.monotonic()
-        result = self.compile(src)
+        result = self.compile(src, include_command=True)
         elapsed = time.monotonic() - start
         if result.returncode:
             label = "module" if audit_assumptions else "dependency"
@@ -720,6 +747,8 @@ class Project:
             if not matched:
                 raise ProofError(f"--closed-all {directory}: no .v files in the verified graph")
             closed_all_sources.extend(matched)
+        if self.args.closed_all_enabled and not self.args.closed_all_files and not self.args.closed_all_dirs:
+            closed_all_sources = list(targets)
         closed_all_sources = list(dict.fromkeys(closed_all_sources))
         if closed_all_sources:
             per_file = self.all_declarations(closed_all_sources)
@@ -742,6 +771,7 @@ class Project:
         closure = (
             self.args.closed
             or self.args.closed_files
+            or self.args.closed_all_enabled
             or self.args.closed_all_files
             or self.args.closed_all_dirs
         )
@@ -845,7 +875,7 @@ class Project:
                 if not is_eof_diagnostic(result.log):
                     source = (self.tree / target).read_bytes()
             pending = "pending proofs in file" in result.log
-            offset = failure_offset(source, result, output)
+            offset = _failure_offset(source, result, output, user_data=data)
             if offset > len(data):
                 output.command = None
                 raise ProofError("assumption query failed")
@@ -1003,7 +1033,7 @@ class Project:
         if self.args.at is None:
             result = self.compile(target)
             if result.returncode:
-                offset = failure_offset(data, result, output)
+                offset = _failure_offset(data, result, output)
                 (self.tree / target).write_bytes(data[:offset])
         output.at = location(data, offset)
         if self.args.goals:
@@ -1083,6 +1113,14 @@ class _EnvFlagParser(argparse.ArgumentParser):
         raise ProofError(f"invalid ROCQ_PROOF_FLAGS: {message}")
 
 
+class _ClosedAllAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.closed_all_enabled = True
+        items = list(getattr(namespace, self.dest, ()))
+        items.extend(values or ())
+        setattr(namespace, self.dest, items)
+
+
 def parse_env_flags(raw: str | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Parse ROCQ_PROOF_FLAGS, accepting only -Q, -R, and --arg."""
     if raw is None:
@@ -1136,10 +1174,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     probe.add_argument("-e", dest="commands", action="append", default=[], metavar="VERNAC")
 
     verify = sub.add_parser("verify", help="audit and verify a project or build selected modules", allow_abbrev=False)
+    verify.set_defaults(closed_all_enabled=False)
     verify.add_argument("files", type=Path, nargs="*", metavar="DIR|FILE.v")
-    verify.add_argument("--closed-all", action="extend", nargs="+", default=[], type=Path,
+    verify.add_argument("--closed-all", action=_ClosedAllAction, nargs="*", default=[], type=Path,
                         metavar="FILE.v|DIR",
-                        help="check kernel safety and assumptions of all declarations in files or directories")
+                        help="check kernel safety and assumptions of all declarations "
+                             "(omit paths to audit verified targets or the full project; "
+                             "passing paths without positional targets runs full-project verification)")
     verify.add_argument("--dependents", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",
                         help="build these files and their transitive consumers")
     verify.add_argument("--entry", action="extend", nargs="+", default=[], type=Path, metavar="FILE.v",

@@ -23,8 +23,8 @@ from rocq_diagnostics import (
     render_selected_goals,
 )
 from rocq_recovery import (
-    compact_signature, count_admitted, pending_proof_name, should_attach_signature, source_hints,
-    subsequent_errors, timeout_command_offset, timeout_context,
+    compact_signature, count_admitted, format_timeout_command, pending_proof_name,
+    should_attach_signature, source_hints, subsequent_errors, timeout_context,
 )
 from rocq_rpc import Document, deadline, open_document
 from rocq_source import probe_offset, unclosed_scopes
@@ -52,16 +52,13 @@ def format_lsp_timeout(target: Path, data: bytes, offset: int | None, message: s
     if offset is None:
         return message
     at = proof.location(data, offset)
-    last, command = timeout_context(data, offset)
+    last, _ = timeout_context(data, offset)
     lines = [f"{target}:{at}: {message}"]
     if last:
         lines.append(f"last completed: {last}")
     else:
         lines[0] += " (before the first completed sentence)"
-    if command:
-        cmd_offset = timeout_command_offset(data, offset)
-        if cmd_offset is not None and b"\n" in data[offset:cmd_offset]:
-            command = f"{command} (at {proof.location(data, cmd_offset)})"
+    if command := format_timeout_command(data, offset):
         lines.append(f"command: {command}")
     return "\n".join(lines)
 

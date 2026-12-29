@@ -789,6 +789,8 @@ class TimeoutFormattingUnitTest(unittest.TestCase):
         self.assertEqual(cmd_offset, src.index(b"Definition huge_hung_def"))
         self.assertEqual(diag.location(src, cmd_offset), "4:2")
 
+        self.assertEqual(recovery.format_timeout_command(src, offset), f"{cmd} (at 4:2)")
+
         formatted = session.format_lsp_timeout(Path("Example.v"), src, offset, "rocq-lsp timeout after 5s")
         self.assertIn(f"last completed: {last}", formatted)
         self.assertIn(f"command: {cmd} (at 4:2)", formatted)
@@ -827,6 +829,12 @@ class TimeoutFormattingUnitTest(unittest.TestCase):
         lead_fmt = session.format_lsp_timeout(Path("Example.v"), comment_lead, 0, "rocq-lsp timeout after 1s")
         self.assertIn("command: Eval vm_compute in (Nat.pow 2 30). (at 3:2)", lead_fmt)
 
-        # No following command returns None for timeout_command_offset.
+        self.assertEqual(recovery.format_timeout_command(same_line, same_off), "spin.")
+        self.assertEqual(recovery.format_timeout_command(first_line, 0), "Eval vm_compute in (Nat.pow 2 30).")
+        self.assertEqual(recovery.format_timeout_command(comment_lead, 0), "Eval vm_compute in (Nat.pow 2 30). (at 3:2)")
+
+        # No following command returns None for timeout_command_offset and format_timeout_command.
         trailing_only = b"Goal True.\n(* trailing *)\n"
-        self.assertIsNone(recovery.timeout_command_offset(trailing_only, diag.byte_offset(trailing_only, "1:10")))
+        trailing_off = diag.byte_offset(trailing_only, "1:10")
+        self.assertIsNone(recovery.timeout_command_offset(trailing_only, trailing_off))
+        self.assertIsNone(recovery.format_timeout_command(trailing_only, trailing_off))

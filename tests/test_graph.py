@@ -319,6 +319,26 @@ class GraphTest(ProofCLI):
         self.assertIn("0 built, 3 cached", all_dir)
         self.assertIn(f"closed assumptions verified: {dir_count + 2} declarations (axioms: <none>)", all_dir)
 
+        # Bare verify --closed-all audits the whole project without needing `.`.
+        whole = self.invoke("verify", "--closed-all")
+        self.assertIn("0 built, 3 cached", whole)
+        self.assertIn(f"closed assumptions verified: {dir_count + 2} declarations (axioms: <none>)", whole)
+
+        # Scoped verify FILE.v --closed-all audits only the selected target.
+        scoped_rich = self.invoke("verify", "theories/Core/Rich.v", "--closed-all")
+        self.assertIn("verified 1 modules: 0 built, 1 cached", scoped_rich)
+        self.assertIn(first_line, scoped_rich)
+
+        # Scoped verify --dependents FILE.v --closed-all audits target + dependents in either flag order.
+        for argv in (
+            ("verify", "--dependents", "theories/Core/Rich.v", "--closed-all"),
+            ("verify", "--closed-all", "--dependents", "theories/Core/Rich.v"),
+        ):
+            with self.subTest(argv=argv):
+                dep_out = self.invoke(*argv)
+                self.assertIn("verified 2 modules: 0 built, 2 cached", dep_out)
+                self.assertIn(f"closed assumptions verified: {dir_count} declarations (axioms: <none>)", dep_out)
+
         # Combining --closed-all DIR with --closed FILE.v verifies both together.
         combined = self.invoke(
             "verify", "--closed-all", "theories/Core", "--closed", "theories/Extra/Helper.v",

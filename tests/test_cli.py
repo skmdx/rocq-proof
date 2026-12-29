@@ -919,6 +919,63 @@ class RocqProofTest(ProofCLI):
         self.assertIn("explanation unavailable: skipped: prefix took ", skip_out)
         self.assertIn("(budget 0.5s)", skip_out)
 
+    def test_batch_check_and_verify_timeout_context_compaction_and_command(self):
+        long_prev = (
+            "Definition prev_def "
+            + " ".join(f"(a{i} : nat)" for i in range(1, 20))
+            + " : nat := a1 + a2.\n"
+        )
+        hang_expr = "Eval vm_compute in ((fix f (n : nat) : nat := match n with O => 1 | S k => f k + f k end) 30)."
+        long_hung = (
+            "  (* slow definition *)\n"
+            "  Definition huge_hung_def "
+            + " ".join(f"(x{i} : nat)" for i in range(1, 25))
+            + f" : nat :=\n    {hang_expr}\n"
+        )
+        self.file.write_text(long_prev + long_hung)
+
+        # Batch check (--slow) uses 180-char head+tail last completed and single 240-char command + (at LINE:COL).
+        chk = self.invoke("check", "Example.v", "--slow", "--timeout", "1", ok=False)
+        self.assertIn("timeout during compile", chk)
+        last_line = next(line for line in chk.splitlines() if line.startswith("last completed: "))
+        cmd_lines = [line for line in chk.splitlines() if line.startswith("command: ")]
+        self.assertEqual(len(cmd_lines), 1, chk)
+        last_body = last_line.removeprefix("last completed: 1:0  ")
+        self.assertLessEqual(len(last_body), 180)
+        self.assertTrue(last_body.startswith("Definition prev_def (a1 : nat)"), last_body)
+        self.assertIn(" … ", last_body)
+        self.assertTrue(last_body.endswith(": nat := a1 + a2."), last_body)
+        cmd_line = cmd_lines[0]
+        self.assertTrue(cmd_line.endswith(" (at 3:2)"), cmd_line)
+        cmd_body = cmd_line.removeprefix("command: ").removesuffix(" (at 3:2)")
+        self.assertLessEqual(len(cmd_body), 240)
+        self.assertTrue(cmd_body.startswith("Definition huge_hung_def (x1 : nat)"), cmd_body)
+        self.assertIn(" … ", cmd_body)
+        self.assertTrue(cmd_body.endswith(hang_expr[-40:]), cmd_body)
+
+        # verify timeout emits the same compacted last completed and command lines without duplication.
+        ver = self.invoke("verify", "Example.v", "--timeout", "1", ok=False)
+        self.assertIn("module Example.v failed", ver)
+        self.assertIn(last_line, ver)
+        self.assertIn(cmd_line, ver)
+        self.assertEqual(sum(1 for line in ver.splitlines() if line.startswith("command: ")), 1, ver)
+
+        # Timeout before the first completed sentence still reports command: + (at LINE:COL) in check and verify.
+        self.file.write_text(
+            "(* header comment *)\n"
+            "  Definition first_hang : nat :=\n"
+            f"    {hang_expr}\n"
+        )
+        expected_first_cmd = f"command: Definition first_hang : nat := {hang_expr} (at 2:2)"
+        first_chk = self.invoke("check", "Example.v", "--slow", "--timeout", "1", ok=False)
+        self.assertIn("timeout before the first completed sentence", first_chk)
+        self.assertIn(expected_first_cmd, first_chk)
+        self.assertEqual(sum(1 for line in first_chk.splitlines() if line.startswith("command: ")), 1, first_chk)
+        first_ver = self.invoke("verify", "Example.v", "--timeout", "1", ok=False)
+        self.assertIn("module Example.v failed", first_ver)
+        self.assertIn(expected_first_cmd, first_ver)
+        self.assertEqual(sum(1 for line in first_ver.splitlines() if line.startswith("command: ")), 1, first_ver)
+
     def test_probe_e_requires_sibling_project_module_and_isolates_missing_require(self):
         src = self.root / "src"
         src.mkdir()
@@ -1291,18 +1348,34 @@ class RocqProofTest(ProofCLI):
         )
         allow = ("--allow-axiom", "Dep.ax_used", "--allow-kernel-axiom", "Dep.ax_unused")
 
-        # Scoped verify --closed-all passes when Target uses only ax_used.
-        out = self.invoke("verify", "Target.v", "--closed-all", "Target.v", *allow)
-        kernel_line = next(line for line in out.splitlines() if line.startswith("rocq check succeeded"))
-        self.assertIn("Dep.ax_used", kernel_line)
-        self.assertIn("Dep.ax_unused", kernel_line)
-        self.assertIn("closed assumptions verified: 3 declarations (axioms: Dep.ax_used)", out)
+        # Scoped verify --closed-all passes when Target uses only ax_used (explicit or omitted path).
+        for argv in (
+            ("verify", "Target.v", "--closed-all", "Target.v", *allow),
+            ("verify", "Target.v", "--closed-all", *allow),
+        ):
+            with self.subTest(argv=argv):
+                out = self.invoke(*argv)
+                kernel_line = next(line for line in out.splitlines() if line.startswith("rocq check succeeded"))
+                self.assertIn("Dep.ax_used", kernel_line)
+                self.assertIn("Dep.ax_unused", kernel_line)
+                self.assertIn("closed assumptions verified: 3 declarations (axioms: Dep.ax_used)", out)
 
         # Full-project verify STILL rejects local axioms in Dep.v during static audit()
-        # even when listed in --allow-kernel-axiom.
-        audit_err = self.invoke("verify", "--closed-all", "Target.v", *allow, ok=False)
-        self.assertIn("POSTULATE", audit_err)
-        self.assertIn("static audit failed", audit_err)
+        # even when listed in --allow-kernel-axiom (both with explicit Target.v and bare --closed-all).
+        for argv in (
+            ("verify", "--closed-all", "Target.v", *allow),
+            ("verify", "--closed-all", *allow),
+        ):
+            with self.subTest(full_audit=argv):
+                audit_err = self.invoke(*argv, ok=False)
+                self.assertIn("POSTULATE", audit_err)
+                self.assertIn("static audit failed", audit_err)
+
+        # verify --help documents both omitting paths and passing paths without positional targets.
+        help_out = " ".join(self.invoke("verify", "--help").split())
+        self.assertIn("--closed-all [FILE.v|DIR ...]", help_out)
+        self.assertIn("omit paths", help_out)
+        self.assertIn("full-project verification", help_out)
 
         # As soon as any declaration in Target.v uses ax_unused, verify --closed-all fails.
         target.write_text(
@@ -1311,10 +1384,15 @@ class RocqProofTest(ProofCLI):
             "Local Lemma leaks_kernel_ax : True. exact Dep.ax_unused. Qed.\n"
             "Theorem main_thm : True. exact d_used. Qed.\n"
         )
-        fail_all = self.invoke("verify", "Target.v", "--closed-all", "Target.v", *allow, ok=False)
-        self.assertIn("Target.leaks_kernel_ax", fail_all)
-        self.assertIn("ax_unused", fail_all)
-        self.assertIn("assumption check failed", fail_all)
+        for argv in (
+            ("verify", "Target.v", "--closed-all", "Target.v", *allow),
+            ("verify", "Target.v", "--closed-all", *allow),
+        ):
+            with self.subTest(leak=argv):
+                fail_all = self.invoke(*argv, ok=False)
+                self.assertIn("Target.leaks_kernel_ax", fail_all)
+                self.assertIn("ax_unused", fail_all)
+                self.assertIn("assumption check failed", fail_all)
 
         # Explicit --closed on a theorem using ax_unused also fails (never exempted by --allow-kernel-axiom).
         target.write_text(
