@@ -1,7 +1,6 @@
 """Inspect declarations and combine source matches with Rocq queries."""
 
 import secrets
-import shutil
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -10,7 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rocq_diagnostics import IDENTIFIER, ProofError, RocqTimeout, compact_signature, qualified_names
-from rocq_source import SENTENCE_END, candidates, library_name, strip_comments_and_strings
+from rocq_recovery import suggestions
+from rocq_source import SENTENCE_END, candidates, library_name, logical_prefix, probe_offset, strip_comments_and_strings
 
 if TYPE_CHECKING:
     from rocq_proof import Project
@@ -114,22 +114,7 @@ def environment(job: "Project", lines: list[str]) -> Path:
 
 def compiled(job: "Project", target: Path) -> bool:
     """Stage existing objects for inspection only. Never publish them as verified."""
-    try:
-        keys = job.cache_keys(job.dependencies([target]))
-    except RocqTimeout:
-        raise
-    except ProofError:
-        # An unfinished file can still provide useful source signatures.
-        return False
-    for src, key in keys.items():
-        if job.restore(src, key):
-            continue
-        obj = src.with_suffix(".vo")
-        original = job.args.root / obj
-        if not original.is_file() or original.stat().st_mtime_ns < (job.args.root / src).stat().st_mtime_ns:
-            return False
-        shutil.copyfile(original, job.tree / obj)
-    return True
+    return job.restore_compiled(target)
 
 
 def parse_hits(output: str) -> Iterator[dict]:
@@ -281,14 +266,14 @@ def source_matches(items: list[dict], queries: list[str], module: str | None) ->
     return names, signatures
 
 
-def semantic_search(job: "Project", entries: list[SearchQuery]) -> None:
+def semantic_search(job: "Project", entries: list[SearchQuery], *, context: Path | None = None) -> None:
     """Run all semantic Search commands in one Rocq invocation; isolate failures per query."""
     if not entries:
         return
     args = job.args
     prefix = bool(args.file and args.at)
     track_libs = not args.file or prefix
-    target = args.file or prelude(job, module=args.module)
+    target = context or args.file or prelude(job, module=args.module)
     libraries: set[str] | None = None
 
     def execute(batch: list[SearchQuery]) -> None:
@@ -353,16 +338,27 @@ def print_results(results: list[dict], limit: int, file: Path | None) -> None:
         print("No matching declarations")
 
 
+def _prepare_file_context(job: "Project", target: Path, at: str) -> Path:
+    if at == "end":
+        data = (job.tree / target).read_bytes()
+        probe_offset(data, at)
+        if fast := job.eof_compiled_context(target, data):
+            return fast
+    prefix = job.prefix(target, at)
+    job.prepare(target)
+    (job.tree / target).write_bytes(prefix)
+    return target
+
+
 def search(job: "Project", staged: list[Path]) -> None:
     args = job.args
     batched = bool(args.queries)
     groups = args.queries if batched else [args.query]
     entries = [SearchQuery(group, *search_command(group, args.module)) for group in groups]
     prefix = bool(args.file and args.at)
+    file_context: Path | None = None
     if prefix:
-        data = job.prefix(args.file, args.at)
-        job.prepare(args.file)
-        (job.tree / args.file).write_bytes(data)
+        file_context = _prepare_file_context(job, args.file, args.at)
         pending = entries
     else:
         project_items = list(candidates(job.tree, [args.file] if args.file else staged, args.maps))
@@ -376,7 +372,7 @@ def search(job: "Project", staged: list[Path]) -> None:
             pending = []
         else:
             pending = [e for e in entries if e.semantic or not e.names or args.module]
-    semantic_search(job, pending)
+    semantic_search(job, pending, context=file_context)
 
     resolved: list[tuple[SearchQuery, str | None, list[dict]]] = []
     for entry in entries:
@@ -517,12 +513,79 @@ def describe(job: "Project", context: Path, targets: list[str], *,
     return results
 
 
+def _format_about_candidate(
+    item: dict,
+    query_name: str,
+    target_file: Path | None,
+    file_lib: str | None,
+    maps: list[tuple[str, str, str]],
+) -> str:
+    full = item["name"]
+    if target_file is not None and item["file"] == str(target_file) and file_lib and full.startswith(file_lib + "."):
+        short = full[len(file_lib) + 1:]
+        return short if short != query_name else full
+    if prefix := logical_prefix(Path(item["file"]), maps):
+        if full.startswith(prefix + "."):
+            short = full[len(prefix) + 1:]
+            return short if short != query_name else full
+    return full
+
+
+def _about_suggestions(
+    name: str,
+    project_candidates: list[dict],
+    target_file: Path | None,
+    maps: list[tuple[str, str, str]],
+) -> list[str]:
+    if not project_candidates or not NAME.fullmatch(name):
+        return []
+    file_lib = library_name(target_file, maps) if target_file is not None else None
+    target_str = str(target_file) if target_file is not None else None
+    suffix = "." + name
+    same_file: list[str] = []
+    other_files: list[str] = []
+    by_name: dict[str, dict] = {}
+    for item in project_candidates:
+        full = item["name"]
+        if full == "-":
+            continue
+        by_name.setdefault(full, item)
+        if ("." + full).endswith(suffix):
+            display = _format_about_candidate(item, name, target_file, file_lib, maps)
+            if display != name:
+                if target_str is not None and item["file"] == target_str:
+                    same_file.append(display)
+                else:
+                    other_files.append(display)
+    same_file.sort(key=lambda d: (d.count("."), len(d)))
+    other_files.sort(key=lambda d: (d.count("."), len(d)))
+
+    ranked: list[str] = []
+    seen: set[str] = set()
+    for display in (*same_file, *other_files):
+        if display not in seen:
+            seen.add(display)
+            ranked.append(display)
+            if len(ranked) == 5:
+                return ranked
+
+    for entry in suggestions(name, project_candidates):
+        full = entry.partition(" ")[0]
+        if item := by_name.get(full):
+            display = _format_about_candidate(item, name, target_file, file_lib, maps)
+            if display != name and display not in seen:
+                seen.add(display)
+                ranked.append(display)
+                if len(ranked) == 5:
+                    break
+    return ranked
+
+
 def about(job: "Project", staged: list[Path]) -> None:
     args = job.args
+    file_context: Path | None = None
     if args.file:
-        prefix = job.prefix(args.file, args.at)
-        job.prepare(args.file)
-        (job.tree / args.file).write_bytes(prefix)
+        file_context = _prepare_file_context(job, args.file, args.at)
         items = []
     else:
         items = list(candidates(job.tree, staged, args.maps))
@@ -562,15 +625,22 @@ def about(job: "Project", staged: list[Path]) -> None:
             print(info or f"{hit['statement']} (source)")
 
     if remaining:
-        context = args.file or prelude(job, inspect=True)
+        context = file_context or prelude(job, inspect=True)
         answers = describe(job, context, remaining, standard=not args.file, universes=args.universes)
         failed = any(not info and name not in local_notation for name, info in answers)
+        project_candidates: list[dict] | None = None
         try:
             for name, info in answers:
                 if info:
                     print(info)
                 elif name not in local_notation:
                     print(f"{name}: not found")
+                    if project_candidates is None:
+                        project_candidates = list(
+                            candidates(job.tree, staged, args.maps, public=True, include_local=False)
+                        )
+                    if hints := _about_suggestions(name, project_candidates, args.file, args.maps):
+                        print(f"  did you mean: {', '.join(hints)}")
         except BrokenPipeError:
             if failed:
                 raise SystemExit(1) from None

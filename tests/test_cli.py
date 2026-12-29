@@ -1,5 +1,6 @@
 """End-to-end tests. Require a working Rocq installation."""
 
+import contextlib
 import fcntl
 import importlib
 import json
@@ -900,21 +901,21 @@ class RocqProofTest(ProofCLI):
     def test_cli_check_timeout_explain_budget_skip_and_fast_prefix_recovery(self):
         # Fast prefix before a hung tactic still recovers goals within capped explain budget.
         self.file.write_text(
-            "Ltac loop := idtac; loop.\n"
+            "Ltac loop := do 100000000 idtac.\n"
             "Goal True /\\ nat = nat.\n"
             "Proof.\n"
             "  split.\n"
             "  - exact I.\n"
             "  - loop.\n"
         )
-        fast_out = self.invoke("check", "Example.v", "--slow", "--timeout", "2", ok=False)
+        fast_out = self.invoke("check", "Example.v", "--slow", "--timeout", "8", ok=False)
         self.assertIn("timeout during compile", fast_out)
         self.assertIn("nat = nat", fast_out)
         self.assertIn("command: loop.", fast_out)
         self.assertNotIn("explanation unavailable: skipped:", fast_out)
 
-        # Sub-second timeout leaves explain budget < 1.0s, skipping repl while keeping command/slow.
-        skip_out = self.invoke("check", "Example.v", "--slow", "--timeout", "0.5", ok=False)
+        # Short timeout leaves explain budget < 1.5s (25% of 2s = 0.5s), skipping repl while keeping command/slow.
+        skip_out = self.invoke("check", "Example.v", "--slow", "--timeout", "2", ok=False)
         self.assertIn("timeout during compile", skip_out)
         self.assertIn("command: loop.", skip_out)
         self.assertIn("explanation unavailable: skipped: prefix took ", skip_out)
@@ -1718,6 +1719,131 @@ class RocqProofTest(ProofCLI):
                 with self.assertRaises(SystemExit) as ctx:
                     proof.run_file(job, [Path("Example.v")])
             self.assertEqual(ctx.exception.code, 1)
+
+    def test_probe_eof_compiled_fast_path_extra_requires_and_fallback(self):
+        proj = self.root / "eof_probe"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text("-Q . Demo\n")
+        (proj / "Base.v").write_text("Definition base_val : nat := 10.\n")
+        (proj / "Other.v").write_text("Definition x : nat := 77.\n")
+        (proj / "Other2.v").write_text("Definition y : nat := 88.\n")
+        heavy = proj / "Heavy.v"
+        heavy.write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "From Demo Require Import Base.\n"
+            "Local Open Scope nat_scope.\n"
+            "Module Wrapped.\n"
+            "  Local Definition priv : nat := 3.\n"
+            "  Definition Name : nat := base_val + priv.\n"
+            "End Wrapped.\n"
+        )
+        local_file = proj / "LocalTop.v"
+        local_file.write_text(
+            "Local Definition top_secret : nat := 9.\n"
+            "Definition pub_val : nat := top_secret + 1.\n"
+        )
+        open_sec = proj / "OpenSec.v"
+        open_sec.write_text("Section S.\nVariable v : nat.\n")
+
+        # Compile Heavy.v and LocalTop.v into the per-test cache (leave Other.v and Other2.v uncompiled!).
+        self.invoke("check", str(heavy))
+        self.invoke("check", str(local_file))
+
+        # Verify via run_file spy that Heavy.v hits the fast .vo context and still builds Other.v for -e Require.
+        maps = [("-Q", ".", "Demo")]
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="probe", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("Heavy.v"), at="end",
+                commands=["From Demo Require Import Other.", "Check (Wrapped.Name + Other.x).", "Check Nat.add_comm."],
+                tactics=[], goals=[], timeout=30.0, jobs=1, rebuild=False, slow=None,
+            )
+            job = proof.Project(tree, cache, args)
+            repl_targets: list[tuple[Path, str]] = []
+            orig_repl = job._run_repl
+
+            def spy_repl(target, script, marker, timeout=proof._UNSET):
+                repl_targets.append((target, (tree / target).read_text()))
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_repl
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                proof.run_file(job, staged)
+            self.assertEqual(len(repl_targets), 1)
+            load_path, load_text = repl_targets[0]
+            self.assertNotEqual(load_path, Path("Heavy.v"))
+            self.assertIn("From Demo Require Import Heavy.", load_text)
+            self.assertIn("Local Open Scope nat_scope.", load_text)
+            out = out_buf.getvalue()
+            self.assertIn("Heavy.v:8:0", out)
+            self.assertRegex(out, r"Wrapped\.Name \+ (?:Other\.)?x\s*:\s*nat")
+            self.assertIn("Nat.add_comm", out)
+
+        # Verify prefix timeout error still names Heavy.v rather than the synthetic Inspect*.v context.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="probe", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("Heavy.v"), at="end",
+                commands=["Check Wrapped.Name."],
+                tactics=[], goals=[], timeout=5.0, jobs=1, rebuild=False, slow=None,
+            )
+            job = proof.Project(tree, cache, args)
+
+            def fail_timeout(_target, _script, _marker, timeout=proof._UNSET):
+                raise diagnostics.RocqTimeout("timeout after 5.0s: prefix", b"")
+
+            job._run_repl = fail_timeout
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), patch.object(sys, "stderr", err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    proof.run_file(job, staged)
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("timeout after 5.0s while loading prefix Heavy.v", err_buf.getvalue())
+            self.assertNotIn("Inspect", err_buf.getvalue())
+
+        # Verify fallback on top-level Local Definition replays LocalTop.v directly and sees top_secret.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="probe", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("LocalTop.v"), at="end",
+                commands=["Check top_secret."],
+                tactics=[], goals=[], timeout=30.0, jobs=1, rebuild=False, slow=None,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_targets: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_local_repl(target, script, marker, timeout=proof._UNSET):
+                seen_targets.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_local_repl
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                proof.run_file(job, staged)
+            self.assertEqual(seen_targets, [Path("LocalTop.v")])
+            self.assertRegex(out_buf.getvalue(), r"top_secret\s*:\s*nat")
+
+        # Real CLI end-to-end checks for fast path + uncompiled extra Require, top-level Local fallback, and open Section fallback.
+        cli_fast = self.invoke(
+            "probe", f"{heavy}:end",
+            "-e", "From Demo Require Import Other2.",
+            "-e", "Check (Wrapped.Name + Other2.y).",
+        )
+        self.assertRegex(cli_fast, r"Wrapped\.Name \+ (?:Other2\.)?y\s*:\s*nat")
+        cli_local = self.invoke("probe", f"{local_file}:end", "-e", "Check top_secret.")
+        self.assertRegex(cli_local, r"top_secret\s*:\s*nat")
+        cli_sec = self.invoke("probe", f"{open_sec}:end", "-e", "Check v.")
+        self.assertRegex(cli_sec, r"\bv\s*:\s*nat\b")
 
 
 def _build_noinit_extlib(ext: Path, logical: str = "ExtLib",
@@ -2607,11 +2733,12 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
             "timeout after 30.0s: rocq compile Example.v\n"
         )
 
-        # (a) Slow non-timeout compile error near timeout skips explain cleanly while keeping
-        # source_hints, output.slow, and output.command intact.
+        # (a) Slow non-timeout compile error near timeout or above 15s cap skips explain cleanly
+        # while keeping source_hints, output.slow, and output.command intact.
         for label, limit, elapsed, prefix_secs, expected_err in (
-            ("budget_below_1s", 12.0, 11.4, 10.5, "skipped: prefix took 10.5s (budget 0.6s)"),
-            ("prefix_exceeds_85pct", 45.0, 42.8, 42.0, "skipped: prefix took 42.0s (budget 2.2s)"),
+            ("budget_below_1_5s", 12.0, 11.0, 0.2, "skipped: prefix took 0.2s (budget 1.0s)"),
+            ("prefix_plus_startup_exceeds_75pct", 45.0, 42.0, 1.5, "skipped: prefix took 1.5s (budget 3.0s)"),
+            ("non_timeout_15s_cap_skips_heavy_prefix", 120.0, 12.0, 11.0, "skipped: prefix took 11.0s (budget 15.0s)"),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
                 root = Path(ws)
@@ -2620,9 +2747,9 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
                 job = self._make_check_job(root, timeout=limit, slow=5)
                 now = [100.0]
                 spans = [
-                    diagnostics.Sentence(0, def_end, 0.1),
-                    diagnostics.Sentence(def_end, goal_end, 0.1),
-                    diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.2),
+                    diagnostics.Sentence(0, def_end, 0.05),
+                    diagnostics.Sentence(def_end, goal_end, 0.05),
+                    diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.1),
                 ]
 
                 def fake_compile(_target):
@@ -2642,33 +2769,69 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
                 self.assertEqual(report.command, "exact (helper true).")
                 self.assertIn("Example.helper", report.diagnostics[-1].get("signature", ""))
 
-        # (b) Compile timeout with heavy prefix skips explain cleanly.
+        # (a2) Non-timeout error with abundant remaining time caps explain_timeout at 15.0s.
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
             root = Path(ws)
             target = Path("Example.v")
             (root / target).write_bytes(data)
-            job = self._make_check_job(root, timeout=30.0, slow=5)
+            job = self._make_check_job(root, timeout=120.0, slow=5)
+            now = [100.0]
             spans = [
-                diagnostics.Sentence(0, def_end, 0.5),
-                diagnostics.Sentence(def_end, goal_end, 0.5),
-                diagnostics.Sentence(goal_end, proof_end, 8.0),
+                diagnostics.Sentence(0, def_end, 0.2),
+                diagnostics.Sentence(def_end, goal_end, 0.2),
+                diagnostics.Sentence(goal_end, proof_end, 0.6),
             ]
-            called = []
-            job.compile_check = lambda _t: diagnostics.Compilation(124, timeout_log, spans, timeout=True)
-            job.query_each = lambda *a, **kw: called.append((a, kw))
-            report = diagnostics.Report("check", str(target), profile={})
-            with self.assertRaises(diagnostics.ProofError):
-                job.check(target, data, [target], report)
-            self.assertEqual(called, [])
-            self.assertEqual(report.explanation_error, "skipped: prefix took 9.0s (budget 10.0s)")
-            self.assertTrue(report.slow)
-            self.assertEqual(report.command, "exact (helper true).")
+            seen_timeouts: list[float | None] = []
 
-        # (c) Compile timeout with fast prefix runs explain with timeout capped at min(timeout, 10s)
+            def fake_compile_ok(_target):
+                now[0] += 5.0
+                return diagnostics.Compilation(1, err_log, spans, timeout=False)
+
+            def fake_query_err(_target, commands, timeout=None):
+                seen_timeouts.append(timeout)
+                return ["Unnamed_thm", "1 goal\n\n============================\nTrue"]
+
+            job.compile_check = fake_compile_ok
+            job.query_each = fake_query_err
+            report = diagnostics.Report("check", str(target), profile={})
+            with patch.object(proof.time, "monotonic", side_effect=lambda: now[0]):
+                with self.assertRaises(diagnostics.ProofError):
+                    job.check(target, data, [target], report)
+            self.assertEqual(seen_timeouts, [15.0])
+            self.assertIsNone(report.explanation_error)
+            self.assertIn("True", report.goals or "")
+
+        # (b) Compile timeout skips explain when budget < 1.5s or (prefix_time + 1.0) >= budget * 0.75.
+        for label, limit, prefix_secs, expected_err in (
+            ("timeout_startup_margin_skip", 30.0, 3.0, "skipped: prefix took 3.0s (budget 5.0s)"),
+            ("timeout_budget_below_1_5s", 4.0, 0.2, "skipped: prefix took 0.2s (budget 1.0s)"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+                root = Path(ws)
+                target = Path("Example.v")
+                (root / target).write_bytes(data)
+                job = self._make_check_job(root, timeout=limit, slow=5)
+                spans = [
+                    diagnostics.Sentence(0, def_end, 0.05),
+                    diagnostics.Sentence(def_end, goal_end, 0.05),
+                    diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.1),
+                ]
+                called = []
+                job.compile_check = lambda _t: diagnostics.Compilation(124, timeout_log, spans, timeout=True)
+                job.query_each = lambda *a, **kw: called.append((a, kw))
+                report = diagnostics.Report("check", str(target), profile={})
+                with self.assertRaises(diagnostics.ProofError):
+                    job.check(target, data, [target], report)
+                self.assertEqual(called, [])
+                self.assertEqual(report.explanation_error, expected_err)
+                self.assertTrue(report.slow)
+                self.assertEqual(report.command, "exact (helper true).")
+
+        # (c) Compile timeout with fast prefix runs explain with timeout capped at min(timeout * 0.25, 5.0s)
         # and recovers goals; unlimited timeout (None) stays unlimited even with a slow prefix.
         for label, limit, prefix_secs, expected_timeout in (
-            ("capped_at_10s", 30.0, 0.2, 10.0),
-            ("respects_smaller_timeout", 4.0, 0.2, 4.0),
+            ("capped_at_5s_with_margin", 30.0, 1.5, 5.0),
+            ("respects_quarter_timeout", 12.0, 0.5, 3.0),
             ("unlimited_never_skips", None, 50.0, None),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
@@ -2681,7 +2844,7 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
                     diagnostics.Sentence(def_end, goal_end, 0.05),
                     diagnostics.Sentence(goal_end, proof_end, prefix_secs - 0.1),
                 ]
-                seen_timeouts: list[float | None] = []
+                seen_timeouts = []
 
                 def fake_query_each(_target, commands, timeout=None):
                     seen_timeouts.append(timeout)

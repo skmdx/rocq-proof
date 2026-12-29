@@ -1320,3 +1320,200 @@ class AboutTest(ProofCLI):
             kw_out.index("Require Import Stdlib.Arith.PeanoNat."),
         ]
         self.assertEqual(kw_positions, sorted(kw_positions))
+
+    def test_about_and_search_eof_compiled_fast_path_and_fallbacks(self):
+        proj = self.root / "eof_fast"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text("-Q . Presheaf\n")
+        (proj / "Base.v").write_text("Definition base_num : nat := 5.\n")
+        heavy = proj / "SetNerve.v"
+        heavy.write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "From Presheaf Require Import Base.\n"
+            "Local Open Scope nat_scope.\n"
+            "Polymorphic Definition poly_id {A : Type} (x : A) : A := x.\n"
+            "Module SetNerve.\n"
+            "  Local Definition secret : nat := 99.\n"
+            "  Definition Name : nat := base_num + 1.\n"
+            "  Lemma name_eq : Name = 6. Proof. reflexivity. Qed.\n"
+            "End SetNerve.\n"
+        )
+        local_file = proj / "WithLocal.v"
+        local_file.write_text(
+            "From Stdlib Require Import Arith.PeanoNat.\n"
+            "Local Definition hidden_top : nat := 42.\n"
+            "Definition visible_top : nat := hidden_top + 1.\n"
+        )
+        open_sec = proj / "OpenSec.v"
+        open_sec.write_text("Section S.\nVariable sec_var : nat.\n")
+
+        # Baseline CLI outputs BEFORE compiling .vo (forced full replay).
+        pre_about = self.invoke("about", "SetNerve.Name", "Nat.add_comm", "poly_id", "--in", f"{heavy}:end")
+        pre_about_univ = self.invoke("about", "--universes", "poly_id", "--in", f"{heavy}:end")
+        pre_search = self.invoke("search", "Name", "--in", f"{heavy}:end")
+
+        # Populate per-test cache via check.
+        self.invoke("check", str(heavy))
+        self.invoke("check", str(local_file))
+
+        # CLI outputs AFTER compiling .vo must preserve About, --universes, and Search library attribution.
+        post_about = self.invoke("about", "SetNerve.Name", "Nat.add_comm", "poly_id", "--in", f"{heavy}:end")
+        post_about_univ = self.invoke("about", "--universes", "poly_id", "--in", f"{heavy}:end")
+        post_search = self.invoke("search", "Name", "--in", f"{heavy}:end")
+        for expected in (
+            "Expands to: Constant Presheaf.SetNerve.SetNerve.Name",
+            "Expands to: Constant Stdlib.Arith.PeanoNat.Nat.add_comm",
+            "Expands to: Constant Presheaf.SetNerve.poly_id",
+        ):
+            self.assertIn(expected, pre_about)
+            self.assertIn(expected, post_about)
+        for expected in ("Type@{", "poly_id is universe polymorphic"):
+            self.assertIn(expected, pre_about_univ)
+            self.assertIn(expected, post_about_univ)
+        self.assertIn("SetNerve.v  SetNerve.Name : nat", pre_search)
+        self.assertIn("SetNerve.v  SetNerve.Name : nat", post_search)
+
+        # Spy on _run_repl to prove fast path loads synthetic Require Import context, not SetNerve.v.
+        maps = [("-Q", ".", "Presheaf")]
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="about", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("SetNerve.v"), at="end",
+                targets=["SetNerve.Name", "poly_id", "Nat.add_comm"],
+                universes=True, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_about: list[tuple[Path, str]] = []
+            orig_repl = job._run_repl
+
+            def spy_about(target, script, marker, timeout=proof._UNSET):
+                seen_about.append((target, (tree / target).read_text()))
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_about
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.about(job, staged)
+            self.assertEqual(len(seen_about), 1)
+            ctx_path, ctx_text = seen_about[0]
+            self.assertNotEqual(ctx_path, Path("SetNerve.v"))
+            self.assertIn("From Presheaf Require Import SetNerve.", ctx_text)
+            self.assertIn("Local Open Scope nat_scope.", ctx_text)
+            self.assertIn("poly_id is universe polymorphic", buf.getvalue())
+            self.assertIn("Type@{", buf.getvalue())
+
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="search", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("SetNerve.v"), at="end", module=None,
+                query=["Name"], queries=[], limit=15,
+                timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_search: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_search(target, script, marker, timeout=proof._UNSET):
+                seen_search.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_search
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.search(job, staged)
+            self.assertTrue(seen_search)
+            self.assertTrue(all(t != Path("SetNerve.v") for t in seen_search))
+            self.assertIn("SetNerve.v  SetNerve.Name : nat", buf.getvalue())
+
+        # Fallback path: compiled file with top-level Local Definition replays directly and stays visible.
+        with tempfile.TemporaryDirectory(dir=self.root) as ws:
+            tree = Path(ws)
+            staged = proof.stage(proj, tree, maps)
+            args = types.SimpleNamespace(
+                mode="about", root=proj, maps=maps, external_maps=[], coq_args=[],
+                file=Path("WithLocal.v"), at="end",
+                targets=["hidden_top"],
+                universes=False, timeout=30.0, jobs=1, rebuild=False,
+            )
+            job = proof.Project(tree, cache, args)
+            seen_local: list[Path] = []
+            orig_repl = job._run_repl
+
+            def spy_local(target, script, marker, timeout=proof._UNSET):
+                seen_local.append(target)
+                return orig_repl(target, script, marker, timeout=timeout)
+
+            job._run_repl = spy_local
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                stdlib.about(job, staged)
+            self.assertEqual(seen_local, [Path("WithLocal.v")])
+            self.assertIn("Expands to: Constant Presheaf.WithLocal.hidden_top", buf.getvalue())
+
+        self.assertIn("WithLocal.v  hidden_top : nat", self.invoke("search", "hidden_top", "--in", f"{local_file}:end"))
+        self.assertRegex(self.invoke("about", "sec_var", "--in", f"{open_sec}:end"), r"\bsec_var\s*:\s*nat\b")
+        self.assertIn("OpenSec.v  sec_var : nat", self.invoke("search", "sec_var", "--in", f"{open_sec}:end"))
+
+    def test_about_in_end_did_you_mean_closed_modules_and_privacy(self):
+        proj = self.root / "hints_proj"
+        proj.mkdir()
+        (proj / "_CoqProject").write_text("-Q . Presheaf\n")
+        (proj / "HigherUniverse.v").write_text(
+            "Module HigherUniverse.\n"
+            "  Definition separate : nat := 1.\n"
+            "  Definition Name : nat := 2.\n"
+            "End HigherUniverse.\n"
+        )
+        nerve = proj / "SetNerve.v"
+        nerve.write_text(
+            "From Presheaf Require HigherUniverse.\n"
+            "Module SetNerve.\n"
+            "  Local Definition secret : nat := 99.\n"
+            "  Definition Name : nat := 10.\n"
+            "  Definition alpha_item : nat := 1.\n"
+            "End SetNerve.\n"
+            "Module M1. Definition dup : nat := 1. End M1.\n"
+            "Module M2. Definition dup : nat := 2. End M2.\n"
+            "Module M3. Definition dup : nat := 3. End M3.\n"
+            "Module M4. Definition dup : nat := 4. End M4.\n"
+            "Module M5. Definition dup : nat := 5. End M5.\n"
+            "Module M6. Definition dup : nat := 6. End M6.\n"
+        )
+        self.invoke("check", str(nerve))
+
+        # Short name hidden behind closed Module suggests same-file match first, and suggested name works.
+        miss_name = self.invoke("about", "Name", "--in", f"{nerve}:end", ok=False)
+        self.assertIn("Name: not found\n  did you mean: SetNerve.Name, HigherUniverse.HigherUniverse.Name\n", miss_name)
+        resolved_name = self.invoke("about", "SetNerve.Name", "--in", f"{nerve}:end")
+        self.assertIn("Expands to: Constant Presheaf.SetNerve.SetNerve.Name", resolved_name)
+
+        # Single-qualified name from same-name nested module in another file suggests double-qualified name.
+        miss_other = self.invoke("about", "HigherUniverse.separate", "--in", f"{nerve}:end", ok=False)
+        self.assertIn(
+            "HigherUniverse.separate: not found\n  did you mean: HigherUniverse.HigherUniverse.separate\n",
+            miss_other,
+        )
+        resolved_other = self.invoke("about", "HigherUniverse.HigherUniverse.separate", "--in", f"{nerve}:end")
+        self.assertIn("Expands to: Constant Presheaf.HigherUniverse.HigherUniverse.separate", resolved_other)
+
+        # Fuzzy typo fallback suggests formatted candidate name.
+        miss_typo = self.invoke("about", "alpha_itm", "--in", f"{nerve}:end", ok=False)
+        self.assertIn("alpha_itm: not found\n  did you mean: SetNerve.alpha_item\n", miss_typo)
+
+        # Cap at 5 suggestions per missing target.
+        miss_dup = self.invoke("about", "dup", "--in", f"{nerve}:end", ok=False)
+        self.assertIn("dup: not found\n  did you mean: M1.dup, M2.dup, M3.dup, M4.dup, M5.dup\n", miss_dup)
+        self.assertNotIn("M6.dup", miss_dup)
+
+        # Local definition inside closed Module is NOT suggested.
+        miss_secret = self.invoke("about", "secret", "--in", f"{nerve}:end", ok=False)
+        self.assertEqual(miss_secret, "secret: not found\n")
+
+        # Missing symbol with no project matches prints only `<name>: not found` with no extra line.
+        miss_none = self.invoke("about", "TotallyAbsentSymbolXYZ", "--in", f"{nerve}:end", ok=False)
+        self.assertEqual(miss_none, "TotallyAbsentSymbolXYZ: not found\n")

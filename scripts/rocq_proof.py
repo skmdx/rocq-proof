@@ -32,8 +32,8 @@ from rocq_assumptions import (
 )
 from rocq_recovery import count_admitted, explain, format_timeout_command, pending_proof_name, timeout_context
 from rocq_source import (
-    SENTENCE_END, kernel_declaration_names, lemma_names, library_name, parse_trial, probe_offset,
-    selected_sources, strip_comments_and_strings, theorem_names,
+    SENTENCE_END, eof_import_header, kernel_declaration_names, lemma_names, library_name, parse_trial,
+    probe_offset, selected_sources, strip_comments_and_strings, theorem_names,
 )
 from rocq_diagnostics import (
     IDENTIFIER, Compilation, ProofError, Report, RocqTimeout, Step, Trial, bounded, byte_offset,
@@ -714,6 +714,64 @@ class Project:
                              f"{self.built} built, {self.reused} cached")
         return timings
 
+    def restore_compiled(self, target: Path) -> bool:
+        """Stage existing compiled objects for inspection only. Never publish them as verified."""
+        try:
+            graph = self.dependencies([target])
+            keys = self.cache_keys(graph)
+        except RocqTimeout:
+            raise
+        except ProofError:
+            # An unfinished file can still provide useful source signatures.
+            return False
+        src_mtime: dict[Path, int] = {}
+
+        def max_src_mtime(node: Path) -> int:
+            if node not in src_mtime:
+                src_mtime[node] = max(
+                    ((self.args.root / node).stat().st_mtime_ns, *(max_src_mtime(dep) for dep in graph[node])),
+                )
+            return src_mtime[node]
+
+        disk_copies: list[tuple[Path, Path]] = []
+        for src in graph:
+            if self.restore(src, keys[src]):
+                continue
+            obj = src.with_suffix(".vo")
+            original = self.args.root / obj
+            if not original.is_file() or original.stat().st_mtime_ns < max_src_mtime(src):
+                return False
+            disk_copies.append((original, self.tree / obj))
+        for original, dest in disk_copies:
+            shutil.copyfile(original, dest)
+        return True
+
+    def eof_compiled_context(
+        self,
+        target: Path,
+        data: bytes,
+        *,
+        extra_commands: Iterable[str] = (),
+    ) -> Path | None:
+        """Build a fast compiled-`.vo` context for `:end` queries when statically safe."""
+        header = eof_import_header(data.decode("utf-8"))
+        if header is None or not self.restore_compiled(target):
+            return None
+        extra_requires = _extract_requires(extra_commands)
+        if extra_requires:
+            deps_stub = Path(f"ProbeDeps{secrets.token_hex(8)}.v")
+            (self.tree / deps_stub).write_text("\n".join(extra_requires) + "\n")
+            try:
+                self.prepare(deps_stub)
+            finally:
+                (self.tree / deps_stub).unlink(missing_ok=True)
+        lib = library_name(target, self.args.maps)
+        prefix, _, module = lib.rpartition(".")
+        require_self = (f"From {prefix} " if prefix else "") + f"Require Import {module}."
+        context = Path(f"Inspect{secrets.token_hex(8)}.v")
+        (self.tree / context).write_text("\n".join([*header, require_self]) + "\n")
+        return context
+
     def prefix(self, target: Path, at: str | None, *, advance_bullet: bool = False) -> bytes:
         path = self.tree / target
         data = path.read_bytes()
@@ -964,9 +1022,9 @@ class Project:
             if self.args.timeout is None:
                 explain_timeout = None
             elif result.timeout:
-                explain_timeout = min(self.args.timeout, 10.0)
+                explain_timeout = min(self.args.timeout * 0.25, 5.0)
             else:
-                explain_timeout = max(0.0, self.args.timeout - compile_elapsed)
+                explain_timeout = min(max(0.0, self.args.timeout - compile_elapsed), 15.0)
             explain(self, target, staged, data, offset, result, output,
                     explain_timeout=explain_timeout, prefix_time=prefix_time)
             if pending and not output.proof:
@@ -1006,12 +1064,13 @@ class Project:
         if not (self.args.closed or closed_all):
             output.admitted = count_admitted(data)
 
-    def _probe_commands(self, target: Path, output: Report) -> None:
+    def _probe_commands(self, target: Path, output: Report, *, context: Path | None = None) -> None:
         commands = self.args.commands
         _reject_print_assumptions_commands(commands)
         keep_universes = any(
             PRINT_UNIVERSES_RE.search(strip_comments_and_strings(cmd)) for cmd in commands
         )
+        load_target = context or target
         remaining_tactics = self.args.tactics
         succeeded: list[str] = []
         outputs: list[str] = []
@@ -1032,7 +1091,7 @@ class Project:
 
                 timed_out = False
                 try:
-                    result = self._run_repl(target, script, marker)
+                    result = self._run_repl(load_target, script, marker)
                     raw, failed = result.stdout, bool(result.returncode)
                 except RocqTimeout as error:
                     if marker_text(marker) not in error.output:
@@ -1107,7 +1166,7 @@ class Project:
         if errors:
             raise ProofError("\n".join(errors))
 
-    def probe(self, target: Path, data: bytes, output: Report) -> None:
+    def probe(self, target: Path, data: bytes, output: Report, *, context: Path | None = None) -> None:
         offset = len(data)
         if self.args.at is None:
             result = self.compile(target)
@@ -1128,7 +1187,7 @@ class Project:
             output.goals = render_selected_goals(total, items)
             return
         if self.args.commands:
-            self._probe_commands(target, output)
+            self._probe_commands(target, output, context=context)
             return
         marker = new_marker()
         # A syntax error or timeout aborts rocq repl. Resume only untried
@@ -1479,15 +1538,32 @@ def run_file(job: Project, staged: list[Path]) -> None:
     if args.mode == "check" and args.slow:
         output.profile = {}
     try:
-        data = (job.prefix(target, args.at, advance_bullet=bool(args.tactics))
-                if args.mode == "probe" else path.read_bytes())
-        with output.phase("dependencies"):
-            job.prepare(target)
+        fast_context: Path | None = None
+        if (
+            args.mode == "probe"
+            and args.at == "end"
+            and args.commands
+            and not args.tactics
+            and not args.goals
+        ):
+            data = path.read_bytes()
+            probe_offset(data, args.at)
+            with output.phase("dependencies"):
+                fast_context = job.eof_compiled_context(target, data, extra_commands=args.commands)
+                if fast_context is None:
+                    data = job.prefix(target, args.at)
+                    job.prepare(target)
+        else:
+            data = (job.prefix(target, args.at, advance_bullet=bool(args.tactics))
+                    if args.mode == "probe" else path.read_bytes())
+            with output.phase("dependencies"):
+                job.prepare(target)
         if args.mode == "check":
             job.check(target, data, staged, output)
         else:
-            path.write_bytes(data)
-            job.probe(target, data, output)
+            if fast_context is None:
+                path.write_bytes(data)
+            job.probe(target, data, output, context=fast_context)
     except BrokenPipeError:
         raise
     except (OSError, ProofError, UnicodeError) as error:
