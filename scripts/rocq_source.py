@@ -91,6 +91,13 @@ EOF_UNSAFE_TOP_RE = re.compile(
     rf"|{VERNAC_MODS}Module\s+Import\b"
     rf")"
 )
+EOF_TOP_LOCAL_DEF_RE = re.compile(
+    rf"^(?:(?:Time|Timeout\s+\d+)\s+)*{VERNAC_MODS}(?:Program\s+)?"
+    r"(?:Definition|Lemma|Theorem|Fact|Remark|Corollary|Proposition|Property|Example|"
+    r"Fixpoint|CoFixpoint|Inductive|CoInductive|Variant|Record|Structure|Class|"
+    r"Axiom|Parameter|Conjecture)\b"
+)
+EOF_LOCAL_WHERE_RE = re.compile(r'\bwhere\s+"')
 LOCAL = re.compile(r"\bLocal\b|#\[[^\]]*\blocal\b")
 SEALED_MODULE_RE = re.compile(r"(?<!<):(?!=)")
 INTERFACES = {"Notation", "Infix", "Inductive", "CoInductive", "Variant", "Record", "Structure", "Class"}
@@ -208,7 +215,7 @@ def unclosed_scopes(source: str) -> list[tuple[str, str]]:
     return [(scope_kind, scope_name) for scope_kind, scope_name, _ in scopes]
 
 
-def eof_import_header(source: str) -> list[str] | None:
+def eof_import_header(source: str, *, allow_top_local_defs: bool = False) -> list[str] | None:
     """Return leading import/scope/option sentences when EOF can safely load a compiled `.vo`."""
     try:
         text = strip_comments_and_strings(source, strict=True)
@@ -246,7 +253,12 @@ def eof_import_header(source: str) -> list[str] | None:
                 continue
             return None
         if EOF_UNSAFE_TOP_RE.match(masked_stmt):
-            return None
+            if not (
+                allow_top_local_defs
+                and EOF_TOP_LOCAL_DEF_RE.match(masked_stmt)
+                and not EOF_LOCAL_WHERE_RE.search(masked_stmt)
+            ):
+                return None
         seen_body = True
         if match := DECLARATION_RE.match(text, begin, end.start()):
             _step_scope(scopes, text, match, end.start())
@@ -340,6 +352,17 @@ def kernel_declaration_names(text: str, library: str) -> list[str]:
         for kind, _, qualified, _, kernel_accessible, _, _, _ in _scan_declarations(text, library)
         if kernel_accessible and kind not in NON_KERNEL_KINDS
     ]
+
+
+def top_level_local_names(text: str, library: str) -> set[str]:
+    """Return unqualified names of top-level Local declarations hidden from `Require Import`."""
+    return {
+        qualified.rpartition(".")[2]
+        for _, module, qualified, _, _, local, _, _ in _scan_declarations(
+            text, library, public=True, include_local=True,
+        )
+        if local and module == library and qualified != "-"
+    }
 
 
 def candidates(

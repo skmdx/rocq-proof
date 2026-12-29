@@ -1,5 +1,6 @@
 """Inspect declarations and combine source matches with Rocq queries."""
 
+import difflib
 import secrets
 import re
 from collections import defaultdict
@@ -9,10 +10,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rocq_diagnostics import (
-    IDENTIFIER, ProofError, RocqTimeout, _compact_universe_constraints, compact_signature, qualified_names,
+    IDENTIFIER,
+    UNIVERSE_BLOCK_RE,
+    ProofError,
+    RocqTimeout,
+    _UNIVERSE_TOKEN_RE,
+    _compact_universe_constraints,
+    compact_signature,
+    qualified_names,
 )
 from rocq_recovery import suggestions
-from rocq_source import SENTENCE_END, candidates, library_name, logical_prefix, probe_offset, strip_comments_and_strings
+from rocq_source import (
+    SENTENCE_END,
+    candidates,
+    eof_import_header,
+    library_name,
+    logical_prefix,
+    probe_offset,
+    strip_comments_and_strings,
+    top_level_local_names,
+)
 
 if TYPE_CHECKING:
     from rocq_proof import Project
@@ -525,12 +542,18 @@ def _format_about_candidate(
     full = item["name"]
     if target_file is not None and item["file"] == str(target_file) and file_lib and full.startswith(file_lib + "."):
         short = full[len(file_lib) + 1:]
-        return short if short != query_name else full
+        if short != query_name:
+            return short
     if prefix := logical_prefix(Path(item["file"]), maps):
         if full.startswith(prefix + "."):
             short = full[len(prefix) + 1:]
-            return short if short != query_name else full
+            if short != query_name:
+                return short
     return full
+
+
+def _format_about_suggestion(display: str, item: dict) -> str:
+    return f"{display} (local)" if item.get("local") else display
 
 
 def _about_suggestions(
@@ -543,44 +566,168 @@ def _about_suggestions(
         return []
     file_lib = library_name(target_file, maps) if target_file is not None else None
     target_str = str(target_file) if target_file is not None else None
-    suffix = "." + name
-    same_file: list[str] = []
-    other_files: list[str] = []
     by_name: dict[str, dict] = {}
-    for item in project_candidates:
-        full = item["name"]
-        if full == "-":
-            continue
-        by_name.setdefault(full, item)
-        if ("." + full).endswith(suffix):
-            display = _format_about_candidate(item, name, target_file, file_lib, maps)
-            if display != name:
-                if target_str is not None and item["file"] == target_str:
-                    same_file.append(display)
-                else:
-                    other_files.append(display)
-    same_file.sort(key=lambda d: (d.count("."), len(d)))
-    other_files.sort(key=lambda d: (d.count("."), len(d)))
-
     ranked: list[str] = []
     seen: set[str] = set()
-    for display in (*same_file, *other_files):
-        if display not in seen:
-            seen.add(display)
-            ranked.append(display)
-            if len(ranked) == 5:
-                return ranked
 
-    for entry in suggestions(name, project_candidates):
+    def add(display: str, item: dict) -> bool:
+        if display == name or display in seen:
+            return False
+        seen.add(display)
+        ranked.append(_format_about_suggestion(display, item))
+        return len(ranked) == 5
+
+    if "." in name:
+        mod_part, _, leaf = name.rpartition(".")
+        mod_token = f".{mod_part}."
+        suffix = f".{name}"
+        leaf_suffix = f".{leaf}"
+        leaf_cf = leaf.casefold()
+        matcher = difflib.SequenceMatcher(b=leaf_cf)
+        exact_hits: list[tuple[tuple, str, dict]] = []
+        same_mod_hits: list[tuple[tuple, str, dict]] = []
+        leaf_hits: list[tuple[tuple, str, dict]] = []
+        for item in project_candidates:
+            full = item["name"]
+            if full == "-":
+                continue
+            by_name.setdefault(full, item)
+            display = _format_about_candidate(item, name, target_file, file_lib, maps)
+            if display == name:
+                continue
+            is_local = 1 if item.get("local") else 0
+            same_file_rank = 0 if (target_str is not None and item["file"] == target_str) else 1
+            if ("." + full).endswith(suffix):
+                exact_hits.append(((is_local, same_file_rank, display.count("."), len(display), display), display, item))
+                continue
+            if mod_token in f".{full}":
+                mod_path, _, cand_leaf = full.rpartition(".")
+                cand_cf = cand_leaf.casefold()
+                mod_close = 0 if (mod_path == mod_part or mod_path.endswith("." + mod_part)) else 1
+                if cand_cf == leaf_cf:
+                    key = (0, is_local, mod_close, same_file_rank, display.count("."), len(display), display)
+                    same_mod_hits.append((key, display, item))
+                elif leaf_cf in cand_cf:
+                    key = (
+                        1, is_local, len(cand_cf) - len(leaf_cf), mod_close,
+                        same_file_rank, display.count("."), len(display), display,
+                    )
+                    same_mod_hits.append((key, display, item))
+                else:
+                    matcher.set_seq1(cand_cf)
+                    is_sub = len(cand_cf) >= 3 and cand_cf in leaf_cf
+                    if is_sub or matcher.quick_ratio() >= 0.5:
+                        score = matcher.ratio()
+                        if is_sub or score >= 0.5:
+                            key = (
+                                2, -score, is_local, mod_close,
+                                same_file_rank, display.count("."), len(display), display,
+                            )
+                            same_mod_hits.append((key, display, item))
+                continue
+            if ("." + full).endswith(leaf_suffix):
+                leaf_hits.append(((is_local, same_file_rank, display.count("."), len(display), display), display, item))
+
+        exact_hits.sort(key=lambda entry: entry[0])
+        same_mod_hits.sort(key=lambda entry: entry[0])
+        leaf_hits.sort(key=lambda entry: entry[0])
+        for group in (exact_hits, same_mod_hits, leaf_hits):
+            for _, display, item in group:
+                if add(display, item):
+                    return ranked
+
+        fuzzy_pool = project_candidates
+    else:
+        suffix = "." + name
+        same_file_pub: list[tuple[tuple, str, dict]] = []
+        other_file_pub: list[tuple[tuple, str, dict]] = []
+        exact_local: list[tuple[tuple, str, dict]] = []
+        fuzzy_pool = []
+        for item in project_candidates:
+            full = item["name"]
+            if full == "-":
+                continue
+            by_name.setdefault(full, item)
+            is_local = bool(item.get("local"))
+            if not is_local:
+                fuzzy_pool.append(item)
+            if ("." + full).endswith(suffix):
+                display = _format_about_candidate(item, name, target_file, file_lib, maps)
+                if display == name:
+                    continue
+                same_file = target_str is not None and item["file"] == target_str
+                if is_local:
+                    key = (0 if same_file else 1, display.count("."), len(display), display)
+                    exact_local.append((key, display, item))
+                elif same_file:
+                    same_file_pub.append(((display.count("."), len(display), display), display, item))
+                else:
+                    other_file_pub.append(((display.count("."), len(display), display), display, item))
+
+        same_file_pub.sort(key=lambda entry: entry[0])
+        other_file_pub.sort(key=lambda entry: entry[0])
+        exact_local.sort(key=lambda entry: entry[0])
+        for group in (same_file_pub, other_file_pub, exact_local):
+            for _, display, item in group:
+                if add(display, item):
+                    return ranked
+
+    for entry in suggestions(name, fuzzy_pool):
         full = entry.partition(" ")[0]
         if item := by_name.get(full):
             display = _format_about_candidate(item, name, target_file, file_lib, maps)
-            if display != name and display not in seen:
-                seen.add(display)
-                ranked.append(display)
-                if len(ranked) == 5:
-                    break
+            if add(display, item):
+                break
     return ranked
+
+
+_TRAILING_CONSTRAINTS_RE = re.compile(r"\s*(\(\*(?:(?!\*\)|\(\*)[\s\S])*?\*\))\s*$")
+
+
+def _compress_universe_list(inner: str) -> str:
+    flat = " ".join(inner.split())
+    tokens = _UNIVERSE_TOKEN_RE.findall(flat)
+    if len(flat) <= 80 and len(tokens) <= 8:
+        return flat
+    if len(tokens) > 4:
+        return f"{' '.join(tokens[:3])} … ({len(tokens) - 4} more) … {tokens[-1]}"
+    if len(tokens) >= 3:
+        return f"{tokens[0]} … ({len(tokens) - 2} more) … {tokens[-1]}"
+    return f"{flat[:40]} … {flat[-20:]}" if len(flat) > 80 else flat
+
+
+def _compress_brief_universes(text: str) -> str:
+    """Compress huge `@{...}` universe instance lists while leaving short lists intact."""
+    if "@{" not in text:
+        return text
+    return UNIVERSE_BLOCK_RE.sub(lambda match: f"@{{{_compress_universe_list(match[1])}}}", text)
+
+
+def _compact_brief_constraints(block: str) -> str:
+    """Compact and bound a trailing `(* ... *)` universe constraints block separately from the signature."""
+    stripped = block.strip()
+    if stripped.startswith("(*") and stripped.endswith("*)"):
+        body = stripped[2:-2]
+        if "|=" in body:
+            lhs, _, rhs = body.partition("|=")
+            lhs_compact = _compress_universe_list(lhs)
+            rhs_lines = [line.strip() for line in rhs.splitlines() if line.strip()]
+            if len(rhs_lines) > 5:
+                rhs_compact = " ".join([
+                    *rhs_lines[:3],
+                    f"… ({len(rhs_lines) - 5} more constraint lines) …",
+                    *rhs_lines[-2:],
+                ])
+            else:
+                rhs_compact = " ".join(rhs_lines)
+            if len(rhs_compact) > 200:
+                rhs_compact = rhs_compact[:100] + " … " + rhs_compact[-80:]
+            prefix = f"{lhs_compact} |=" if lhs_compact else "|="
+            return f"(* {prefix} {rhs_compact} *)" if rhs_compact else f"(* {prefix} *)"
+    compacted = " ".join(_compact_universe_constraints(block).split())
+    if len(compacted) > 280:
+        return compacted[:140] + " … " + compacted[-100:]
+    return compacted
 
 
 def _group_wrapped_lines(text: str) -> list[str]:
@@ -613,10 +760,23 @@ def brief_about(info: str) -> str:
         ]
         return "\n".join(out) if out else "\n".join(head_lines)
 
-    sig = " ".join(_compact_universe_constraints(head).split())
+    sig_raw = head
+    constraints_raw: str | None = None
+    if match := _TRAILING_CONSTRAINTS_RE.search(head):
+        if head[:match.start()].strip():
+            sig_raw = head[:match.start()]
+            constraints_raw = match[1]
+
+    sig = " ".join(_compress_brief_universes(sig_raw).split())
     if len(sig) > 600:
-        sig = sig[:420] + " … " + sig[-160:]
+        prefix, sep_colon, body = sig.partition(" : ")
+        if sep_colon and len(prefix) > 360:
+            sig = f"{prefix[:200]} … {prefix[-60:]} : {body}"
+        if len(sig) > 600:
+            sig = sig[:420] + " … " + sig[-160:]
     out = [sig]
+    if constraints_raw is not None:
+        out.append(_compact_brief_constraints(constraints_raw))
     meta_entries = _group_wrapped_lines(tail) if sep else []
     arguments_lines: list[str] = []
     declared_lines: list[str] = []
@@ -644,8 +804,29 @@ def about(job: "Project", staged: list[Path]) -> None:
     args = job.args
     brief = bool(getattr(args, "brief", False))
     file_context: Path | None = None
+    resolved_answers: list[tuple[str, str | None]] | None = None
     if args.file:
-        file_context = _prepare_file_context(job, args.file, args.at)
+        if args.at == "end":
+            data = (job.tree / args.file).read_bytes()
+            probe_offset(data, args.at)
+            file_context = job.eof_compiled_context(args.file, data)
+            if file_context is None and args.targets:
+                text = data.decode("utf-8")
+                header = eof_import_header(text, allow_top_local_defs=True)
+                if header is not None:
+                    lib = library_name(args.file, args.maps)
+                    top_locals = top_level_local_names(text, lib)
+                    if not any(target in top_locals for target in args.targets) and job.restore_compiled(args.file):
+                        prefix, _, module = lib.rpartition(".")
+                        require_self = (f"From {prefix} " if prefix else "") + f"Require Import {module}."
+                        relaxed_context = environment(job, [*header, require_self])
+                        relaxed_answers = describe(
+                            job, relaxed_context, list(args.targets), standard=False, universes=args.universes,
+                        )
+                        if all(info for _, info in relaxed_answers):
+                            resolved_answers = relaxed_answers
+        if file_context is None and resolved_answers is None:
+            file_context = _prepare_file_context(job, args.file, args.at)
         items = []
     else:
         items = list(candidates(job.tree, staged, args.maps))
@@ -704,8 +885,11 @@ def about(job: "Project", staged: list[Path]) -> None:
             found_count += 1
 
     if remaining:
-        context = file_context or prelude(job, inspect=True)
-        answers = describe(job, context, remaining, standard=not args.file, universes=args.universes)
+        if resolved_answers is not None:
+            answers = resolved_answers
+        else:
+            context = file_context or prelude(job, inspect=True)
+            answers = describe(job, context, remaining, standard=not args.file, universes=args.universes)
         failed = any(not info and name not in local_notation for name, info in answers)
         project_candidates: list[dict] | None = None
         try:
@@ -718,7 +902,7 @@ def about(job: "Project", staged: list[Path]) -> None:
                     lines = [f"{name}: not found"]
                     if project_candidates is None:
                         project_candidates = list(
-                            candidates(job.tree, staged, args.maps, public=True, include_local=False)
+                            candidates(job.tree, staged, args.maps, public=True, include_local=True)
                         )
                     if hints := _about_suggestions(name, project_candidates, args.file, args.maps):
                         lines.append(f"  did you mean: {', '.join(hints)}")
