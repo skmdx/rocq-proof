@@ -366,6 +366,188 @@ class GraphTest(ProofCLI):
             self.invoke("verify", "theories/Extra/NotationsOnly.v", "--closed-all", "theories/Extra/NotationsOnly.v", ok=False),
         )
 
+    def test_concurrent_shared_cache_single_flight_build_lock(self):
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+
+        slow = self.root / "Slow.v"
+        slow.write_text("Theorem slow_ok : True. Proof. do 3000000 idtac. exact I. Qed.\n")
+        with (
+            tempfile.TemporaryDirectory(dir=self.root) as scratch1,
+            tempfile.TemporaryDirectory(dir=self.root) as scratch2,
+        ):
+            p1 = subprocess.Popen(
+                [sys.executable, TOOL, "verify", "Slow.v"],
+                cwd=self.root,
+                env=dict(self.env, SCRATCH_DIR=scratch1),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            p2 = subprocess.Popen(
+                [sys.executable, TOOL, "verify", "Slow.v"],
+                cwd=self.root,
+                env=dict(self.env, SCRATCH_DIR=scratch2),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            out1, _ = p1.communicate(timeout=60)
+            out2, _ = p2.communicate(timeout=60)
+            self.assertEqual(p1.returncode, 0, out1)
+            self.assertEqual(p2.returncode, 0, out2)
+            self.assertEqual(list(Path(scratch1).iterdir()), [])
+            self.assertEqual(list(Path(scratch2).iterdir()), [])
+
+        outputs = [out1, out2]
+        built_counts = sum("1 built, 0 cached" in out for out in outputs)
+        cached_counts = sum("0 built, 1 cached" in out for out in outputs)
+        self.assertEqual((built_counts, cached_counts), (1, 1), outputs)
+
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        lock_files = list((cache / proof.LOCK_DIR).glob("*.lock"))
+        self.assertEqual(len(lock_files), 1)
+        status = proof.cache_status(cache)
+        self.assertEqual(status.vo_count, 1)
+
+    def test_closed_all_excludes_external_module_aliases_and_retains_functors_and_sealed(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+
+        (self.root / "_CoqProject").write_text("-Q theories Demo\n")
+        theories = self.root / "theories"
+        theories.mkdir()
+        (theories / "Other.v").write_text(
+            "Axiom ext_ax : nat.\n"
+            "Module Type Sig.\n"
+            "  Parameter p : nat.\n"
+            "End Sig.\n"
+            "Module Impl.\n"
+            "  Definition p := 1.\n"
+            "  Definition uses_ax := ext_ax.\n"
+            "  Inductive OInd := oc1 | oc2.\n"
+            "  Record ORec := { of1 : nat }.\n"
+            "  #[projections(primitive)] Record OPRec := { opf1 : nat }.\n"
+            "End Impl.\n"
+            "Module Fun (X : Sig).\n"
+            "  Definition fx := X.p.\n"
+            "  Inductive FInd := fc1.\n"
+            "End Fun.\n"
+            "Module BadFun (X : Sig).\n"
+            "  Definition bad_fx := ext_ax + X.p.\n"
+            "End BadFun.\n"
+            "Module BadImpl.\n"
+            "  Definition p := ext_ax.\n"
+            "End BadImpl.\n"
+        )
+        (theories / "Main.v").write_text(
+            "From Demo Require Other.\n"
+            "Module Orig.\n"
+            "  Definition x := 1.\n"
+            "  Inductive LInd := lc1.\n"
+            "  Record LRec := { lf1 : nat }.\n"
+            "End Orig.\n"
+            "Module LocalAlias := Orig.\n"
+            "Include Orig.\n"
+            "Module ExtAlias := Other.Impl.\n"
+            "Include Other.Impl.\n"
+            "Module Arg.\n"
+            "  Definition p := 2.\n"
+            "End Arg.\n"
+            "Module FunApp := Other.Fun Arg.\n"
+            "Module Sealed : Other.Sig with Definition p := 1 := Other.Impl.\n"
+            "Definition use_alias := ExtAlias.p + Orig.x.\n"
+        )
+
+        allow_kernel = ("--allow-kernel-axiom", "Demo.Other.ext_ax")
+        # External pure aliases (Module ExtAlias := Other.Impl. and Include Other.Impl.) must be excluded,
+        # so Main.v passes --closed-all with zero axioms even though Other.Impl.uses_ax depends on ext_ax.
+        scoped = self.invoke("verify", "theories/Main.v", "--closed-all", *allow_kernel)
+        self.assertIn("closed assumptions verified:", scoped)
+        self.assertIn("declarations (axioms: <none>)", scoped)
+
+        chk = self.invoke("check", "theories/Main.v", "--closed-all", *allow_kernel)
+        self.assertIn("closed assumptions verified:", chk)
+        self.assertIn("declarations (axioms: <none>)", chk)
+
+        args = proof.arguments(["verify", "--root", str(self.root), "theories/Main.v", "--closed-all"])
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        with tempfile.TemporaryDirectory(dir=self.tmpdir) as ws:
+            tree = Path(ws)
+            proof.stage(args.root, tree, args.maps)
+            job = proof.Project(tree, cache, args)
+            graph = job.dependencies([Path("theories/Main.v")])
+            job.build_graph(graph, audit_assumptions=True)
+            per_file = job.all_declarations([Path("theories/Other.v"), Path("theories/Main.v")])
+
+        main_decls = per_file[Path("theories/Main.v")]
+        other_decls = per_file[Path("theories/Other.v")]
+        self.assertEqual(len(main_decls), len(set(main_decls)))
+        for expected in (
+            "Demo.Main.Orig.x",
+            "Demo.Main.Orig.LInd",
+            "Demo.Main.Orig.lc1",
+            "Demo.Main.Orig.LRec",
+            "Demo.Main.Orig.lf1",
+            "Demo.Main.Arg.p",
+            "Demo.Main.FunApp.fx",
+            "Demo.Main.FunApp.FInd",
+            "Demo.Main.FunApp.fc1",
+            "Demo.Main.Sealed.p",
+            "Demo.Main.use_alias",
+        ):
+            self.assertIn(expected, main_decls)
+        for excluded in (
+            "Demo.Main.LocalAlias.x",
+            "Demo.Main.x",
+            "Demo.Main.LocalAlias.LInd",
+            "Demo.Main.ExtAlias.p",
+            "Demo.Main.ExtAlias.uses_ax",
+            "Demo.Main.ExtAlias.OInd",
+            "Demo.Main.ExtAlias.opf1",
+            "Demo.Main.p",
+            "Demo.Main.uses_ax",
+        ):
+            self.assertNotIn(excluded, main_decls)
+
+        # Across-file verify --closed-all counts canonical declarations once without duplicating aliased Other.Impl.
+        both = self.invoke(
+            "verify", "theories/Other.v", "theories/Main.v", "--closed-all",
+            "--allow-axiom", "Demo.Other.ext_ax",
+        )
+        expected_total = len(dict.fromkeys([*other_decls, *main_decls]))
+        self.assertIn(
+            f"closed assumptions verified: {expected_total} declarations (axioms: Demo.Other.ext_ax)",
+            both,
+        )
+
+        # Functor applications and sealed modules originating in the target file are STILL audited for axioms.
+        (theories / "BadFunUse.v").write_text(
+            "From Demo Require Other.\n"
+            "Module Arg. Definition p := 1. End Arg.\n"
+            "Module BadApp := Other.BadFun Arg.\n"
+        )
+        bad_fun = self.invoke("check", "theories/BadFunUse.v", "--closed-all", *allow_kernel, ok=False)
+        self.assertIn("Demo.BadFunUse.BadApp.bad_fx", bad_fun)
+        self.assertIn("Demo.Other.ext_ax", bad_fun)
+
+        (theories / "BadSealedUse.v").write_text(
+            "From Demo Require Other.\n"
+            "Module BadSealed : Other.Sig with Definition p := Other.ext_ax := Other.BadImpl.\n"
+        )
+        bad_sealed = self.invoke("check", "theories/BadSealedUse.v", "--closed-all", *allow_kernel, ok=False)
+        self.assertIn("Demo.BadSealedUse.BadSealed.p", bad_sealed)
+        self.assertIn("Demo.Other.ext_ax", bad_sealed)
+
     def test_verify_closed_and_outline_include_section_declarations(self):
         # All theorems/corollaries inside a Section.
         sec_only = self.root / "SecOnly.v"

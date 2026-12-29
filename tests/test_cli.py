@@ -172,6 +172,67 @@ class KernelContextTest(unittest.TestCase):
                 proof.use_lsp(types.SimpleNamespace(**{**vars(base), "allow_kernel_axiom": ["Dep.ax"]}))
             )
 
+    def test_declaration_alias_queries_and_canonical_filtering(self):
+        marker = "RocqProofAliasMarker"
+        q = assumptions.DeclarationAliasQueries(
+            marker,
+            ("Demo.Main",),
+            ("Demo.Main.Orig.x", "Demo.Main.LocalAlias.x", "Demo.Main.ExtAlias.p", "Demo.Main.FunApp.fx"),
+        )
+        cmd_text = q.commands()
+        self.assertIn("Require Demo.Main.", cmd_text)
+        self.assertIn("Locate Demo.Main.LocalAlias.x.", cmd_text)
+        self.assertIn("Locate Demo.Main.ExtAlias.p.", cmd_text)
+
+        log = (
+            "Warning: prelude notice\n"
+            f"{diagnostics.marker_text(marker)}\n"
+            "Constant Demo.Main.Orig.x (shorter name to refer to it in current context is Main.Orig.x)\n"
+            "Constant Demo.Main.LocalAlias.x (syntactically equal to Demo.Main.Orig.x) "
+            "(shorter name to refer to it in current context is Main.LocalAlias.x) (alias of Main.Orig.x)\n"
+            "Inductive Demo.Main.LocalAlias.T (syntactically equal to Demo.Main.Orig.T) (alias of Main.Orig.T)\n"
+            "Constructor Demo.Main.LocalAlias.c1 (syntactically equal to Demo.Main.Orig.c1)\n"
+            "Constant Demo.Main.ExtAlias.p (syntactically equal to Demo.Other.Impl.p) (alias of Other.Impl.p)\n"
+            "Constant Demo.Main.PrefixAlias.y (syntactically equal to Demo.Main_extra.y)\n"
+            "Constant Demo.Main.FunApp.fx (shorter name to refer to it in current context is Main.FunApp.fx)\n"
+            "Module Demo.Main.ExtAlias (syntactically equal to Demo.Other.Impl)\n"
+        )
+        aliases = q.parse(log)
+        self.assertEqual(aliases, {
+            "Demo.Main.LocalAlias.x": "Demo.Main.Orig.x",
+            "Demo.Main.LocalAlias.T": "Demo.Main.Orig.T",
+            "Demo.Main.LocalAlias.c1": "Demo.Main.Orig.c1",
+            "Demo.Main.ExtAlias.p": "Demo.Other.Impl.p",
+            "Demo.Main.PrefixAlias.y": "Demo.Main_extra.y",
+        })
+        with self.assertRaises(assumptions.ProofError):
+            q.parse("missing marker output")
+
+        filtered = assumptions.filter_canonical_declarations(
+            [
+                "Demo.Main.LocalAlias.x",
+                "Demo.Main.Orig.x",
+                "Demo.Main.LocalAlias.T",
+                "Demo.Main.LocalAlias.c1",
+                "Demo.Main.ExtAlias.p",
+                "Demo.Main.PrefixAlias.y",
+                "Demo.Main.FunApp.fx",
+            ],
+            ["Demo.Main.Orig.x", "Demo.Main.loc_only"],
+            "Demo.Main",
+            aliases,
+        )
+        self.assertEqual(
+            filtered,
+            [
+                "Demo.Main.Orig.x",
+                "Demo.Main.Orig.T",
+                "Demo.Main.Orig.c1",
+                "Demo.Main.FunApp.fx",
+                "Demo.Main.loc_only",
+            ],
+        )
+
 
 class ProbeCommandsUnitTest(unittest.TestCase):
     def _make_job(self, root: Path, commands: list[str], tactics: list[str] | None = None):
@@ -351,30 +412,30 @@ class ProbeCommandsUnitTest(unittest.TestCase):
             self.assertEqual(str(query_ctx.exception), "timeout after 30.0s while loading prefix Example.v")
             self.assertNotIn("RocqProof", str(query_ctx.exception))
 
-            # A -e command timeout after the start marker reports the command cleanly and continues.
+            # A -e command timeout after the start marker short-circuits without spawning
+            # another rocq repl process, preserves prior succeeded outputs, and notes skipped -e.
             calls = 0
 
             def fake_cmd_timeout(target, script, marker):
                 nonlocal calls
                 calls += 1
-                if calls == 1:
-                    out = (
-                        f"{diagnostics.marker_text(marker)}\n"
-                        "nat\n     : Set\n"
-                        f"{diagnostics.marker_text(marker + 'Next')}\n"
-                    ).encode()
-                    raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
-                return subprocess.CompletedProcess(
-                    ["rocq"], 0,
-                    stdout=f"{diagnostics.marker_text(marker)}\nbool\n     : Set\n",
-                )
+                out = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                ).encode()
+                raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
 
             job._run_repl = fake_cmd_timeout
             report = diagnostics.Report("probe", "Example.v")
             with self.assertRaises(diagnostics.ProofError) as cmd_ctx:
                 job._probe_commands(Path("Example.v"), report)
-            self.assertEqual(str(cmd_ctx.exception), "-e 2 (do 10000000 idtac.): timeout after 30.0s")
-            self.assertEqual(report.outputs, ["nat\n     : Set", "bool\n     : Set"])
+            self.assertEqual(calls, 1)
+            self.assertEqual(
+                str(cmd_ctx.exception),
+                "-e 2 (do 10000000 idtac.): timeout after 30.0s\n-e 3 (Check bool.): skipped after timeout",
+            )
+            self.assertEqual(report.outputs, ["nat\n     : Set"])
             self.assertNotIn("RocqProof", str(cmd_ctx.exception))
 
             # Project.run honors explicit label and defaults to args[-1].
@@ -388,6 +449,99 @@ class ProbeCommandsUnitTest(unittest.TestCase):
                 with self.assertRaises(diagnostics.RocqTimeout) as default_lbl:
                     job.run("compile", "Example.v")
                 self.assertEqual(str(default_lbl.exception), "timeout after 30.0s: rocq compile Example.v")
+
+    def test_probe_e_timeout_short_circuits_remaining_commands_while_errors_continue(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+
+            # Multiple remaining -e commands after a timeout emit a range skipped note and stop in 1 call.
+            job = self._make_job(root, ["Check nat.", "do 99 idtac.", "Check bool.", "Check Prop."])
+            calls = 0
+
+            def timeout_second(target, script, marker):
+                nonlocal calls
+                calls += 1
+                out = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                ).encode()
+                raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
+
+            job._run_repl = timeout_second
+            report = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx:
+                job._probe_commands(Path("Example.v"), report)
+            self.assertEqual(calls, 1)
+            self.assertEqual(report.outputs, ["nat\n     : Set"])
+            self.assertEqual(
+                str(ctx.exception),
+                "-e 2 (do 99 idtac.): timeout after 30.0s\n-e 3..4: skipped after timeout",
+            )
+
+            # Timeout on the final -e command appends no skipped note.
+            job_last = self._make_job(root, ["Check nat.", "do 99 idtac."])
+            calls = 0
+            job_last._run_repl = timeout_second
+            report_last = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx_last:
+                job_last._probe_commands(Path("Example.v"), report_last)
+            self.assertEqual(calls, 1)
+            self.assertEqual(report_last.outputs, ["nat\n     : Set"])
+            self.assertEqual(str(ctx_last.exception), "-e 2 (do 99 idtac.): timeout after 30.0s")
+
+            # Timeout with remaining --try tactics also skips tactics without spawning another repl.
+            job_try = self._make_job(root, ["do 99 idtac.", "Check nat.", "Check bool."], tactics=["exact I."])
+            try_calls = 0
+
+            def timeout_first(target, script, marker):
+                nonlocal try_calls
+                try_calls += 1
+                out = f"{diagnostics.marker_text(marker)}\n".encode()
+                raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
+
+            job_try._run_repl = timeout_first
+            report_try = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx_try:
+                job_try._probe_commands(Path("Example.v"), report_try)
+            self.assertEqual(try_calls, 1)
+            self.assertEqual(report_try.outputs, [])
+            self.assertEqual(
+                str(ctx_try.exception),
+                "-e 1 (do 99 idtac.): timeout after 30.0s\n-e 2..3: skipped after timeout\n--try: skipped after timeout",
+            )
+
+            # Non-timeout error continues to subsequent -e commands, then timeout short-circuits the tail.
+            job_mixed = self._make_job(root, ["Check bad.", "Check nat.", "do 99 idtac.", "Check bool."])
+            mixed_calls = 0
+
+            def error_then_timeout(target, script, marker):
+                nonlocal mixed_calls
+                mixed_calls += 1
+                if mixed_calls == 1:
+                    return subprocess.CompletedProcess(
+                        ["rocq"], 1,
+                        stdout=f"{diagnostics.marker_text(marker)}\nError: bad not found.\n",
+                    )
+                out = (
+                    f"{diagnostics.marker_text(marker)}\n"
+                    "nat\n     : Set\n"
+                    f"{diagnostics.marker_text(marker + 'Next')}\n"
+                ).encode()
+                raise diagnostics.RocqTimeout(f"timeout after 30.0s: rocq repl prefix {target}", out)
+
+            job_mixed._run_repl = error_then_timeout
+            report_mixed = diagnostics.Report("probe", "Example.v")
+            with self.assertRaises(diagnostics.ProofError) as ctx_mixed:
+                job_mixed._probe_commands(Path("Example.v"), report_mixed)
+            self.assertEqual(mixed_calls, 2)
+            self.assertEqual(report_mixed.outputs, ["nat\n     : Set"])
+            self.assertEqual(
+                str(ctx_mixed.exception),
+                "-e 1 (Check bad.): Error: bad not found.\n"
+                "-e 3 (do 99 idtac.): timeout after 30.0s\n"
+                "-e 4 (Check bool.): skipped after timeout",
+            )
 
     def test_probe_commands_rejects_print_assumptions_before_repl(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
@@ -1964,6 +2118,99 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 finally:
                     os.chdir(old_cwd)
 
+    def test_stop_arguments_accept_all_and_coq_options(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            proj = base / "proj"
+            sub = proj / "sub"
+            sub.mkdir(parents=True)
+
+            # stop --all sets root=None without calling project_root (even with missing --root or -Q).
+            with patch.object(proof, "project_root", side_effect=AssertionError("project_root must not run")):
+                args_all = proof.arguments(["stop", "--all"])
+                self.assertEqual(args_all.mode, "stop")
+                self.assertTrue(args_all.all)
+                self.assertIsNone(args_all.root)
+
+                args_all_flags = proof.arguments([
+                    "stop", "--all", "--root", str(base / "nonexistent"),
+                    "-Q", "theories", "Demo", "--arg", "-noinit",
+                ])
+                self.assertTrue(args_all_flags.all)
+                self.assertIsNone(args_all_flags.root)
+                self.assertEqual(args_all_flags.cli_maps, [("-Q", "theories", "Demo")])
+                self.assertEqual(args_all_flags.cli_args, ["-noinit"])
+
+            # stop accepts -Q/-R/--arg harmlessly and uses cli_maps to discover root when _CoqProject is absent.
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(sub)
+                args_q = proof.arguments([
+                    "stop", "-Q", str(proj), "Demo", "-R", str(base / "ext"), "Ext", "--arg", "-impredicative-set",
+                ])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(args_q.mode, "stop")
+            self.assertFalse(args_q.all)
+            self.assertEqual(args_q.root, proj)
+            self.assertEqual(args_q.cli_maps, [("-Q", str(proj), "Demo"), ("-R", str(base / "ext"), "Ext")])
+            self.assertEqual(args_q.cli_args, ["-impredicative-set"])
+
+    def test_main_lsp_fallback_and_stop_dispatch(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            (base / "Example.v").write_text("Theorem ok : True. exact I. Qed.\n")
+            cache = base / "cache"
+            fake_session = types.ModuleType("rocq_session")
+
+            # When use_lsp(args) is True and rocq_session.run returns False, main() falls back to batch run_file().
+            session_calls = []
+
+            def fallback_run(args):
+                session_calls.append(args.mode)
+                return False
+
+            setattr(fake_session, "run", fallback_run)
+            out_buf = io.StringIO()
+            with (
+                patch.dict(sys.modules, {"rocq_session": fake_session}),
+                patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache)}, clear=False),
+                patch.object(proof, "use_lsp", return_value=True),
+                patch.object(sys, "argv", ["rocq-proof", "check", "--root", str(base), "Example.v"]),
+                patch.object(sys, "stdout", out_buf),
+            ):
+                proof.main()
+            self.assertEqual(session_calls, ["check"])
+            self.assertIn("checked Example.v", out_buf.getvalue())
+            self.assertNotIn("(rocq-lsp)", out_buf.getvalue())
+
+            # When rocq_session.run returns None, main() returns without invoking batch run_file().
+            setattr(fake_session, "run", lambda args: session_calls.append(f"handled:{args.mode}") or None)
+            with (
+                patch.dict(sys.modules, {"rocq_session": fake_session}),
+                patch.object(proof, "use_lsp", return_value=True),
+                patch.object(proof, "run_file", side_effect=AssertionError("run_file must not run")),
+                patch.object(sys, "argv", ["rocq-proof", "check", "--root", str(base), "Example.v"]),
+            ):
+                proof.main()
+            self.assertEqual(session_calls[-1], "handled:check")
+
+            # stop returns directly after rocq_session.run(args) even if it returns False.
+            stop_seen = []
+
+            def stop_run(args):
+                stop_seen.append((args.mode, args.all, args.root))
+                return False
+
+            setattr(fake_session, "run", stop_run)
+            with (
+                patch.dict(sys.modules, {"rocq_session": fake_session}),
+                patch.object(proof, "stage", side_effect=AssertionError("stage must not run for stop")),
+                patch.object(sys, "argv", ["rocq-proof", "stop", "--all"]),
+            ):
+                proof.main()
+            self.assertEqual(stop_seen, [("stop", True, None)])
+
     def test_kernel_flags_filter_unsafe_and_non_kernel_options(self):
         with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
             base = Path(ws).resolve()
@@ -2946,6 +3193,101 @@ class CachePruneUnitTest(unittest.TestCase):
             finally:
                 os.close(session_fd)
 
+    def test_cache_build_lock_wait_timeout_rebuild_bypass_and_prune_lock_dir(self):
+        import threading
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            cache = root / "cache"
+            cache.mkdir(mode=0o700)
+            src = Path("Example.v")
+            (root / src).write_text("Theorem ok : True. exact I. Qed.\n")
+            key = "f" * 64
+            lock_dir = cache / proof.LOCK_DIR
+            lock_dir.mkdir(mode=0o700)
+            lock_file = lock_dir / f"{key}.lock"
+            lock_file.touch()
+
+            # cache_status never counts .locks/ entries as .vo objects.
+            status = proof.cache_status(cache)
+            self.assertEqual(status.vo_count, 0)
+            self.assertEqual(status.vo_bytes, 0)
+
+            def make_job(*, timeout: float | None = 0.2, rebuild: bool = False):
+                args = types.SimpleNamespace(
+                    mode="verify", root=root, maps=[], timeout=timeout, jobs=1, rebuild=rebuild,
+                )
+                return proof.Project(root, cache, args)
+
+            # Holding flock on key.lock forces a waiting _build_one to time out cleanly.
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                job_timeout = make_job(timeout=0.2)
+                with self.assertRaises(diagnostics.RocqTimeout) as ctx:
+                    job_timeout._build_one(src, key, audit_assumptions=False)
+                self.assertEqual(str(ctx.exception), f"timeout after 0.2s waiting for cached build of {src}")
+
+                # --rebuild bypasses the cache build lock and compiles directly.
+                job_rebuild = make_job(timeout=0.2, rebuild=True)
+                compiled = []
+
+                def fake_compile(path, *, include_command=False):
+                    compiled.append(path)
+                    (root / path.with_suffix(".vo")).write_bytes(b"vo-data")
+                    return diagnostics.Compilation(0, "", [])
+
+                job_rebuild.compile = fake_compile
+                elapsed = job_rebuild._build_one(src, key, audit_assumptions=False)
+                self.assertIsNotNone(elapsed)
+                self.assertEqual(compiled, [src])
+
+                # Clear published files so a waiter blocks, then publish before releasing the lock:
+                # waiter must re-check restore() and reuse without compiling.
+                for p in cache.glob(f"{key}.*"):
+                    p.unlink()
+                (root / src.with_suffix(".vo")).unlink(missing_ok=True)
+
+                job_wait = make_job(timeout=5.0)
+                job_wait.compile = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must reuse cache"))
+                result_box: list[object] = []
+
+                def waiter():
+                    try:
+                        result_box.append(job_wait._build_one(src, key, audit_assumptions=True))
+                    except BaseException as exc:
+                        result_box.append(exc)
+
+                t = threading.Thread(target=waiter)
+                t.start()
+                time.sleep(0.15)
+                self.assertTrue(t.is_alive())
+                vo_bytes = b"published-by-holder"
+                (cache / f"{key}.vo").write_bytes(vo_bytes)
+                (cache / f"{key}{proof.VERIFIED_SUFFIX}").write_bytes(proof.object_digest(cache / f"{key}.vo"))
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(result_box, [None])
+                self.assertEqual((root / src.with_suffix(".vo")).read_bytes(), vo_bytes)
+                self.assertTrue(lock_file.is_file())
+
+                # prune_cache removes old unlocked lock files while sparing locked ones.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                old_lock = lock_dir / f"{'e' * 64}.lock"
+                old_lock.touch()
+                old_ts = time.time() - 10 * 86400
+                os.utime(old_lock, (old_ts, old_ts))
+                os.utime(lock_file, (old_ts, old_ts))
+                proof.prune_cache(cache, max_age_seconds=7 * 86400, force=True)
+                self.assertFalse(old_lock.exists())
+                self.assertTrue(lock_file.is_file())
+            finally:
+                os.close(fd)
+
+            proof.prune_cache(cache, max_age_seconds=0, force=True)
+            self.assertFalse(lock_file.exists())
+
 
 class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
     def _make_check_job(self, root: Path, *, timeout: float | None = 30.0, slow: int | None = 5):
@@ -2984,6 +3326,22 @@ class ExplainBudgetAndSignatureUnitTest(unittest.TestCase):
                 with self.assertRaises(diagnostics.RocqTimeout) as ctx:
                     job.query_each(Path("Example.v"), ["Show."], timeout=7.5)
             self.assertEqual(str(ctx.exception), "timeout after 7.5s while loading prefix Example.v")
+
+    def test_check_kernel_timeout_label_single_vs_multi_module(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            root = Path(ws)
+            job = self._make_check_job(root, timeout=12.0)
+            with patch.object(
+                subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["rocq", "check"], 12.0, output=b""),
+            ):
+                with self.assertRaises(diagnostics.RocqTimeout) as single_ctx:
+                    job.check_kernel([Path("A.v")])
+                self.assertEqual(str(single_ctx.exception), "timeout after 12.0s: rocq check A.vo")
+
+                with self.assertRaises(diagnostics.RocqTimeout) as multi_ctx:
+                    job.check_kernel([Path("A.v"), Path("B.v"), Path("C.v")])
+                self.assertEqual(str(multi_ctx.exception), "timeout after 12.0s: rocq check 3 modules")
 
     def test_check_explain_budget_skip_and_cap_paths(self):
         src_text = (
