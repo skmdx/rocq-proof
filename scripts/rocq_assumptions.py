@@ -106,6 +106,11 @@ def parse_search_names(section: str, lib: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+SYN_EQUAL_RE = re.compile(
+    r"(?m)^(?:Constant|Inductive|Constructor) (\S+) \(syntactically equal to ([^\s)]+)\)"
+)
+
+
 @dataclass(frozen=True)
 class ModuleDeclarationQueries:
     marker: str
@@ -132,6 +137,49 @@ class ModuleDeclarationQueries:
             lib: parse_search_names(section, lib)
             for lib, section in zip(self.modules, sections, strict=True)
         }
+
+
+@dataclass(frozen=True)
+class DeclarationAliasQueries:
+    marker: str
+    modules: tuple[str, ...]
+    names: tuple[str, ...]
+
+    def commands(self) -> str:
+        qualified_names(list(self.modules), "module")
+        qualified_names(list(self.names), "declaration")
+        lines = [
+            f"Require {' '.join(self.modules)}.",
+            "Set Printing Width 100000.",
+            f"About {self.marker}.",
+            *(f"Locate {name}." for name in dict.fromkeys(self.names)),
+        ]
+        return "\n".join(lines) + "\n"
+
+    def parse(self, log: str) -> dict[str, str]:
+        _, sep, after = log.partition(marker_text(self.marker))
+        if not sep:
+            raise ProofError("unexpected Locate response for " + ", ".join(self.modules))
+        return {user: canon for user, canon in SYN_EQUAL_RE.findall(after)}
+
+
+def filter_canonical_declarations(
+    searched: Iterable[str],
+    source_names: Iterable[str],
+    lib: str,
+    aliases: dict[str, str],
+) -> list[str]:
+    """Exclude external module aliases and deduplicate declarations by canonical name."""
+    prefix = f"{lib}."
+    resolved: list[str] = []
+    for name in searched:
+        canon = aliases.get(name)
+        if canon is None:
+            resolved.append(name)
+        elif canon.startswith(prefix):
+            resolved.append(canon)
+    resolved.extend(source_names)
+    return list(dict.fromkeys(resolved))
 
 
 @dataclass

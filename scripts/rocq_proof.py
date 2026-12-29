@@ -20,7 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,7 +31,8 @@ except ImportError:
     fcntl = None
 
 from rocq_assumptions import (
-    AssumptionQueries, ModuleDeclarationQueries, parse_kernel_context, require_safe_context,
+    AssumptionQueries, DeclarationAliasQueries, ModuleDeclarationQueries,
+    filter_canonical_declarations, parse_kernel_context, require_safe_context,
 )
 from rocq_recovery import count_admitted, explain, format_timeout_command, pending_proof_name, timeout_context
 from rocq_source import (
@@ -99,6 +101,7 @@ SEMANTIC_COQ_ARGS = frozenset({"-noinit", *KERNEL_COQ_ARGS})
 CACHE_ENTRY_RE = re.compile(r"^([0-9a-f]{64})\..+$")
 SESSION_DIR_PREFIX = ".session-"
 LSP_INDEX_DIR = ".lsp-index"
+LOCK_DIR = ".locks"
 LSP_INDEX_VERSION = 1
 CACHE_PRUNE_INTERVAL = 3600
 CACHE_MAX_AGE = 7 * 86400
@@ -519,6 +522,47 @@ def _prune_session_dir(
     return dir_files or 1, dir_bytes
 
 
+def _prune_lock_dir(cache: Path, *, now: float, max_age_seconds: float | None) -> None:
+    """Remove expired unlocked build lock files without disturbing active holders."""
+    if fcntl is None or max_age_seconds is None:
+        return
+    lock_dir = cache / LOCK_DIR
+    if not lock_dir.is_dir() or lock_dir.is_symlink():
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with os.scandir(lock_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".lock"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    fd = os.open(entry.path, flags)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        continue
+                    try:
+                        st = os.fstat(fd)
+                    except OSError:
+                        continue
+                    if st.st_nlink == 0:
+                        continue
+                    if max_age_seconds <= 0 or now - st.st_mtime > max_age_seconds:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            continue
+                finally:
+                    os.close(fd)
+    except OSError:
+        return
+
+
 def prune_cache(
     cache: Path,
     *,
@@ -614,6 +658,7 @@ def prune_cache(
                 except OSError:
                     continue
 
+    _prune_lock_dir(cache, now=now, max_age_seconds=max_age_seconds)
     return removed_files, removed_bytes
 
 
@@ -1129,13 +1174,57 @@ class Project:
             stamp.replace(self.cache / stamp.name)
         prune_cache(self.cache)
 
-    def _build_one(self, src: Path, key: str, audit_assumptions: bool) -> float | None:
-        if audit_assumptions:
-            stripped = strip_comments_and_strings((self.tree / src).read_text(encoding="utf-8"))
-            if PRINT_ASSUMPTIONS_RE.search(stripped):
-                raise ProofError(f"{src}: manual Print Assumptions in source is forbidden (use --closed)")
-        if self.restore(src, key, verified=audit_assumptions):
-            return None
+    @contextmanager
+    def _cache_build_lock(self, src: Path, key: str) -> Iterator[None]:
+        if fcntl is None:
+            yield
+            return
+        lock_dir = self.cache / LOCK_DIR
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = lock_dir / f"{key}.lock"
+        limit = self.args.timeout
+        deadline = None if limit is None else time.monotonic() + limit
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd: int | None = None
+        try:
+            while True:
+                fd = os.open(lock_path, flags, 0o600)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                            raise
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise RocqTimeout(
+                                f"timeout after {limit}s waiting for cached build of {src}"
+                            ) from None
+                        sleep_for = 0.1 if deadline is None else min(0.1, max(0.0, deadline - time.monotonic()))
+                        if sleep_for > 0:
+                            time.sleep(sleep_for)
+                # Verify lock_path still names this locked inode (guards against concurrent prune_cache).
+                try:
+                    st_fd = os.fstat(fd)
+                    st_path = os.stat(lock_path)
+                except OSError:
+                    os.close(fd)
+                    fd = None
+                    continue
+                if st_fd.st_nlink > 0 and (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                    try:
+                        os.utime(fd, None)
+                    except OSError:
+                        pass
+                    break
+                os.close(fd)
+                fd = None
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _compile_and_publish(self, src: Path, key: str, audit_assumptions: bool) -> float:
         start = time.monotonic()
         result = self.compile(src, include_command=True)
         elapsed = time.monotonic() - start
@@ -1145,6 +1234,20 @@ class Project:
             raise failure(f"{label} {src} failed\n{result.log}")
         self._publish_cache(src, key, audited=audit_assumptions)
         return elapsed
+
+    def _build_one(self, src: Path, key: str, audit_assumptions: bool) -> float | None:
+        if audit_assumptions:
+            stripped = strip_comments_and_strings((self.tree / src).read_text(encoding="utf-8"))
+            if PRINT_ASSUMPTIONS_RE.search(stripped):
+                raise ProofError(f"{src}: manual Print Assumptions in source is forbidden (use --closed)")
+        if getattr(self.args, "rebuild", False):
+            return self._compile_and_publish(src, key, audit_assumptions)
+        if self.restore(src, key, verified=audit_assumptions):
+            return None
+        with self._cache_build_lock(src, key):
+            if self.restore(src, key, verified=audit_assumptions):
+                return None
+            return self._compile_and_publish(src, key, audit_assumptions)
 
     def build_graph(self, graph: dict[Path, list[Path]], *,
                     exclude: set[Path] | None = None,
@@ -1307,7 +1410,8 @@ class Project:
 
     def check_kernel(self, sources: Iterable[Path], output: Report | None = None) -> None:
         vos = [str(p.with_suffix(".vo")) for p in sources]
-        result = self.run("check", "-silent", "-o", *self.kernel_flags, *vos)
+        label = vos[0] if len(vos) == 1 else f"{len(vos)} modules"
+        result = self.run("check", "-silent", "-o", *self.kernel_flags, *vos, label=label)
         context = parse_kernel_context(result.stdout)
         allowed = [*self.args.allow_axiom, *getattr(self.args, "allow_kernel_axiom", ())]
         require_safe_context(context, allowed)
@@ -1325,10 +1429,22 @@ class Project:
         (self.tree / query).write_text(query_spec.commands(), encoding="utf-8")
         result = self.run("c", "-q", *self.compile_flags, str(query), label="declaration queries")
         searched = query_spec.parse(result.stdout)
+        all_searched = list(dict.fromkeys(name for lib in libs for name in searched[lib]))
+        aliases: dict[str, str] = {}
+        if all_searched:
+            alias_spec = DeclarationAliasQueries(new_marker(), tuple(libs), tuple(all_searched))
+            alias_query = Path(f"{alias_spec.marker}Locate.v")
+            (self.tree / alias_query).write_text(alias_spec.commands(), encoding="utf-8")
+            alias_result = self.run(
+                "c", "-q", *self.compile_flags, str(alias_query), label="declaration alias queries",
+            )
+            aliases = alias_spec.parse(alias_result.stdout)
         collected: dict[Path, list[str]] = {}
         for src, lib in zip(ordered, libs, strict=True):
             text = (self.tree / src).read_text(encoding="utf-8")
-            merged = list(dict.fromkeys([*searched[lib], *kernel_declaration_names(text, lib)]))
+            merged = filter_canonical_declarations(
+                searched[lib], kernel_declaration_names(text, lib), lib, aliases,
+            )
             if not merged:
                 raise ProofError(f"--closed-all {src}: no declarations found")
             collected[src] = merged
@@ -1658,6 +1774,15 @@ class Project:
                           else clean_command_error(parts[passed], marker, compact_universes=not keep_universes))
                 errors.append(f"-e {failed_index + 1} ({_short_command(failed_cmd)}): {detail}")
                 pos = failed_index + 1
+                if timed_out:
+                    if pos < len(commands):
+                        if pos + 1 == len(commands):
+                            errors.append(f"-e {pos + 1} ({_short_command(commands[pos])}): skipped after timeout")
+                        else:
+                            errors.append(f"-e {pos + 1}..{len(commands)}: skipped after timeout")
+                    if remaining_tactics:
+                        errors.append("--try: skipped after timeout")
+                    break
         finally:
             output.outputs = [
                 text if keep_universes else compact_signature(text)
@@ -1842,6 +1967,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                          help="allow these fully qualified axioms in rocq check only")
         cmd.add_argument("--rebuild", action="store_true", help="ignore cached objects")
     stop = sub.add_parser("stop", help="stop the project's rocq-lsp daemon", allow_abbrev=False)
+    stop.add_argument("--all", action="store_true", help="stop all running rocq-lsp sessions")
     clean = sub.add_parser("clean", help="inspect or remove cached compiled objects", allow_abbrev=False)
     clean.add_argument("--max-age-days", type=float, metavar="DAYS",
                        help="remove cache entries older than DAYS (default: remove all)")
@@ -1849,7 +1975,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                        help="report cache path, size, .vo count, and active/stale sessions without deleting")
     clean.add_argument("--stale-sessions", action="store_true",
                        help="remove only non-running orphan .session-* directories without touching .vo cache")
-    for cmd in (outline, about, search, check, probe, verify):
+    for cmd in (outline, about, search, check, probe, verify, stop):
         add_coq_options(cmd)
     for cmd in (about, search, check, probe, verify):
         cmd.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
@@ -1899,7 +2025,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         qualified_names(args.allow_axiom, "axiom")
         qualified_names(args.allow_kernel_axiom, "axiom")
     if args.mode == "stop":
-        args.root = project_root(args.root)
+        args.root = None if args.all else project_root(args.root, None, args.cli_maps)
         return args
     if getattr(args, "timeout", None) is None:
         try:
@@ -2151,10 +2277,16 @@ def main() -> None:
         else:
             print("cache already empty" if args.max_age_days is None else "no matching cache files")
         return
-    if args.mode == "stop" or use_lsp(args):
+    if args.mode == "stop":
         import rocq_session
 
-        return rocq_session.run(args)
+        rocq_session.run(args)
+        return
+    if use_lsp(args):
+        import rocq_session
+
+        if rocq_session.run(args) is not False:
+            return
     with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as workspace:
         tree = Path(workspace)
         staged = stage(args.root, tree, args.maps)
