@@ -19,8 +19,14 @@ class ProofCLI(unittest.TestCase):
         self.tmpdir = self.root / "volatile"
         self.tmpdir.mkdir()
         self.file = self.root / "Example.v"
-        self.env = dict(os.environ, TMPDIR=str(self.tmpdir), ROCQ_PROOF_NO_LSP="1")
+        self.env = dict(
+            os.environ,
+            TMPDIR=str(self.tmpdir),
+            XDG_CACHE_HOME=str(self.root / "xdg-cache"),
+            ROCQ_PROOF_NO_LSP="1",
+        )
         self.env.pop("ROCQ_PROOF_CACHE_DIR", None)
+        self.env.pop("ROCQ_PROOF_WORK_DIR", None)
 
     def invoke(self, *args: str, ok: bool = True) -> str:
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:

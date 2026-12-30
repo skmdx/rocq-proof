@@ -977,6 +977,9 @@ class LspSignatureSessionTest(unittest.TestCase):
         self.cache = self.root / "cache"
         self.cache.mkdir(mode=0o700)
         self.file = self.root / "Example.v"
+        xdg_patch = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "xdg-cache")}, clear=False)
+        xdg_patch.start()
+        self.addCleanup(xdg_patch.stop)
         cache_patch = patch.object(self.proof_mod, "cache_dir", return_value=self.cache)
         cache_patch.start()
         self.addCleanup(cache_patch.stop)
@@ -1542,9 +1545,10 @@ class LspSafetyIntegrationTest(unittest.TestCase):
         self.tmpdir = self.base / "volatile"
         self.tmpdir.mkdir()
         self.cache_dir = self.tmpdir / f"rocq-proof-{os.getuid()}"
-        self.env = dict(os.environ, TMPDIR=str(self.tmpdir))
+        self.env = dict(os.environ, TMPDIR=str(self.tmpdir), XDG_CACHE_HOME=str(self.base / "xdg-cache"))
         self.env.pop("ROCQ_PROOF_NO_LSP", None)
         self.env.pop("ROCQ_PROOF_CACHE_DIR", None)
+        self.env.pop("ROCQ_PROOF_WORK_DIR", None)
         self.env.pop("ROCQ_PROOF_MAX_SESSIONS", None)
         self.env.pop("ROCQ_PROOF_MIN_AVAIL_MB", None)
         self.env.pop("ROCQ_PROOF_LSP_MAX_MEM_MB", None)

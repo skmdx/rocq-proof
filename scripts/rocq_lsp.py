@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from rocq_diagnostics import ProofError
-from rocq_proof import cache_path, load_coqproject, parse_env_flags, resolve_lsp_objects
+from rocq_proof import load_coqproject, parse_env_flags, resolve_lsp_caches, resolve_lsp_objects
 from rocq_rpc import raise_oom_score_adj
 
 
@@ -24,15 +24,29 @@ def lsp_command(
     env_maps, env_args = parse_env_flags()
     cfg = load_coqproject(root, env_maps, env_args, cli_base=root)
     exported = (cache / "vo").resolve()
-    shared = shared_cache if shared_cache is not None else cache_path()
+    candidates = resolve_lsp_caches(root, shared_cache=shared_cache)
     shared_ext: list[tuple[str, str, str]] = []
     if exported.is_dir():
         vo_root: Path | None = exported
-        _, shared_ext = resolve_lsp_objects(root, cfg, shared, None)
+        for shared in candidates:
+            _, ext = resolve_lsp_objects(root, cfg, shared, None)
+            if ext:
+                shared_ext = ext
+                break
     else:
         shared_vo = (cache / "shared-vo").resolve()
-        has_vo, shared_ext = resolve_lsp_objects(root, cfg, shared, shared_vo)
-        vo_root = shared_vo if has_vo else None
+        vo_root = None
+        fallback_ext: list[tuple[str, str, str]] = []
+        for shared in candidates:
+            has_vo, ext = resolve_lsp_objects(root, cfg, shared, shared_vo)
+            if has_vo:
+                vo_root = shared_vo
+                shared_ext = ext
+                break
+            if ext and not fallback_ext:
+                fallback_ext = ext
+        if vo_root is None:
+            shared_ext = fallback_ext
 
     if vo_root is not None:
         if cfg.maps:

@@ -41,10 +41,12 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 - `-Q DIR LOGICAL` / `-R DIR LOGICAL`: 追加のロードパス（プロジェクト外のビルド済みライブラリは隔離先へコピーせず読み取り専用参照、`.vo` 変更でキャッシュ自動無効化）
 - `--arg FLAG`: Rocq コンパイラ・REPL・`rocq-lsp` への追加フラグ（例: `--arg -noinit --arg -indices-matter`。`rocq check` には安全な理論オプションのみ転送）
 - `--timeout SEC`（`about` / `search` / `check` / `probe` / `verify`）: 1 回の Rocq 呼出し制限秒数（`0` で無制限、`ROCQ_PROOF_TIMEOUT` より優先）
+- `--work-dir DIR`（`about` / `search` / `check` / `probe` / `verify`）: 隔離作業ツリーの親ディレクトリ（`ROCQ_PROOF_WORK_DIR` / `SCRATCH_DIR` より優先、既存・書込可能ディレクトリ必須）
 - `--root DIR`（`outline` / `about` / `search` / `check` / `probe` / `verify` / `stop`）: プロジェクトルートの明示指定（`--root` 配下なら CWD 相対・ルート相対のどちらも受理）
 
 実行環境変数の上書き:
-- `ROCQ_PROOF_CACHE_DIR`: 共有キャッシュディレクトリの明示指定（未設定時は `$TMPDIR/rocq-proof-<uid>`。`TMPDIR` を `$SCRATCH_DIR` で上書きしないこと）
+- `ROCQ_PROOF_CACHE_DIR`: 共有キャッシュディレクトリの明示指定（所有者限定 `0700`・非シンボリックリンク必須。事前作成時は `mkdir -m 700` / `chmod 700`。未設定時は `$TMPDIR/rocq-proof-<uid>`、`TMPDIR` を `$SCRATCH_DIR` で上書きしないこと）
+- `ROCQ_PROOF_WORK_DIR`: 隔離作業ツリーの親ディレクトリ（優先順: `--work-dir` → `ROCQ_PROOF_WORK_DIR` → `SCRATCH_DIR` → 既定 temp）
 - `ROCQ_PROOF_FLAGS`: 全サブコマンド共通で前置する `-Q` / `-R` / `--arg` 指定（例: `ROCQ_PROOF_FLAGS='-Q /path/to/ext Ext'`）
 - `ROCQ_PROOF_JOBS`: 並列ジョブ数（既定: `min(CPU数, 8)`）
 - `ROCQ_PROOF_TIMEOUT`: 1 回の Rocq 呼出し制限秒数（既定: `120`、`0` で無制限）

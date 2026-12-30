@@ -2174,7 +2174,11 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             out_buf = io.StringIO()
             with (
                 patch.dict(sys.modules, {"rocq_session": fake_session}),
-                patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache)}, clear=False),
+                patch.dict(
+                    os.environ,
+                    {"ROCQ_PROOF_CACHE_DIR": str(cache), "XDG_CACHE_HOME": str(base / "xdg_cache")},
+                    clear=False,
+                ),
                 patch.object(proof, "use_lsp", return_value=True),
                 patch.object(sys, "argv", ["rocq-proof", "check", "--root", str(base), "Example.v"]),
                 patch.object(sys, "stdout", out_buf),
@@ -2376,8 +2380,15 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             )
 
             # Warm shared cache via rocq_proof check with CLI -Q (no --export-vo, no ROCQ_PROOF_FLAGS).
-            env = dict(os.environ, ROCQ_PROOF_CACHE_DIR=str(shared_cache), ROCQ_PROOF_NO_LSP="1")
+            xdg_cache = base / "xdg_cache"
+            env = dict(
+                os.environ,
+                ROCQ_PROOF_CACHE_DIR=str(shared_cache),
+                XDG_CACHE_HOME=str(xdg_cache),
+                ROCQ_PROOF_NO_LSP="1",
+            )
             env.pop("ROCQ_PROOF_FLAGS", None)
+            env.pop("ROCQ_PROOF_WORK_DIR", None)
             res = subprocess.run(
                 [sys.executable, str(TOOL), "check", "src/Main.v", "-Q", str(ext), "ExtLib"],
                 cwd=checkout_a, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2486,18 +2497,48 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 self.assertEqual(resolved, explicit)
                 self.assertEqual(resolved.lstat().st_mode & 0o777, 0o700)
 
-            # Reject symlink and group/world-accessible explicit cache directories.
+            # Reject symlink, non-directory, owner mismatch, and group/other-accessible cache dirs with clear diagnostics.
             sym_cache = base / "sym_cache"
             sym_cache.symlink_to(explicit)
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(sym_cache)}, clear=False):
-                with self.assertRaises(diagnostics.ProofError):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
                     proof.cache_dir()
+                self.assertIn("is a symlink", str(ctx.exception))
+
+            file_cache = base / "file_cache"
+            file_cache.write_text("not a dir")
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(file_cache)}, clear=False):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.cache_dir()
+                self.assertIn("is not a directory", str(ctx.exception))
+
+            with (
+                patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(explicit)}, clear=False),
+                patch.object(os, "getuid", return_value=os.getuid() + 1),
+            ):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.cache_dir()
+                self.assertIn("owned by uid", str(ctx.exception))
+                self.assertIn("expected uid", str(ctx.exception))
+
             open_cache = base / "open_cache"
             open_cache.mkdir(mode=0o755)
             os.chmod(open_cache, 0o755)
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(open_cache)}, clear=False):
-                with self.assertRaises(diagnostics.ProofError):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
                     proof.cache_dir()
+                msg = str(ctx.exception)
+                self.assertIn("mode 0755", msg)
+                self.assertIn("chmod 700", msg)
+            os.chmod(open_cache, 0o750)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(open_cache)}, clear=False):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.cache_dir()
+                self.assertIn("mode 0750", str(ctx.exception))
+                self.assertIn("chmod 700", str(ctx.exception))
+            os.chmod(open_cache, 0o700)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(open_cache)}, clear=False):
+                self.assertEqual(proof.cache_dir(), open_cache)
 
             # Unset ROCQ_PROOF_CACHE_DIR: TMPDIR inside SCRATCH_DIR redirects to sibling volatile dir.
             uid_dir = f"rocq-proof-{os.getuid()}"
@@ -2540,6 +2581,274 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 fallback = proof.cache_path()
                 self.assertFalse(fallback.resolve().is_relative_to(plain_scratch))
                 self.assertEqual(fallback.name, uid_dir)
+
+    def test_work_dir_resolution_priority_validation_and_cli_staging(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            cli_dir = base / "cli_work"
+            env_dir = base / "env_work"
+            scratch_dir = base / "scratch_work"
+            for folder in (cli_dir, env_dir, scratch_dir):
+                folder.mkdir()
+
+            # Priority: --work-dir > ROCQ_PROOF_WORK_DIR > SCRATCH_DIR > default temp (None).
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": str(env_dir), "SCRATCH_DIR": str(scratch_dir)},
+                clear=False,
+            ):
+                self.assertEqual(proof.work_dir(cli_dir), cli_dir)
+                self.assertEqual(proof.work_dir(None), env_dir)
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": "", "SCRATCH_DIR": str(scratch_dir)},
+                clear=False,
+            ):
+                self.assertEqual(proof.work_dir(None), scratch_dir)
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": "", "SCRATCH_DIR": ""},
+                clear=False,
+            ):
+                self.assertIsNone(proof.work_dir(None))
+
+            # Missing path or non-directory fails clearly without silently falling back.
+            missing = base / "missing_dir"
+            not_a_dir = base / "plain_file"
+            not_a_dir.write_text("x")
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": str(env_dir), "SCRATCH_DIR": str(scratch_dir)},
+                clear=False,
+            ):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.work_dir(missing)
+                self.assertIn("--work-dir", str(ctx.exception))
+                self.assertIn("does not exist", str(ctx.exception))
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.work_dir(not_a_dir)
+                self.assertIn("--work-dir", str(ctx.exception))
+                self.assertIn("not a directory", str(ctx.exception))
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": str(missing), "SCRATCH_DIR": str(scratch_dir)},
+                clear=False,
+            ):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.work_dir(None)
+                self.assertIn("ROCQ_PROOF_WORK_DIR", str(ctx.exception))
+                self.assertIn("does not exist", str(ctx.exception))
+            with patch.dict(
+                os.environ,
+                {"ROCQ_PROOF_WORK_DIR": "", "SCRATCH_DIR": str(not_a_dir)},
+                clear=False,
+            ):
+                with self.assertRaises(diagnostics.ProofError) as ctx:
+                    proof.work_dir(None)
+                self.assertIn("SCRATCH_DIR", str(ctx.exception))
+                self.assertIn("not a directory", str(ctx.exception))
+
+            # CLI staging actually places TemporaryDirectory under --work-dir / ROCQ_PROOF_WORK_DIR.
+            proj = base / "proj"
+            proj.mkdir()
+            (proj / "Example.v").write_text("Theorem ok : True. exact I. Qed.\n")
+            cache = base / "cache"
+            xdg = base / "xdg"
+            observed_parents: list[Path | None] = []
+            real_td = tempfile.TemporaryDirectory
+
+            def recording_td(*args, dir=None, **kwargs):
+                if dir != cache:
+                    observed_parents.append(None if dir is None else Path(dir))
+                return real_td(*args, dir=dir, **kwargs)
+
+            for label, argv, env_override, expected_parent in (
+                (
+                    "cli-flag",
+                    ["rocq-proof", "verify", "--root", str(proj), "--work-dir", str(cli_dir), "Example.v"],
+                    {"ROCQ_PROOF_WORK_DIR": str(env_dir), "SCRATCH_DIR": str(scratch_dir)},
+                    cli_dir,
+                ),
+                (
+                    "env-var",
+                    ["rocq-proof", "verify", "--root", str(proj), "Example.v"],
+                    {"ROCQ_PROOF_WORK_DIR": str(env_dir), "SCRATCH_DIR": str(scratch_dir)},
+                    env_dir,
+                ),
+                (
+                    "scratch-fallback",
+                    ["rocq-proof", "check", "--root", str(proj), "Example.v"],
+                    {"ROCQ_PROOF_WORK_DIR": "", "SCRATCH_DIR": str(scratch_dir)},
+                    scratch_dir,
+                ),
+            ):
+                with self.subTest(case=label):
+                    observed_parents.clear()
+                    env_map = {
+                        "ROCQ_PROOF_CACHE_DIR": str(cache),
+                        "XDG_CACHE_HOME": str(xdg),
+                        "ROCQ_PROOF_NO_LSP": "1",
+                        **env_override,
+                    }
+                    with (
+                        patch.dict(os.environ, env_map, clear=False),
+                        patch.object(sys, "path", [str(TOOL.parent), *sys.path]),
+                        patch.object(sys, "argv", argv),
+                        patch.object(proof.tempfile, "TemporaryDirectory", side_effect=recording_td),
+                        patch.object(sys, "stdout", io.StringIO()),
+                    ):
+                        proof.main()
+                    self.assertEqual(observed_parents, [expected_parent])
+                    self.assertEqual(list(expected_parent.iterdir()), [])
+
+            # Also verify CLI subprocess error on missing --work-dir (never silently falls back).
+            bad_res = subprocess.run(
+                [sys.executable, str(TOOL), "verify", "--root", str(proj), "--work-dir", str(missing), "Example.v"],
+                env=dict(
+                    os.environ,
+                    ROCQ_PROOF_CACHE_DIR=str(cache),
+                    ROCQ_PROOF_WORK_DIR=str(env_dir),
+                    SCRATCH_DIR=str(scratch_dir),
+                    XDG_CACHE_HOME=str(xdg),
+                    ROCQ_PROOF_NO_LSP="1",
+                ),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("invalid --work-dir: directory does not exist", bad_res.stdout)
+
+    def test_rocq_lsp_resolves_custom_cache_dir_via_pointer_and_safe_fallbacks(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            ext = base / "ext"
+            _build_noinit_extlib(ext)
+            xdg = base / "xdg"
+            default_tmp = base / "default_tmp"
+            default_tmp.mkdir()
+            custom_cache_1 = base / "custom_cache_1"
+            custom_cache_2 = base / "custom_cache_2"
+
+            proj = base / "proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "_CoqProject").write_text("-arg -noinit -arg -indices-matter\n-Q src Demo\n")
+            (proj / "src" / "Base.v").write_text(
+                "From ExtLib Require Export ExtMod.\n"
+                "Definition base_val : Unit := id_unit tt.\n"
+            )
+            (proj / "src" / "Main.v").write_text(
+                "From Demo Require Import Base.\n"
+                "Definition main_val : Unit := base_val.\n"
+            )
+
+            def run_check(cache_override: Path | None, *, extra_flags: list[str] | None = None) -> None:
+                env = dict(
+                    os.environ,
+                    TMPDIR=str(default_tmp),
+                    XDG_CACHE_HOME=str(xdg),
+                    ROCQ_PROOF_NO_LSP="1",
+                )
+                env.pop("ROCQ_PROOF_FLAGS", None)
+                env.pop("ROCQ_PROOF_WORK_DIR", None)
+                if cache_override is not None:
+                    env["ROCQ_PROOF_CACHE_DIR"] = str(cache_override)
+                else:
+                    env.pop("ROCQ_PROOF_CACHE_DIR", None)
+                cmd = [sys.executable, str(TOOL), "check", "src/Main.v", *(extra_flags or [])]
+                res = subprocess.run(cmd, cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(res.returncode, 0, res.stdout)
+
+            # 1. Warm default cache first (without ROCQ_PROOF_CACHE_DIR).
+            run_check(None, extra_flags=["-Q", str(ext), "ExtLib"])
+            default_cache = default_tmp / f"rocq-proof-{os.getuid()}"
+            self.assertTrue(default_cache.is_dir())
+
+            # 2. Warm isolated custom_cache_1 -> writes owner-only pointer under XDG_CACHE_HOME/rocq-lsp/.cache-pointers.
+            run_check(custom_cache_1, extra_flags=["-Q", str(ext), "ExtLib"])
+            lsp_cache = base / "lsp_cache"
+            env_no_cache_dir = {
+                "TMPDIR": str(default_tmp),
+                "XDG_CACHE_HOME": str(xdg),
+                "ROCQ_PROOF_CACHE_DIR": "",
+                "ROCQ_PROOF_FLAGS": "",
+            }
+            with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                ptr_dir = proof.lsp_pointer_dir()
+                self.assertEqual(ptr_dir.lstat().st_mode & 0o777, 0o700)
+                self.assertEqual(proof.resolve_lsp_pointer(proj), custom_cache_1)
+                cmd_1 = lsp.lsp_command(proj, lsp_cache, "/coqlib")
+            shared_vo = (lsp_cache / "shared-vo" / "src").resolve()
+            self.assertEqual(
+                cmd_1,
+                ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo", "-Q", f"{ext},ExtLib"],
+            )
+            self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_1)
+            self.assertEqual(Path(os.readlink(shared_vo / "Main.vo")).parent, custom_cache_1)
+
+            # 3. Building into custom_cache_2 updates the pointer to the latest cache.
+            run_check(custom_cache_2, extra_flags=["-Q", str(ext), "ExtLib"])
+            with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                self.assertEqual(proof.resolve_lsp_pointer(proj), custom_cache_2)
+                cmd_2 = lsp.lsp_command(proj, lsp_cache, "/coqlib")
+            self.assertEqual(cmd_2, cmd_1)
+            self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_2)
+
+            # 4. Explicit ROCQ_PROOF_CACHE_DIR overrides the pointer.
+            with patch.dict(
+                os.environ,
+                {**env_no_cache_dir, "ROCQ_PROOF_CACHE_DIR": str(custom_cache_1)},
+                clear=False,
+            ):
+                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+            self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_1)
+
+            # 5. Corrupted .vo in pointed cache fails object_digest check and falls back to default_cache.
+            base_vo_c2 = Path(os.readlink(shared_vo / "Base.vo")).name
+            corrupt_target = custom_cache_2 / base_vo_c2
+            saved_bytes = corrupt_target.read_bytes()
+            corrupt_target.write_bytes(b"tampered-vo")
+            try:
+                with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
+            finally:
+                corrupt_target.write_bytes(saved_bytes)
+
+            # 6. Unsafe permissions (0755) on pointed cache -> rejected, falls back to default_cache.
+            os.chmod(custom_cache_2, 0o755)
+            try:
+                with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                    self.assertIsNone(proof.resolve_lsp_pointer(proj))
+                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
+            finally:
+                os.chmod(custom_cache_2, 0o700)
+
+            # 7. Unsafe pointer directory (0755) -> rejected, falls back to default_cache.
+            os.chmod(ptr_dir, 0o755)
+            try:
+                with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                    self.assertIsNone(proof.resolve_lsp_pointer(proj))
+                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
+            finally:
+                os.chmod(ptr_dir, 0o700)
+
+            # 8. Symlink replacing pointed cache -> rejected, falls back to default_cache.
+            shutil.rmtree(custom_cache_2)
+            custom_cache_2.symlink_to(custom_cache_1)
+            with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                self.assertIsNone(proof.resolve_lsp_pointer(proj))
+                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+            self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
+
+            # 9. Deleted pointed cache -> safely falls back to default_cache.
+            custom_cache_2.unlink()
+            with patch.dict(os.environ, env_no_cache_dir, clear=False):
+                self.assertIsNone(proof.resolve_lsp_pointer(proj))
+                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+            self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
 
 
 class CoqProjectExternalLibCLITest(ProofCLI):
@@ -3271,6 +3580,34 @@ class CachePruneUnitTest(unittest.TestCase):
                 self.assertEqual(result_box, [None])
                 self.assertEqual((root / src.with_suffix(".vo")).read_bytes(), vo_bytes)
                 self.assertTrue(lock_file.is_file())
+
+                # Concurrent check publishing .compiled while verify waits on the lock -> verify promotes to .verified-v3.
+                for p in cache.glob(f"{key}.*"):
+                    p.unlink()
+                (root / src.with_suffix(".vo")).unlink(missing_ok=True)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                promote_box: list[object] = []
+
+                def promote_waiter():
+                    try:
+                        promote_box.append(job_wait._build_one(src, key, audit_assumptions=True))
+                    except BaseException as exc:
+                        promote_box.append(exc)
+
+                t2 = threading.Thread(target=promote_waiter)
+                t2.start()
+                time.sleep(0.15)
+                self.assertTrue(t2.is_alive())
+                compiled_bytes = b"published-by-check"
+                (cache / f"{key}.vo").write_bytes(compiled_bytes)
+                compiled_digest = proof.object_digest(cache / f"{key}.vo")
+                (cache / f"{key}{proof.COMPILED_SUFFIX}").write_bytes(compiled_digest)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                t2.join(timeout=5.0)
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(promote_box, [None])
+                self.assertEqual((root / src.with_suffix(".vo")).read_bytes(), compiled_bytes)
+                self.assertEqual((cache / f"{key}{proof.VERIFIED_SUFFIX}").read_bytes(), compiled_digest)
 
                 # prune_cache removes old unlocked lock files while sparing locked ones.
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

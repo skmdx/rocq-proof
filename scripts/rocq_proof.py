@@ -99,10 +99,13 @@ COMPILED_SUFFIX = ".compiled"
 KERNEL_COQ_ARGS = frozenset({"-indices-matter", "-impredicative-set", "-boot"})
 SEMANTIC_COQ_ARGS = frozenset({"-noinit", *KERNEL_COQ_ARGS})
 CACHE_ENTRY_RE = re.compile(r"^([0-9a-f]{64})\..+$")
+CACHE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 SESSION_DIR_PREFIX = ".session-"
 LSP_INDEX_DIR = ".lsp-index"
+LSP_POINTER_DIR = ".cache-pointers"
 LOCK_DIR = ".locks"
 LSP_INDEX_VERSION = 1
+LSP_POINTER_VERSION = 1
 CACHE_PRUNE_INTERVAL = 3600
 CACHE_MAX_AGE = 7 * 86400
 CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -315,18 +318,92 @@ def cache_path() -> Path:
     return base / f"rocq-proof-{os.getuid()}"
 
 
+def _private_dir_problem(path: Path) -> str | None:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return f"{path} is a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"{path} is not a directory"
+    uid = os.getuid()
+    if info.st_uid != uid:
+        return f"{path} is owned by uid {info.st_uid}, expected uid {uid}"
+    if info.st_mode & 0o077:
+        mode = stat.S_IMODE(info.st_mode)
+        return (
+            f"{path} has mode {mode:04o} "
+            f"(must be owner-only, e.g. 0700; run `chmod 700 {shlex.quote(str(path))}`)"
+        )
+    return None
+
+
+def _is_private_dir(path: Path) -> bool:
+    try:
+        return _private_dir_problem(path) is None
+    except OSError:
+        return False
+
+
+def _is_owned_regular_file(path: Path, *, nonempty: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(info.st_mode)
+        and stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and (not nonempty or info.st_size > 0)
+    )
+
+
+def _stamp_evidence(vo: Path, stamps: Sequence[str]) -> set[bytes]:
+    evidence: set[bytes] = set()
+    for suffix in stamps:
+        stamp = vo.with_suffix(suffix)
+        if not _is_owned_regular_file(stamp):
+            continue
+        try:
+            evidence.add(stamp.read_bytes())
+        except OSError:
+            continue
+    return evidence
+
+
 def _validate_private_cache(cache: Path) -> None:
-    info = cache.lstat()
-    if cache.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ProofError(f"expected a private, owned cache directory: {cache}")
+    if problem := _private_dir_problem(cache):
+        raise ProofError(f"expected a private, owned cache directory: {problem}")
 
 
 def cache_dir() -> Path:
     # Scratch belongs to one job. Keep compiled dependencies across jobs.
     cache = cache_path()
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
     _validate_private_cache(cache)
     return cache
+
+
+def work_dir(override: Path | None = None) -> Path | None:
+    """Resolve the parent directory for isolated staging trees."""
+    candidates: tuple[tuple[str, Path | str | None], ...] = (
+        ("--work-dir", override),
+        ("ROCQ_PROOF_WORK_DIR", os.getenv("ROCQ_PROOF_WORK_DIR")),
+        ("SCRATCH_DIR", os.getenv("SCRATCH_DIR")),
+    )
+    for source, raw in candidates:
+        if raw is None or raw == "":
+            continue
+        path = Path(os.path.abspath(os.path.expanduser(str(raw))))
+        if not path.exists():
+            raise ProofError(f"invalid {source}: directory does not exist: {path}")
+        if not path.is_dir():
+            raise ProofError(f"invalid {source}: not a directory: {path}")
+        if not os.access(path, os.W_OK | os.X_OK):
+            raise ProofError(f"invalid {source}: directory is not writable: {path}")
+        return path
+    return None
 
 
 @dataclass(frozen=True)
@@ -671,6 +748,105 @@ def _lsp_index_file(cache: Path, root: Path) -> Path:
     return cache / LSP_INDEX_DIR / f"{key}.json"
 
 
+def lsp_pointer_dir() -> Path:
+    """Return the owner-only directory mapping project roots to their latest cache directory."""
+    cache_home = os.getenv("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(os.path.abspath(os.path.expanduser(cache_home))) / "rocq-lsp" / LSP_POINTER_DIR
+
+
+def _lsp_pointer_file(root: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+    return lsp_pointer_dir() / f"{key}.json"
+
+
+def _record_lsp_pointer(resolved_root: Path, cache: Path) -> None:
+    """Record `resolved_root -> cache` so `rocq_lsp.py` locates custom `ROCQ_PROOF_CACHE_DIR` builds."""
+    if not _is_private_dir(cache):
+        return
+    ptr_dir = lsp_pointer_dir()
+    if ptr_dir.parent.is_symlink():
+        return
+    try:
+        ptr_dir.parent.mkdir(parents=True, exist_ok=True)
+        ptr_dir.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        return
+    if not _is_private_dir(ptr_dir):
+        return
+    target = _lsp_pointer_file(resolved_root)
+    payload = {
+        "version": LSP_POINTER_VERSION,
+        "root": str(resolved_root),
+        "cache_dir": str(cache.resolve()),
+        "updated_at": time.time(),
+    }
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=ptr_dir, prefix=".ptr-", suffix=".tmp")
+    except OSError:
+        return
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True)
+        tmp_path.replace(target)
+    except OSError:
+        pass
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def resolve_lsp_pointer(root: Path) -> Path | None:
+    """Return the latest recorded private cache directory for `root`, or None if missing/invalid."""
+    ptr_dir = lsp_pointer_dir()
+    if ptr_dir.parent.is_symlink() or not _is_private_dir(ptr_dir):
+        return None
+    resolved_root = root.resolve()
+    ptr_file = _lsp_pointer_file(resolved_root)
+    try:
+        st = ptr_file.lstat()
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or (st.st_mode & 0o077)
+    ):
+        return None
+    try:
+        data = json.loads(ptr_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != LSP_POINTER_VERSION
+        or data.get("root") != str(resolved_root)
+    ):
+        return None
+    raw_cache = data.get("cache_dir")
+    if not isinstance(raw_cache, str) or not os.path.isabs(raw_cache):
+        return None
+    pointed = Path(raw_cache)
+    if not _is_private_dir(pointed):
+        return None
+    return pointed
+
+
+def resolve_lsp_caches(root: Path, *, shared_cache: Path | None = None) -> list[Path]:
+    """Return candidate shared cache directories in priority order for `rocq_lsp.py`."""
+    if shared_cache is not None:
+        return [shared_cache]
+    if os.getenv("ROCQ_PROOF_CACHE_DIR"):
+        return [cache_path()]
+    candidates: list[Path] = []
+    if pointed := resolve_lsp_pointer(root):
+        candidates.append(pointed)
+    default = cache_path()
+    if not candidates or default.resolve() != candidates[0].resolve():
+        candidates.append(default)
+    return candidates
+
+
 def record_lsp_index(
     cache: Path,
     root: Path,
@@ -738,9 +914,12 @@ def record_lsp_index(
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
+    _record_lsp_pointer(resolved_root, cache)
 
 
 def _load_lsp_record(path: Path) -> dict | None:
+    if not _is_owned_regular_file(path):
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -768,6 +947,22 @@ def _record_compatible(record: dict, cfg: CoqProject) -> bool:
     return True
 
 
+def _valid_cached_vo(cache: Path, key: str) -> bool:
+    """Return True iff `cache/{key}.vo` is an owned non-empty regular file attested by a valid stamp."""
+    if not CACHE_KEY_RE.fullmatch(key):
+        return False
+    vo = cache / f"{key}.vo"
+    if not _is_owned_regular_file(vo, nonempty=True):
+        return False
+    evidence = _stamp_evidence(vo, (VERIFIED_SUFFIX, COMPILED_SUFFIX))
+    if not evidence:
+        return False
+    try:
+        return object_digest(vo) in evidence
+    except OSError:
+        return False
+
+
 def _consistent_objects(
     objects: dict[str, object],
     cache: Path,
@@ -778,13 +973,7 @@ def _consistent_objects(
         if rel not in local_set or not isinstance(info, dict):
             continue
         key = info.get("key")
-        if not isinstance(key, str) or not key:
-            continue
-        vo = cache / f"{key}.vo"
-        try:
-            if not vo.is_file() or vo.stat().st_size == 0:
-                continue
-        except OSError:
+        if not isinstance(key, str) or not _valid_cached_vo(cache, key):
             continue
         selected[rel] = info
     while True:
@@ -842,16 +1031,7 @@ def resolve_lsp_objects(
     target_vo_dir: Path | None,
 ) -> tuple[bool, list[tuple[str, str, str]]]:
     """Resolve consistent `.vo` objects and external maps from `shared_cache` for `root`."""
-    try:
-        info = shared_cache.lstat()
-    except OSError:
-        return False, []
-    if (
-        shared_cache.is_symlink()
-        or not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
+    if not _is_private_dir(shared_cache):
         return False, []
     index_dir = shared_cache / LSP_INDEX_DIR
     if not index_dir.is_dir() or index_dir.is_symlink():
@@ -1144,20 +1324,46 @@ class Project:
             keys[src] = hashlib.sha256(repr(inputs).encode() + (self.tree / src).read_bytes()).hexdigest()
         return keys
 
+    def _restore_digest(self, src: Path, key: str, stamps: Sequence[str]) -> bytes | None:
+        item = self.cache / f"{key}.vo"
+        if getattr(self.args, "rebuild", False) or not _is_owned_regular_file(item, nonempty=True):
+            return None
+        evidence = _stamp_evidence(item, stamps)
+        if not evidence:
+            return None
+        obj = self.tree / src.with_suffix(".vo")
+        try:
+            shutil.copyfile(item, obj)
+        except OSError:
+            obj.unlink(missing_ok=True)
+            return None
+        digest = object_digest(obj)
+        # A concurrent check may have republished the same key without auditing.
+        if digest not in evidence:
+            obj.unlink(missing_ok=True)
+            return None
+        return digest
+
     def restore(self, src: Path, key: str, *, verified: bool = False) -> bool:
         stamps = (VERIFIED_SUFFIX,) if verified else (VERIFIED_SUFFIX, COMPILED_SUFFIX)
-        item = self.cache / f"{key}.vo"
-        if getattr(self.args, "rebuild", False) or not item.is_file() or not item.stat().st_size:
+        return self._restore_digest(src, key, stamps) is not None
+
+    def _write_stamp(self, key: str, suffix: str, digest: bytes) -> None:
+        fd, tmp_name = tempfile.mkstemp(dir=self.cache, prefix=f".{key[:12]}-", suffix=suffix)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(digest)
+            tmp_path.replace(self.cache / f"{key}{suffix}")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _promote_compiled(self, src: Path, key: str) -> bool:
+        """Promote a verified-clean source's `.compiled` object to `VERIFIED_SUFFIX` under the build lock."""
+        digest = self._restore_digest(src, key, (COMPILED_SUFFIX,))
+        if digest is None:
             return False
-        evidence = {stamp.read_bytes() for stamp in map(item.with_suffix, stamps) if stamp.is_file()}
-        if not evidence:
-            return False
-        obj = self.tree / src.with_suffix(".vo")
-        shutil.copyfile(item, obj)
-        # A concurrent check may have republished the same key without auditing.
-        if object_digest(obj) not in evidence:
-            obj.unlink()
-            return False
+        self._write_stamp(key, VERIFIED_SUFFIX, digest)
         return True
 
     def _publish_cache(self, src: Path, key: str, *, audited: bool) -> None:
@@ -1246,6 +1452,8 @@ class Project:
             return None
         with self._cache_build_lock(src, key):
             if self.restore(src, key, verified=audit_assumptions):
+                return None
+            if audit_assumptions and self._promote_compiled(src, key):
                 return None
             return self._compile_and_publish(src, key, audit_assumptions)
 
@@ -1979,6 +2187,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         add_coq_options(cmd)
     for cmd in (about, search, check, probe, verify):
         cmd.add_argument("--timeout", type=float, metavar="SEC", help="per invocation, 0 for unlimited")
+        cmd.add_argument(
+            "--work-dir",
+            type=Path,
+            metavar="DIR",
+            help="parent directory for isolated staging trees (default: ROCQ_PROOF_WORK_DIR or SCRATCH_DIR)",
+        )
     for cmd in (outline, about, search, check, probe, verify, stop):
         cmd.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest _CoqProject)")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2282,12 +2496,13 @@ def main() -> None:
 
         rocq_session.run(args)
         return
+    stage_parent = work_dir(getattr(args, "work_dir", None))
     if use_lsp(args):
         import rocq_session
 
         if rocq_session.run(args) is not False:
             return
-    with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as workspace:
+    with tempfile.TemporaryDirectory(dir=stage_parent) as workspace:
         tree = Path(workspace)
         staged = stage(args.root, tree, args.maps)
         if args.mode == "verify":

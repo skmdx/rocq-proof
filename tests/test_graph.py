@@ -59,10 +59,11 @@ class GraphTest(ProofCLI):
         self.file.write_text("(* Axiom ignored : False. Print Assumptions I. *) Definition ok := I.\n")
         self.invoke("verify", "Example.v")
 
-    def test_legacy_stamp_and_unverified_target_cannot_satisfy_verify(self):
+    def test_legacy_stamp_cannot_satisfy_verify_and_print_assumptions_always_rejected(self):
         self.file.write_text("Axiom missing : False. Theorem bad : False. exact missing. Qed.\n")
         self.invoke("check", "Example.v")
         obj, = self.tmpdir.glob("*/*.vo")
+        obj.with_suffix(".compiled").unlink()
         obj.with_suffix(".verified-v2").write_text("ok\n")
         out = self.invoke("verify", "Example.v")
         self.assertIn("1 built, 0 cached", out)
@@ -76,6 +77,73 @@ class GraphTest(ProofCLI):
         pa_obj.with_suffix(".verified-v3").write_bytes(pa_obj.with_suffix(".compiled").read_bytes())
         rejected = self.invoke("verify", "Example.v", ok=False)
         self.assertIn("manual Print Assumptions in source is forbidden (use --closed)", rejected)
+
+    def test_verify_promotes_compiled_cache_from_check(self):
+        import os
+
+        (self.root / "Base.v").write_text("Definition base_n := 1.\n")
+        (self.root / "Mid.v").write_text("Require Import Base.\nDefinition mid_n := base_n + 1.\n")
+        (self.root / "Top.v").write_text(
+            "Require Import Mid.\nTheorem top_ok : mid_n = 2. reflexivity. Qed.\n"
+        )
+        self.invoke("check", "Top.v")
+        cache = self.tmpdir / f"rocq-proof-{os.getuid()}"
+        compiled_stamps = sorted(cache.glob("*.compiled"))
+        self.assertEqual(len(compiled_stamps), 3)
+        self.assertEqual(list(cache.glob("*.verified-v3")), [])
+
+        # Immediate verify promotes all .compiled entries to .verified-v3 without recompiling
+        # while still executing rocq check and --closed-all.
+        verified = self.invoke("verify", "Top.v", "--closed-all")
+        self.assertIn("verified 3 modules: 0 built, 3 cached", verified)
+        self.assertIn("rocq check succeeded (axioms: <none>)", verified)
+        self.assertIn("closed assumptions verified:", verified)
+        verified_stamps = sorted(cache.glob("*.verified-v3"))
+        self.assertEqual(len(verified_stamps), 3)
+        for stamp in verified_stamps:
+            self.assertEqual(stamp.read_bytes(), stamp.with_suffix(".compiled").read_bytes())
+
+        # Modifying only Top.v rebuilds only Top.v and reuses Base.v + Mid.v.
+        (self.root / "Top.v").write_text(
+            "Require Import Mid.\nTheorem top_ok : mid_n = 2. reflexivity. Qed.\n"
+            "Theorem top_ok2 : True. exact I. Qed.\n"
+        )
+        partial = self.invoke("verify", "Top.v", "--closed-all")
+        self.assertIn("verified 3 modules: 1 built, 2 cached", partial)
+
+        # Corrupting a .compiled object prevents promotion and forces a clean rebuild.
+        (self.root / "Top.v").write_text(
+            "Require Import Mid.\nTheorem top_ok : mid_n = 2. reflexivity. Qed.\n"
+            "Theorem top_ok3 : True. exact I. Qed.\n"
+        )
+        self.invoke("check", "Top.v")
+        newest_vo = max(cache.glob("*.vo"), key=lambda p: p.stat().st_mtime_ns)
+        self.assertFalse(newest_vo.with_suffix(".verified-v3").exists())
+        newest_vo.write_bytes(b"corrupted-vo-bytes")
+        rebuilt_corrupt = self.invoke("verify", "Top.v")
+        self.assertIn("verified 3 modules: 1 built, 2 cached", rebuilt_corrupt)
+
+        # --rebuild always recompiles even when .compiled and .verified-v3 stamps exist.
+        rebuilt_all = self.invoke("verify", "Top.v", "--rebuild", "--closed-all")
+        self.assertIn("verified 3 modules: 3 built, 0 cached", rebuilt_all)
+
+        # Source containing Print Assumptions is never promoted from .compiled to .verified-v3.
+        (self.root / "BadPA.v").write_text("Print Assumptions I.\n")
+        self.invoke("check", "BadPA.v")
+        pa_vo = max(cache.glob("*.vo"), key=lambda p: p.stat().st_mtime_ns)
+        self.assertTrue(pa_vo.with_suffix(".compiled").is_file())
+        self.assertFalse(pa_vo.with_suffix(".verified-v3").exists())
+        rejected = self.invoke("verify", "BadPA.v", ok=False)
+        self.assertIn("manual Print Assumptions in source is forbidden (use --closed)", rejected)
+        self.assertFalse(pa_vo.with_suffix(".verified-v3").exists())
+
+        # Kernel and --closed checks still reject axioms after .compiled -> .verified-v3 promotion.
+        (self.root / "Ax.v").write_text("Axiom leak : False.\nTheorem bad : False. exact leak. Qed.\n")
+        self.invoke("check", "Ax.v")
+        ax_kernel = self.invoke("verify", "Ax.v", "--closed", "bad", ok=False)
+        self.assertIn("Ax.leak", ax_kernel)
+        ax_closed = self.invoke("verify", "Ax.v", "--allow-kernel-axiom", "Ax.leak", "--closed", "bad", ok=False)
+        self.assertIn("Ax.leak", ax_closed)
 
     def test_verification_matches_the_exact_cached_object(self):
         self.file.write_text("Theorem ok : True. exact I. Qed.\n")
