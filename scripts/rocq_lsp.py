@@ -6,7 +6,13 @@ import sys
 from pathlib import Path
 
 from rocq_diagnostics import ProofError
-from rocq_proof import load_coqproject, parse_env_flags, resolve_lsp_caches, resolve_lsp_objects
+from rocq_proof import (
+    discover_root,
+    load_coqproject,
+    parse_env_flags,
+    resolve_lsp_caches,
+    resolve_lsp_objects,
+)
 from rocq_rpc import raise_oom_score_adj
 
 
@@ -67,7 +73,7 @@ def lsp_command(
 
 
 def main() -> None:
-    root = Path.cwd()
+    root = discover_root(Path.cwd().resolve())
     cache_home = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     cache = Path(cache_home) / "rocq-lsp" / root.relative_to(root.anchor)
     cache.mkdir(parents=True, exist_ok=True)

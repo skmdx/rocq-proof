@@ -795,13 +795,18 @@ def _record_lsp_pointer(resolved_root: Path, cache: Path) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def resolve_lsp_pointer(root: Path) -> Path | None:
-    """Return the latest recorded private cache directory for `root`, or None if missing/invalid."""
-    ptr_dir = lsp_pointer_dir()
-    if ptr_dir.parent.is_symlink() or not _is_private_dir(ptr_dir):
-        return None
-    resolved_root = root.resolve()
-    ptr_file = _lsp_pointer_file(resolved_root)
+def _ext_map_set(entries: object) -> frozenset[tuple[str, str, str]]:
+    if not isinstance(entries, (list, tuple)):
+        return frozenset()
+    return frozenset(
+        (str(m[0]), str(m[1]), str(m[2]))
+        for m in entries
+        if isinstance(m, (list, tuple)) and len(m) == 3
+    )
+
+
+def _read_lsp_pointer(ptr_file: Path, *, expected_root: Path | None = None) -> tuple[Path, float] | None:
+    """Validate and parse a pointer file, returning `(cache_dir, updated_at)` or None."""
     try:
         st = ptr_file.lstat()
     except OSError:
@@ -817,11 +822,12 @@ def resolve_lsp_pointer(root: Path) -> Path | None:
         data = json.loads(ptr_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if (
-        not isinstance(data, dict)
-        or data.get("version") != LSP_POINTER_VERSION
-        or data.get("root") != str(resolved_root)
-    ):
+    if not isinstance(data, dict) or data.get("version") != LSP_POINTER_VERSION:
+        return None
+    raw_root = data.get("root")
+    if not isinstance(raw_root, str) or not os.path.isabs(raw_root):
+        return None
+    if expected_root is not None and raw_root != str(expected_root):
         return None
     raw_cache = data.get("cache_dir")
     if not isinstance(raw_cache, str) or not os.path.isabs(raw_cache):
@@ -829,7 +835,40 @@ def resolve_lsp_pointer(root: Path) -> Path | None:
     pointed = Path(raw_cache)
     if not _is_private_dir(pointed):
         return None
-    return pointed
+    raw_ts = data.get("updated_at", 0.0)
+    updated_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and math.isfinite(raw_ts) else 0.0
+    return pointed, updated_at
+
+
+def resolve_lsp_pointer(root: Path) -> Path | None:
+    """Return the latest recorded private cache directory for `root`, or None if missing/invalid."""
+    ptr_dir = lsp_pointer_dir()
+    if ptr_dir.parent.is_symlink() or not _is_private_dir(ptr_dir):
+        return None
+    resolved_root = root.resolve()
+    parsed = _read_lsp_pointer(_lsp_pointer_file(resolved_root), expected_root=resolved_root)
+    return None if parsed is None else parsed[0]
+
+
+def _peer_lsp_pointers(exclude_file: Path) -> list[Path]:
+    """Return other valid private cache directories from `.cache-pointers/`, newest first."""
+    ptr_dir = lsp_pointer_dir()
+    if ptr_dir.parent.is_symlink() or not _is_private_dir(ptr_dir):
+        return []
+    found: list[tuple[float, Path]] = []
+    try:
+        entries = list(ptr_dir.glob("*.json"))
+    except OSError:
+        return []
+    for ptr_file in entries:
+        if ptr_file == exclude_file:
+            continue
+        parsed = _read_lsp_pointer(ptr_file)
+        if parsed is not None:
+            pointed, updated_at = parsed
+            found.append((updated_at, pointed))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in found]
 
 
 def resolve_lsp_caches(root: Path, *, shared_cache: Path | None = None) -> list[Path]:
@@ -839,12 +878,27 @@ def resolve_lsp_caches(root: Path, *, shared_cache: Path | None = None) -> list[
     if os.getenv("ROCQ_PROOF_CACHE_DIR"):
         return [cache_path()]
     candidates: list[Path] = []
-    if pointed := resolve_lsp_pointer(root):
-        candidates.append(pointed)
-    default = cache_path()
-    if not candidates or default.resolve() != candidates[0].resolve():
-        candidates.append(default)
+    seen: set[Path] = set()
+
+    def add(path: Path | None) -> None:
+        if path is None:
+            return
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(path)
+
+    resolved_root = root.resolve()
+    add(resolve_lsp_pointer(resolved_root))
+    add(cache_path())
+    for peer in _peer_lsp_pointers(_lsp_pointer_file(resolved_root)):
+        add(peer)
     return candidates
+
+
+def _pointer_has_objects(cache: Path, resolved_root: Path) -> bool:
+    rec = _load_lsp_record(_lsp_index_file(cache, resolved_root))
+    return bool(rec and rec.get("objects"))
 
 
 def record_lsp_index(
@@ -865,8 +919,11 @@ def record_lsp_index(
     maps_list = [list(m) for m in maps]
     ext_list = [list(m) for m in external_maps]
     args_list = list(coq_args)
+    ext_set = _ext_map_set(ext_list)
+    sem_args = _semantic_args(args_list)
 
     lock_fd: int | None = None
+    live: dict[str, dict[str, object]] = {}
     try:
         if fcntl is not None:
             lock_fd = os.open(index_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -879,8 +936,8 @@ def record_lsp_index(
                     isinstance(existing, dict)
                     and existing.get("version") == LSP_INDEX_VERSION
                     and existing.get("maps") == maps_list
-                    and existing.get("external_maps") == ext_list
-                    and existing.get("coq_args") == args_list
+                    and _ext_map_set(existing.get("external_maps")) == ext_set
+                    and _semantic_args(existing.get("coq_args") or ()) == sem_args
                     and isinstance(existing.get("objects"), dict)
                 ):
                     merged = dict(existing["objects"])
@@ -914,7 +971,14 @@ def record_lsp_index(
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
-    _record_lsp_pointer(resolved_root, cache)
+    prev_cache = resolve_lsp_pointer(resolved_root)
+    if (
+        live
+        or prev_cache is None
+        or prev_cache.resolve() == cache.resolve()
+        or not _pointer_has_objects(prev_cache, resolved_root)
+    ):
+        _record_lsp_pointer(resolved_root, cache)
 
 
 def _load_lsp_record(path: Path) -> dict | None:
@@ -1072,7 +1136,7 @@ def resolve_lsp_objects(
             rec = _load_lsp_record(path)
             if rec is None or not _record_compatible(rec, cfg):
                 continue
-            if required_ext is not None and rec.get("external_maps") != required_ext:
+            if required_ext is not None and _ext_map_set(rec.get("external_maps")) != _ext_map_set(required_ext):
                 continue
             consistent = _consistent_objects(rec.get("objects", {}), shared_cache, local_set)
             verified_hits = sum(
@@ -1090,12 +1154,38 @@ def resolve_lsp_objects(
 
     if exact_rec is not None:
         chosen = exact_rec
-        merged: dict[str, object] = {}
+        merged: dict[str, object] = dict(exact_rec.get("objects", {}))
         _, peer_objs = best_peer_record(required_ext=exact_rec.get("external_maps"))
-        for rel, entry in peer_objs.items():
-            if entry.get("source_sha256") and source_sha256(rel) == entry.get("source_sha256"):
+        verified_peer = {
+            rel: entry
+            for rel, entry in peer_objs.items()
+            if (cur_sha := source_sha256(rel)) and entry.get("source_sha256") == cur_sha
+        }
+        for rel, entry in verified_peer.items():
+            existing_entry = merged.get(rel)
+            if not (isinstance(existing_entry, dict) and existing_entry.get("source_sha256") == entry["source_sha256"]):
                 merged[rel] = entry
-        merged.update(exact_rec.get("objects", {}))
+        while True:
+            upgraded = False
+            for rel, entry in verified_peer.items():
+                existing_entry = merged.get(rel)
+                if existing_entry is entry or not isinstance(existing_entry, dict):
+                    continue
+                existing_deps = existing_entry.get("deps") or {}
+                peer_deps = entry.get("deps") or {}
+                existing_broken = any(
+                    not isinstance(dep_entry := merged.get(dep), dict) or dep_entry.get("key") != dep_key
+                    for dep, dep_key in existing_deps.items()
+                )
+                peer_matches = all(
+                    isinstance(dep_entry := merged.get(dep), dict) and dep_entry.get("key") == dep_key
+                    for dep, dep_key in peer_deps.items()
+                )
+                if existing_broken and peer_matches:
+                    merged[rel] = entry
+                    upgraded = True
+            if not upgraded:
+                break
         chosen_objects = _consistent_objects(merged, shared_cache, local_set)
     else:
         chosen, chosen_objects = best_peer_record()
@@ -1154,6 +1244,7 @@ class Project:
         self._external_digests: dict[Path, bytes] = {}
         self.built = self.reused = 0
         self.target_key: str | None = None
+        self._reuse_target = False
         self.target_reused = False
         self._target_deps: dict[str, str] = {}
 
@@ -1593,20 +1684,22 @@ class Project:
 
     def prepare(self, target: Path) -> None:
         graph = self.dependencies([target])
-        reuse = self.args.mode == "check" and not self.args.closed and not self.args.slow
-        if len(graph) == 1 and not reuse:
+        names = [] if getattr(self.args, "closed_all", False) else getattr(self.args, "closed", ())
+        cache_target = self.args.mode == "check" and not names
+        self._reuse_target = cache_target and not self.args.slow
+        if len(graph) == 1 and not cache_target:
             self.external_digests(target)
             self._record_lsp_index({})
             return
         keys = self.cache_keys(graph)
-        self.target_key = keys[target] if reuse else None
-        self._target_deps = {str(dep): keys[dep] for dep in graph[target]} if reuse else {}
+        self.target_key = keys[target] if cache_target else None
+        self._target_deps = {str(dep): keys[dep] for dep in graph[target]} if cache_target else {}
         self.build_graph(graph, exclude={target}, keys=keys)
 
     def compile_check(self, target: Path) -> Compilation:
         if self.target_key is None:
             return self.compile(target)
-        if self.restore(target, self.target_key):
+        if self._reuse_target and self.restore(target, self.target_key):
             self.target_reused = True
             self._record_lsp_index({target: (self.target_key, self._target_deps)})
             return Compilation(0, "", [])

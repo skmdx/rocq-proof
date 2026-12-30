@@ -1285,6 +1285,67 @@ class RocqProofTest(ProofCLI):
         finally:
             self.env["PATH"] = saved_path
 
+    def test_default_timeout_forbidden_in_static_audit(self):
+        self.file.write_text(
+            "Set Default Timeout 8.\n"
+            "Unset Default Timeout.\n"
+            "Local Set Default Timeout 5.\n"
+            "Global Set Default Timeout 5.\n"
+            "Export Set Default Timeout 5.\n"
+            "#[local] Set Default Timeout 5.\n"
+            "#[global] Unset Default Timeout.\n"
+            "Local Unset Default Timeout.\n"
+            "Global Unset Default Timeout.\n"
+            "Export Unset Default Timeout.\n"
+            "Time Set (* comment *) Default\n  Timeout 8.\n"
+            "Timeout 10 Unset Default Timeout.\n"
+        )
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = str(self.root)
+        try:
+            static_out = self.invoke("verify", "--static", ok=False)
+            self.assertIn("DEFAULT_TIMEOUT Example.v:1:", static_out)
+            self.assertIn("DEFAULT_TIMEOUT Example.v:2:", static_out)
+            self.assertIn("DEFAULT_TIMEOUT Example.v:3:", static_out)
+            self.assertNotIn("rocq is not on PATH", static_out)
+
+            json_raw = self.invoke("verify", "--static", "--json", ok=False)
+            payload = json.JSONDecoder().raw_decode(json_raw[json_raw.index("{"):])[0]
+            self.assertEqual(len(payload["violations"]), 12)
+            self.assertTrue(all(v.startswith("DEFAULT_TIMEOUT ") for v in payload["violations"]))
+            self.assertEqual(payload["smells"], [])
+
+            full_err = self.invoke("verify", ok=False)
+            self.assertIn("DEFAULT_TIMEOUT Example.v:1:", full_err)
+            self.assertIn("static audit failed", full_err)
+            self.assertNotIn("rocq is not on PATH", full_err)
+
+            # Unset ... Checking stays BYPASS rather than DEFAULT_TIMEOUT.
+            self.file.write_text(
+                "Unset Guard Checking.\n"
+                "Export Unset Positivity Checking.\n"
+                "Set Default Timeout 4.\n"
+            )
+            mix_raw = self.invoke("verify", "--static", "--json", ok=False)
+            mix = json.JSONDecoder().raw_decode(mix_raw[mix_raw.index("{"):])[0]
+            self.assertEqual(len(mix["violations"]), 3)
+            self.assertEqual(sum(v.startswith("BYPASS ") for v in mix["violations"]), 2)
+            self.assertEqual(sum(v.startswith("DEFAULT_TIMEOUT ") for v in mix["violations"]), 1)
+
+            # Comments, strings, Test Default Timeout, other Set options, and Timeout N prefixes pass.
+            self.file.write_text(
+                "(* Set Default Timeout 8. Unset Default Timeout. *)\n"
+                "Require Import Corelib.Strings.PrimString.\n"
+                "Set Printing Universes.\n"
+                "Test Default Timeout.\n"
+                'Definition msg := "Set Default Timeout 8. Unset Default Timeout.".\n'
+                "Timeout 5 Lemma ok : True. exact I. Qed.\n"
+            )
+            clean_payload = json.loads(self.invoke("verify", "--static", "--json"))
+            self.assertEqual(clean_payload["violations"], [])
+        finally:
+            self.env["PATH"] = saved_path
+
     def test_kernel_and_named_checks_without_inline_commands(self):
         text = ("Definition answer := 42.\n"
                 "Theorem good : answer = 42. reflexivity. Qed.\n"
@@ -2849,6 +2910,179 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 self.assertIsNone(proof.resolve_lsp_pointer(proj))
                 lsp.lsp_command(proj, lsp_cache, "/coqlib")
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
+
+    def test_rocq_lsp_peer_worktree_custom_cache_nonsemantic_args_and_slow_check(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+            lsp = importlib.import_module("rocq_lsp")
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            ext = base / "hott"
+            _build_noinit_extlib(ext, logical="HoTT")
+            xdg = base / "xdg_cache"
+            empty_tmp = base / "empty_tmp"
+            empty_tmp.mkdir()
+            custom_cache = base / "custom_cache"
+            custom_cache.mkdir(mode=0o700)
+            empty_cache = base / "empty_cache"
+            empty_cache.mkdir(mode=0o700)
+
+            wt_build = base / "wt_build"
+            (wt_build / "src").mkdir(parents=True)
+            (wt_build / "_CoqProject").write_text("-arg -noinit -arg -indices-matter\n-Q src Presheaf\n")
+            (wt_build / "src" / "ClosedCat.v").write_text(
+                "From HoTT Require Import ExtBase.\n"
+                "Theorem u_eq : paths tt tt.\nProof. exact (idpath tt). Qed.\n"
+            )
+            (wt_build / "src" / "Main.v").write_text(
+                "From HoTT Require Import ExtBase.\n"
+                "From Presheaf Require Import ClosedCat.\n"
+                "Definition main_eq : paths tt tt := u_eq.\n"
+            )
+            wt_inspect = base / "wt_inspect"
+            shutil.copytree(wt_build, wt_inspect)
+
+            def run_tool(cache_dir: Path, *cli_args: str) -> str:
+                env = {
+                    **os.environ,
+                    "XDG_CACHE_HOME": str(xdg),
+                    "ROCQ_PROOF_CACHE_DIR": str(cache_dir),
+                    "ROCQ_PROOF_FLAGS": "",
+                    "ROCQ_PROOF_NO_LSP": "1",
+                }
+                proc = subprocess.run(
+                    [sys.executable, str(TOOL), *cli_args],
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+                return proc.stdout
+
+            # 1. check --slow publishes and indexes the freshly compiled target .vo without reusing.
+            slow_out = run_tool(
+                custom_cache, "check", str(wt_build / "src" / "ClosedCat.v"), "--slow", "-Q", str(ext), "HoTT"
+            )
+            self.assertNotIn("reused target", slow_out)
+
+            # 2. Full verify indexes both ClosedCat.vo and Main.vo into custom_cache.
+            run_tool(custom_cache, "verify", "--root", str(wt_build), "-Q", str(ext), "HoTT")
+
+            # 3. Non-semantic --arg on probe does NOT wipe existing objects from .lsp-index,
+            #    and an empty-cache leaf probe does NOT clobber the existing pointer.
+            run_tool(
+                custom_cache, "probe", f"{wt_build / 'src' / 'ClosedCat.v'}:end",
+                "-e", "Check u_eq.", "-Q", str(ext), "HoTT", "--arg", "-w", "--arg", "-all",
+            )
+            run_tool(
+                empty_cache, "probe", f"{wt_build / 'src' / 'ClosedCat.v'}:end",
+                "-e", "Check u_eq.", "-Q", str(ext), "HoTT",
+            )
+
+            # Simulate symbols.service: no ROCQ_PROOF_CACHE_DIR, no ROCQ_PROOF_FLAGS, empty default TMPDIR.
+            sym_env = {
+                **{k: v for k, v in os.environ.items() if k not in ("ROCQ_PROOF_CACHE_DIR", "ROCQ_PROOF_FLAGS")},
+                "XDG_CACHE_HOME": str(xdg),
+                "TMPDIR": str(empty_tmp),
+            }
+            with patch.dict(os.environ, sym_env, clear=True):
+                self.assertEqual(proof.resolve_lsp_pointer(wt_build), custom_cache)
+                # Peer worktree (never ran rocq-proof itself) discovers custom_cache via peer pointers.
+                self.assertEqual(proof.discover_root(wt_inspect / "src"), wt_inspect)
+                lsp_cache = xdg / "rocq-lsp" / wt_inspect.relative_to(wt_inspect.anchor)
+                lsp_cache.mkdir(parents=True, exist_ok=True)
+                coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
+                cmd = lsp.lsp_command(wt_inspect, lsp_cache, coqlib)
+
+            shared_vo_src = (lsp_cache / "shared-vo" / "src").resolve()
+            self.assertEqual(
+                cmd,
+                [
+                    "rocq-lsp", "--coqlib", coqlib,
+                    "-Q", f"{shared_vo_src},Presheaf",
+                    "-Q", f"{ext},HoTT",
+                ],
+            )
+            self.assertEqual(Path(os.readlink(shared_vo_src / "ClosedCat.vo")).parent, custom_cache)
+            self.assertEqual(Path(os.readlink(shared_vo_src / "Main.vo")).parent, custom_cache)
+
+            # 4. Real rocq-lsp end-to-end check on wt_inspect/src/Main.v without ROCQ_PROOF_CACHE_DIR/HoTT env.
+            if shutil.which("rocq-lsp") is not None:
+                with subprocess.Popen(
+                    cmd, cwd=lsp_cache, env=sym_env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as proc:
+                    try:
+                        def send(msg: dict) -> None:
+                            raw = json.dumps(msg).encode()
+                            assert proc.stdin is not None
+                            proc.stdin.write(f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+                            proc.stdin.flush()
+
+                        def recv() -> dict:
+                            assert proc.stdout is not None
+                            headers: dict[str, str] = {}
+                            while True:
+                                line = proc.stdout.readline()
+                                if not line or line in (b"\r\n", b"\n"):
+                                    break
+                                k, v = line.decode().split(":", 1)
+                                headers[k.lower()] = v.strip()
+                            return json.loads(proc.stdout.read(int(headers["content-length"])).decode())
+
+                        send({
+                            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"processId": os.getpid(), "rootUri": wt_inspect.as_uri(), "capabilities": {}},
+                        })
+                        while recv().get("id") != 1:
+                            pass
+                        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                        main_v = wt_inspect / "src" / "Main.v"
+                        send({
+                            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                            "params": {
+                                "textDocument": {
+                                    "uri": main_v.as_uri(), "languageId": "coq",
+                                    "version": 1, "text": main_v.read_text(),
+                                }
+                            },
+                        })
+                        send({
+                            "jsonrpc": "2.0", "id": 2, "method": "proof/goals",
+                            "params": {
+                                "textDocument": {"uri": main_v.as_uri(), "version": 1},
+                                "position": {"line": 2, "character": 40},
+                            },
+                        })
+                        diags: list[dict] = []
+                        while True:
+                            msg = recv()
+                            if msg.get("method") == "textDocument/publishDiagnostics":
+                                diags = msg["params"]["diagnostics"]
+                            elif msg.get("id") == 2:
+                                break
+                        self.assertEqual(diags, [])
+                    finally:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+
+            # 5. Stale exact record in same cache upgrades from source_sha256-matched peer record.
+            run_tool(custom_cache, "verify", "--root", str(wt_inspect), "-Q", str(ext), "HoTT")
+            old_cc_target = os.readlink(shared_vo_src / "ClosedCat.vo")
+            updated_cc = (
+                "From HoTT Require Import ExtBase.\n"
+                "Theorem u_eq : paths tt tt.\nProof. exact (idpath tt). Qed.\n"
+                "Definition u_eq2 : paths tt tt := u_eq.\n"
+            )
+            (wt_build / "src" / "ClosedCat.v").write_text(updated_cc)
+            (wt_inspect / "src" / "ClosedCat.v").write_text(updated_cc)
+            run_tool(custom_cache, "verify", "--root", str(wt_build), "-Q", str(ext), "HoTT")
+            with patch.dict(os.environ, sym_env, clear=True):
+                lsp.lsp_command(wt_inspect, lsp_cache, coqlib)
+            self.assertNotEqual(os.readlink(shared_vo_src / "ClosedCat.vo"), old_cc_target)
+            self.assertTrue((shared_vo_src / "Main.vo").is_symlink())
 
 
 class CoqProjectExternalLibCLITest(ProofCLI):

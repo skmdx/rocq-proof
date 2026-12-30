@@ -224,9 +224,16 @@ class Session:
                 project.external_digests(target),
                 {p: key for p, key in keys.items() if p != target},
             )
+            target_cached = (
+                {target: (keys[target], {str(dep): keys[dep] for dep in graph[target]})}
+                if proof._valid_cached_vo(self.cache, keys[target])
+                else {}
+            )
             if identity != self.identity:
                 self.close()
                 project.build_graph(graph, exclude={target}, keys=keys)
+                if target_cached:
+                    project._record_lsp_index(target_cached)
                 coqlib = project.run("c", "-where").stdout.strip()
                 self.document = staging.enter_context(
                     open_document(
@@ -236,6 +243,8 @@ class Session:
                 )
                 self.identity = identity
                 self.resources = staging.pop_all()
+            else:
+                project._record_lsp_index(target_cached)
             assert self.document is not None
             self.document.max_mem_mb = max_mem_mb
             self.document.client = client

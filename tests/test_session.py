@@ -833,6 +833,60 @@ class SessionTest(ProofCLI):
         self.assertIn("objects: 1 .vo (", status_after)
         self.assertIn("sessions: 0 active (0.0 MB), 0 stale (0.0 MB)", status_after)
 
+    def test_lsp_warm_daemon_refreshes_pointer_and_indexes_cached_target(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+            lsp = importlib.import_module("rocq_lsp")
+
+        (self.root / "_CoqProject").write_text("-Q . Demo\n")
+        (self.root / "Base.v").write_text("Definition base_val : nat := 42.\n")
+        self.file.write_text("From Demo Require Import Base.\nLemma ok : base_val = 42. reflexivity. Qed.\n")
+
+        xdg = self.tmpdir / "xdg_warm"
+        cache_a = self.tmpdir / "cache_a"
+        cache_b = self.tmpdir / "cache_b"
+        cache_a.mkdir(mode=0o700)
+        cache_b.mkdir(mode=0o700)
+        self.env["XDG_CACHE_HOME"] = str(xdg)
+
+        def invoke_with_cache(cache_dir: Path, *args: str) -> str:
+            saved = self.env.get("ROCQ_PROOF_CACHE_DIR")
+            self.env["ROCQ_PROOF_CACHE_DIR"] = str(cache_dir)
+            try:
+                return self.invoke(*args)
+            finally:
+                if saved is None:
+                    self.env.pop("ROCQ_PROOF_CACHE_DIR", None)
+                else:
+                    self.env["ROCQ_PROOF_CACHE_DIR"] = saved
+
+        try:
+            # 1. Start warm daemon in cache_a, then populate Example.vo in cache_a via verify.
+            self.assertIn("checked Example.v (rocq-lsp)", invoke_with_cache(cache_a, "check", "Example.v"))
+            invoke_with_cache(cache_a, "verify", "Example.v")
+
+            # 2. Switch pointer to cache_b via verify.
+            invoke_with_cache(cache_b, "verify", "Example.v")
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg)}, clear=False):
+                self.assertEqual(proof.resolve_lsp_pointer(self.root), cache_b)
+
+            # 3. Warm daemon hit in cache_a refreshes pointer back to cache_a and indexes cached Example.vo.
+            self.assertIn("checked Example.v (rocq-lsp)", invoke_with_cache(cache_a, "check", "Example.v"))
+            with patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": str(xdg), "ROCQ_PROOF_FLAGS": ""},
+                clear=False,
+            ):
+                os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
+                self.assertEqual(proof.resolve_lsp_pointer(self.root), cache_a)
+                lsp_cache = self.root / "lsp-warm-cache"
+                cmd = lsp.lsp_command(self.root, lsp_cache, "/coqlib")
+            shared_vo = (lsp_cache / "shared-vo").resolve()
+            self.assertEqual(cmd, ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo"])
+            self.assertEqual(Path(os.readlink(shared_vo / "Example.vo")).parent, cache_a)
+        finally:
+            invoke_with_cache(cache_a, "stop", "--all")
+
     def test_lsp_broken_pipe_preserves_failure_exit_code(self):
         # Multi-line failing LSP check (>4KB output) truncated after 1 line on stderr=STDOUT
         # must exit 1 (not 120, not 0).
