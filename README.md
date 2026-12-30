@@ -69,7 +69,7 @@ Codex / エージェントスキルとして利用する場合は、リポジト
 
 ### `rocq_lsp.py`（Symbols 連携）と隔離キャッシュ
 
-- `scripts/rocq_lsp.py` は `rocq-proof verify --export-vo "${XDG_CACHE_HOME:-$HOME/.cache}/rocq-lsp$PWD/vo"` で出力された `.vo` があればそれを優先しつつ、未出力の場合も共有キャッシュの `.lsp-index` から整合する `.vo` と外部 `-Q`/`-R` を自動解決して `rocq-lsp` を起動します。
+- `scripts/rocq_lsp.py` は `rocq-proof verify --export-vo "${XDG_CACHE_HOME:-$HOME/.cache}/rocq-lsp$PWD/vo"` で出力された `.vo` があればそれを優先しつつ、未出力の場合も共有キャッシュの `.lsp-index` から `coqlib`・Rocq 版・外部 `.vo` ダイジェスト・ソース SHA-256 が整合する `.vo` と外部 `-Q`/`-R` を自動解決して `rocq-lsp` を起動します。
 - `ROCQ_PROOF_CACHE_DIR` が未設定の環境（例: `symbols.service`）では `${XDG_CACHE_HOME:-$HOME/.cache}/rocq-lsp/.cache-pointers` の所有者限定ポインタ（対象ルートの最新キャッシュ → 既定キャッシュ → ソース SHA-256 一致が確認できる peer worktree のキャッシュ）の順に安全検証付きで探索し、削除済み・権限不正・ダイジェスト不整合時はフォールバックします。
 - `rocq-proof` の `verify`・`check`（バッチ `--slow` / `--closed-all` および LSP 依存ビルド/既存キャッシュ）は `.lsp-index` と `.cache-pointers` を更新し、非セマンティックな `--arg` 差分で既存オブジェクト索引を消去しないよう管理します。
 

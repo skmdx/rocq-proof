@@ -7,7 +7,6 @@ from pathlib import Path
 
 from rocq_diagnostics import ProofError
 from rocq_proof import (
-    discover_root,
     load_coqproject,
     parse_env_flags,
     resolve_lsp_caches,
@@ -16,12 +15,22 @@ from rocq_proof import (
 from rocq_rpc import raise_oom_score_adj
 
 
+def discover_lsp_root(anchor: Path) -> Path:
+    """Walk upward from `anchor` and stop at the nearest `_RocqProject` or `_CoqProject`."""
+    resolved = anchor.resolve()
+    for directory in (resolved, *resolved.parents):
+        if (directory / "_RocqProject").exists() or (directory / "_CoqProject").is_file():
+            return directory
+    return resolved
+
+
 def lsp_command(
     root: Path,
     cache: Path,
     coqlib: str,
     *,
     shared_cache: Path | None = None,
+    rocq_version: str | None = None,
 ) -> list[str]:
     args = ["rocq-lsp", "--coqlib", coqlib]
     # rocq-proof verify --export-vo "${XDG_CACHE_HOME:-$HOME/.cache}/rocq-lsp$PWD/vo"
@@ -35,7 +44,9 @@ def lsp_command(
     if exported.is_dir():
         vo_root: Path | None = exported
         for shared in candidates:
-            _, ext = resolve_lsp_objects(root, cfg, shared, None)
+            _, ext = resolve_lsp_objects(
+                root, cfg, shared, None, coqlib=coqlib, rocq_version=rocq_version
+            )
             if ext:
                 shared_ext = ext
                 break
@@ -44,7 +55,9 @@ def lsp_command(
         vo_root = None
         fallback_ext: list[tuple[str, str, str]] = []
         for shared in candidates:
-            has_vo, ext = resolve_lsp_objects(root, cfg, shared, shared_vo)
+            has_vo, ext = resolve_lsp_objects(
+                root, cfg, shared, shared_vo, coqlib=coqlib, rocq_version=rocq_version
+            )
             if has_vo:
                 vo_root = shared_vo
                 shared_ext = ext
@@ -73,14 +86,15 @@ def lsp_command(
 
 
 def main() -> None:
-    root = discover_root(Path.cwd().resolve())
+    root = discover_lsp_root(Path.cwd().resolve())
     cache_home = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     cache = Path(cache_home) / "rocq-lsp" / root.relative_to(root.anchor)
     cache.mkdir(parents=True, exist_ok=True)
 
     # Objects built by rocq-proof must use the same Corelib as the host compiler.
     coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
-    args = lsp_command(root, cache, coqlib)
+    rocq_version = subprocess.check_output(["rocq", "--print-version"], text=True).strip()
+    args = lsp_command(root, cache, coqlib, rocq_version=rocq_version)
 
     # LSP supplies the workspace URI. Keep tactic caches outside the checkout.
     os.chdir(cache)

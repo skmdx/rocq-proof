@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,7 +104,7 @@ SESSION_DIR_PREFIX = ".session-"
 LSP_INDEX_DIR = ".lsp-index"
 LSP_POINTER_DIR = ".cache-pointers"
 LOCK_DIR = ".locks"
-LSP_INDEX_VERSION = 1
+LSP_INDEX_VERSION = 2
 LSP_POINTER_VERSION = 1
 CACHE_PRUNE_INTERVAL = 3600
 CACHE_MAX_AGE = 7 * 86400
@@ -896,9 +896,49 @@ def resolve_lsp_caches(root: Path, *, shared_cache: Path | None = None) -> list[
     return candidates
 
 
+def _norm_coqlib(coqlib: str | Path) -> str:
+    return str(Path(coqlib).resolve())
+
+
+def _current_external_digest(ext_path: str) -> str | None:
+    path = Path(ext_path)
+    if not path.is_absolute() or not path.is_file():
+        return None
+    try:
+        return object_digest(path).hex()
+    except OSError:
+        return None
+
+
+def _external_digests_valid(
+    info: dict,
+    ext_digest: Callable[[str], str | None],
+) -> bool:
+    raw = info.get("external_digests")
+    if not isinstance(raw, dict):
+        return False
+    for ext_path, expected in raw.items():
+        if not isinstance(ext_path, str) or not isinstance(expected, str):
+            return False
+        if ext_digest(ext_path) != expected:
+            return False
+    return True
+
+
 def _pointer_has_objects(cache: Path, resolved_root: Path) -> bool:
     rec = _load_lsp_record(_lsp_index_file(cache, resolved_root))
-    return bool(rec and rec.get("objects"))
+    if not rec:
+        return False
+    for info in rec.get("objects", {}).values():
+        if isinstance(info, dict):
+            key = info.get("key")
+            if (
+                isinstance(key, str)
+                and CACHE_KEY_RE.fullmatch(key)
+                and _is_owned_regular_file(cache / f"{key}.vo", nonempty=True)
+            ):
+                return True
+    return False
 
 
 def record_lsp_index(
@@ -908,6 +948,9 @@ def record_lsp_index(
     external_maps: Sequence[tuple[str, str, str]],
     coq_args: Sequence[str],
     entries: dict[str, dict[str, object]],
+    *,
+    coqlib: str | Path,
+    rocq_version: str,
 ) -> None:
     """Persist lightweight project-root metadata so rocq_lsp.py resolves shared cache objects."""
     if not entries and not external_maps:
@@ -921,6 +964,8 @@ def record_lsp_index(
     args_list = list(coq_args)
     ext_set = _ext_map_set(ext_list)
     sem_args = _semantic_args(args_list)
+    coqlib_str = _norm_coqlib(coqlib)
+    version_str = rocq_version.strip()
 
     lock_fd: int | None = None
     live: dict[str, dict[str, object]] = {}
@@ -935,6 +980,8 @@ def record_lsp_index(
                 if (
                     isinstance(existing, dict)
                     and existing.get("version") == LSP_INDEX_VERSION
+                    and existing.get("coqlib") == coqlib_str
+                    and existing.get("rocq_version") == version_str
                     and existing.get("maps") == maps_list
                     and _ext_map_set(existing.get("external_maps")) == ext_set
                     and _semantic_args(existing.get("coq_args") or ()) == sem_args
@@ -954,6 +1001,8 @@ def record_lsp_index(
         payload = {
             "version": LSP_INDEX_VERSION,
             "root": str(resolved_root),
+            "coqlib": coqlib_str,
+            "rocq_version": version_str,
             "maps": maps_list,
             "external_maps": ext_list,
             "coq_args": args_list,
@@ -995,7 +1044,26 @@ def _load_lsp_record(path: Path) -> dict | None:
     return data
 
 
-def _record_compatible(record: dict, cfg: CoqProject) -> bool:
+def _record_compatible(
+    record: dict,
+    cfg: CoqProject,
+    *,
+    coqlib: str | None = None,
+    rocq_version: str | None = None,
+) -> bool:
+    rec_coqlib = record.get("coqlib")
+    rec_version = record.get("rocq_version")
+    if (
+        not isinstance(rec_coqlib, str)
+        or not rec_coqlib
+        or not isinstance(rec_version, str)
+        or not rec_version
+    ):
+        return False
+    if coqlib is not None and _norm_coqlib(rec_coqlib) != _norm_coqlib(coqlib):
+        return False
+    if rocq_version is not None and rec_version.strip() != rocq_version.strip():
+        return False
     rec_maps = [tuple(m) for m in record.get("maps", ()) if isinstance(m, list) and len(m) == 3]
     if rec_maps != list(cfg.maps):
         return False
@@ -1031,13 +1099,20 @@ def _consistent_objects(
     objects: dict[str, object],
     cache: Path,
     local_set: set[str],
+    *,
+    vo_valid: Callable[[str], bool] | None = None,
+    ext_digest: Callable[[str], str | None] | None = None,
 ) -> dict[str, dict]:
+    check_vo = vo_valid if vo_valid is not None else lambda key: _valid_cached_vo(cache, key)
+    check_ext = ext_digest if ext_digest is not None else _current_external_digest
     selected: dict[str, dict] = {}
     for rel, info in objects.items():
         if rel not in local_set or not isinstance(info, dict):
             continue
         key = info.get("key")
-        if not isinstance(key, str) or not _valid_cached_vo(cache, key):
+        if not isinstance(key, str) or not check_vo(key):
+            continue
+        if not _external_digests_valid(info, check_ext):
             continue
         selected[rel] = info
     while True:
@@ -1093,6 +1168,9 @@ def resolve_lsp_objects(
     cfg: CoqProject,
     shared_cache: Path,
     target_vo_dir: Path | None,
+    *,
+    coqlib: str | None = None,
+    rocq_version: str | None = None,
 ) -> tuple[bool, list[tuple[str, str, str]]]:
     """Resolve consistent `.vo` objects and external maps from `shared_cache` for `root`."""
     if not _is_private_dir(shared_cache):
@@ -1108,6 +1186,8 @@ def resolve_lsp_objects(
         local_set = set()
 
     source_hashes: dict[str, str | None] = {}
+    vo_valid_cache: dict[str, bool] = {}
+    ext_digest_cache: dict[str, str | None] = {}
 
     def source_sha256(rel: str) -> str | None:
         if rel not in source_hashes:
@@ -1117,13 +1197,35 @@ def resolve_lsp_objects(
                 source_hashes[rel] = None
         return source_hashes[rel]
 
+    def vo_valid(key: str) -> bool:
+        if key not in vo_valid_cache:
+            vo_valid_cache[key] = _valid_cached_vo(shared_cache, key)
+        return vo_valid_cache[key]
+
+    def current_ext_digest(ext_path: str) -> str | None:
+        if ext_path not in ext_digest_cache:
+            ext_digest_cache[ext_path] = _current_external_digest(ext_path)
+        return ext_digest_cache[ext_path]
+
+    def consistent(objects: dict[str, object]) -> dict[str, dict]:
+        return _consistent_objects(
+            objects, shared_cache, local_set, vo_valid=vo_valid, ext_digest=current_ext_digest
+        )
+
+    def object_set_rank(objs: dict[str, dict]) -> tuple[int, int]:
+        verified = sum(
+            1 for rel, entry in objs.items()
+            if (cur_sha := source_sha256(rel)) and entry.get("source_sha256") == cur_sha
+        )
+        return verified, len(objs)
+
     chosen: dict | None = None
     chosen_objects: dict[str, dict] = {}
     exact_file = _lsp_index_file(shared_cache, resolved_root)
     exact_rec: dict | None = None
     if exact_file.is_file():
         rec = _load_lsp_record(exact_file)
-        if rec is not None and _record_compatible(rec, cfg):
+        if rec is not None and _record_compatible(rec, cfg, coqlib=coqlib, rocq_version=rocq_version):
             exact_rec = rec
 
     def best_peer_record(required_ext: list | None = None) -> tuple[dict | None, dict[str, dict]]:
@@ -1134,59 +1236,37 @@ def resolve_lsp_objects(
             if path == exact_file:
                 continue
             rec = _load_lsp_record(path)
-            if rec is None or not _record_compatible(rec, cfg):
+            if rec is None or not _record_compatible(rec, cfg, coqlib=coqlib, rocq_version=rocq_version):
                 continue
             if required_ext is not None and _ext_map_set(rec.get("external_maps")) != _ext_map_set(required_ext):
                 continue
-            consistent = _consistent_objects(rec.get("objects", {}), shared_cache, local_set)
-            verified_hits = sum(
-                1 for rel, entry in consistent.items()
-                if entry.get("source_sha256") and source_sha256(rel) == entry.get("source_sha256")
-            )
-            if verified_hits <= 0:
+            matched: dict[str, object] = {
+                rel: entry
+                for rel, entry in rec.get("objects", {}).items()
+                if isinstance(entry, dict)
+                and (cur_sha := source_sha256(rel))
+                and entry.get("source_sha256") == cur_sha
+            }
+            peer_consistent = consistent(matched)
+            if not peer_consistent:
                 continue
-            rank = (verified_hits, float(rec.get("updated_at", 0.0)))
+            rank = (len(peer_consistent), float(rec.get("updated_at", 0.0)))
             if rank > best_rank:
                 best_rank = rank
                 best_rec = rec
-                best_objs = consistent
+                best_objs = peer_consistent
         return best_rec, best_objs
 
     if exact_rec is not None:
         chosen = exact_rec
-        merged: dict[str, object] = dict(exact_rec.get("objects", {}))
+        exact_objs = consistent(exact_rec.get("objects", {}))
         _, peer_objs = best_peer_record(required_ext=exact_rec.get("external_maps"))
-        verified_peer = {
-            rel: entry
-            for rel, entry in peer_objs.items()
-            if (cur_sha := source_sha256(rel)) and entry.get("source_sha256") == cur_sha
-        }
-        for rel, entry in verified_peer.items():
-            existing_entry = merged.get(rel)
-            if not (isinstance(existing_entry, dict) and existing_entry.get("source_sha256") == entry["source_sha256"]):
-                merged[rel] = entry
-        while True:
-            upgraded = False
-            for rel, entry in verified_peer.items():
-                existing_entry = merged.get(rel)
-                if existing_entry is entry or not isinstance(existing_entry, dict):
-                    continue
-                existing_deps = existing_entry.get("deps") or {}
-                peer_deps = entry.get("deps") or {}
-                existing_broken = any(
-                    not isinstance(dep_entry := merged.get(dep), dict) or dep_entry.get("key") != dep_key
-                    for dep, dep_key in existing_deps.items()
-                )
-                peer_matches = all(
-                    isinstance(dep_entry := merged.get(dep), dict) and dep_entry.get("key") == dep_key
-                    for dep, dep_key in peer_deps.items()
-                )
-                if existing_broken and peer_matches:
-                    merged[rel] = entry
-                    upgraded = True
-            if not upgraded:
-                break
-        chosen_objects = _consistent_objects(merged, shared_cache, local_set)
+        if peer_objs:
+            exact_first = consistent({**peer_objs, **exact_objs})
+            peer_first = consistent({**exact_objs, **peer_objs})
+            chosen_objects = max((exact_first, peer_first), key=object_set_rank)
+        else:
+            chosen_objects = exact_objs
     else:
         chosen, chosen_objects = best_peer_record()
 
@@ -1264,8 +1344,22 @@ class Project:
                 "key": key,
                 "source_sha256": hashlib.sha256(staged_src.read_bytes()).hexdigest(),
                 "deps": deps,
+                "external_digests": {
+                    ext_path: digest.hex() for ext_path, digest in self.external_digests(src)
+                },
             }
-        record_lsp_index(self.cache, resolved_root, self.args.maps, self.external_maps, self.coq_args, records)
+        if not records and not self.external_maps:
+            return
+        record_lsp_index(
+            self.cache,
+            resolved_root,
+            self.args.maps,
+            self.external_maps,
+            self.coq_args,
+            records,
+            coqlib=self.coqlib,
+            rocq_version=self._version,
+        )
 
     def _is_external_path(self, path: Path) -> bool:
         if not self._external_dirs or not path.is_absolute():

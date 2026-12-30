@@ -1290,6 +1290,7 @@ class RocqProofTest(ProofCLI):
             "Set Default Timeout 8.\n"
             "Unset Default Timeout.\n"
             "Local Set Default Timeout 5.\n"
+            "Local Export Set Default Timeout 5.\n"
             "Global Set Default Timeout 5.\n"
             "Export Set Default Timeout 5.\n"
             "#[local] Set Default Timeout 5.\n"
@@ -1311,7 +1312,7 @@ class RocqProofTest(ProofCLI):
 
             json_raw = self.invoke("verify", "--static", "--json", ok=False)
             payload = json.JSONDecoder().raw_decode(json_raw[json_raw.index("{"):])[0]
-            self.assertEqual(len(payload["violations"]), 12)
+            self.assertEqual(len(payload["violations"]), 13)
             self.assertTrue(all(v.startswith("DEFAULT_TIMEOUT ") for v in payload["violations"]))
             self.assertEqual(payload["smells"], [])
 
@@ -2456,14 +2457,15 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout)
 
+            coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
             lsp_cache_a = base / "lsp_cache_a"
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
-                cmd_a = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+                cmd_a = lsp.lsp_command(checkout_a, lsp_cache_a, coqlib)
             shared_vo_a = (lsp_cache_a / "shared-vo" / "src").resolve()
             self.assertEqual(
                 cmd_a,
                 [
-                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "rocq-lsp", "--coqlib", coqlib,
                     "-Q", f"{shared_vo_a},Demo",
                     "-Q", f"{ext},ExtLib",
                 ],
@@ -2476,12 +2478,12 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             shutil.copytree(checkout_a, checkout_b)
             lsp_cache_b = base / "lsp_cache_b"
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
-                cmd_b = lsp.lsp_command(checkout_b, lsp_cache_b, "/coqlib")
+                cmd_b = lsp.lsp_command(checkout_b, lsp_cache_b, coqlib)
             shared_vo_b = (lsp_cache_b / "shared-vo" / "src").resolve()
             self.assertEqual(
                 cmd_b,
                 [
-                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "rocq-lsp", "--coqlib", coqlib,
                     "-Q", f"{shared_vo_b},Demo",
                     "-Q", f"{ext},ExtLib",
                 ],
@@ -2496,19 +2498,19 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             (unrelated / "src" / "Other.v").write_text("Inductive Other := mk.\n")
             lsp_cache_u = base / "lsp_cache_u"
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
-                cmd_u = lsp.lsp_command(unrelated, lsp_cache_u, "/coqlib")
-            self.assertEqual(cmd_u, ["rocq-lsp", "--coqlib", "/coqlib"])
+                cmd_u = lsp.lsp_command(unrelated, lsp_cache_u, coqlib)
+            self.assertEqual(cmd_u, ["rocq-lsp", "--coqlib", coqlib])
             self.assertFalse((lsp_cache_u / "shared-vo").exists())
 
             # Explicit --export-vo dir (cache/vo) takes precedence over shared-vo while still forwarding external maps.
             exported_src = (lsp_cache_a / "vo" / "src").resolve()
             exported_src.mkdir(parents=True)
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
-                cmd_exported = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+                cmd_exported = lsp.lsp_command(checkout_a, lsp_cache_a, coqlib)
             self.assertEqual(
                 cmd_exported,
                 [
-                    "rocq-lsp", "--coqlib", "/coqlib",
+                    "rocq-lsp", "--coqlib", coqlib,
                     "-Q", f"{exported_src},Demo",
                     "-Q", f"{ext},ExtLib",
                 ],
@@ -2519,10 +2521,10 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             base_vo_target = Path(os.readlink(shared_vo_a / "Base.vo"))
             base_vo_target.unlink()
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
-                cmd_missing_dep = lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib")
+                cmd_missing_dep = lsp.lsp_command(checkout_a, lsp_cache_a, coqlib)
             self.assertEqual(
                 cmd_missing_dep,
-                ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{ext},ExtLib"],
+                ["rocq-lsp", "--coqlib", coqlib, "-Q", f"{ext},ExtLib"],
             )
             self.assertFalse((lsp_cache_a / "shared-vo").exists())
 
@@ -2530,8 +2532,8 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             proof.prune_cache(shared_cache, max_age_seconds=0, force=True)
             with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(shared_cache), "ROCQ_PROOF_FLAGS": ""}):
                 self.assertEqual(
-                    lsp.lsp_command(checkout_a, lsp_cache_a, "/coqlib"),
-                    ["rocq-lsp", "--coqlib", "/coqlib"],
+                    lsp.lsp_command(checkout_a, lsp_cache_a, coqlib),
+                    ["rocq-lsp", "--coqlib", coqlib],
                 )
 
     def test_cache_dir_env_override_and_scratch_tmpdir_protection(self):
@@ -2825,6 +2827,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             default_cache = default_tmp / f"rocq-proof-{os.getuid()}"
             self.assertTrue(default_cache.is_dir())
 
+            coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
             # 2. Warm isolated custom_cache_1 -> writes owner-only pointer under XDG_CACHE_HOME/rocq-lsp/.cache-pointers.
             run_check(custom_cache_1, extra_flags=["-Q", str(ext), "ExtLib"])
             lsp_cache = base / "lsp_cache"
@@ -2838,11 +2841,11 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 ptr_dir = proof.lsp_pointer_dir()
                 self.assertEqual(ptr_dir.lstat().st_mode & 0o777, 0o700)
                 self.assertEqual(proof.resolve_lsp_pointer(proj), custom_cache_1)
-                cmd_1 = lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                cmd_1 = lsp.lsp_command(proj, lsp_cache, coqlib)
             shared_vo = (lsp_cache / "shared-vo" / "src").resolve()
             self.assertEqual(
                 cmd_1,
-                ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo", "-Q", f"{ext},ExtLib"],
+                ["rocq-lsp", "--coqlib", coqlib, "-Q", f"{shared_vo},Demo", "-Q", f"{ext},ExtLib"],
             )
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_1)
             self.assertEqual(Path(os.readlink(shared_vo / "Main.vo")).parent, custom_cache_1)
@@ -2851,7 +2854,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             run_check(custom_cache_2, extra_flags=["-Q", str(ext), "ExtLib"])
             with patch.dict(os.environ, env_no_cache_dir, clear=False):
                 self.assertEqual(proof.resolve_lsp_pointer(proj), custom_cache_2)
-                cmd_2 = lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                cmd_2 = lsp.lsp_command(proj, lsp_cache, coqlib)
             self.assertEqual(cmd_2, cmd_1)
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_2)
 
@@ -2861,7 +2864,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
                 {**env_no_cache_dir, "ROCQ_PROOF_CACHE_DIR": str(custom_cache_1)},
                 clear=False,
             ):
-                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                lsp.lsp_command(proj, lsp_cache, coqlib)
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, custom_cache_1)
 
             # 5. Corrupted .vo in pointed cache fails object_digest check and falls back to default_cache.
@@ -2871,7 +2874,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             corrupt_target.write_bytes(b"tampered-vo")
             try:
                 with patch.dict(os.environ, env_no_cache_dir, clear=False):
-                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                    lsp.lsp_command(proj, lsp_cache, coqlib)
                 self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
             finally:
                 corrupt_target.write_bytes(saved_bytes)
@@ -2881,7 +2884,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             try:
                 with patch.dict(os.environ, env_no_cache_dir, clear=False):
                     self.assertIsNone(proof.resolve_lsp_pointer(proj))
-                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                    lsp.lsp_command(proj, lsp_cache, coqlib)
                 self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
             finally:
                 os.chmod(custom_cache_2, 0o700)
@@ -2891,7 +2894,7 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             try:
                 with patch.dict(os.environ, env_no_cache_dir, clear=False):
                     self.assertIsNone(proof.resolve_lsp_pointer(proj))
-                    lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                    lsp.lsp_command(proj, lsp_cache, coqlib)
                 self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
             finally:
                 os.chmod(ptr_dir, 0o700)
@@ -2901,14 +2904,14 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             custom_cache_2.symlink_to(custom_cache_1)
             with patch.dict(os.environ, env_no_cache_dir, clear=False):
                 self.assertIsNone(proof.resolve_lsp_pointer(proj))
-                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                lsp.lsp_command(proj, lsp_cache, coqlib)
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
 
             # 9. Deleted pointed cache -> safely falls back to default_cache.
             custom_cache_2.unlink()
             with patch.dict(os.environ, env_no_cache_dir, clear=False):
                 self.assertIsNone(proof.resolve_lsp_pointer(proj))
-                lsp.lsp_command(proj, lsp_cache, "/coqlib")
+                lsp.lsp_command(proj, lsp_cache, coqlib)
             self.assertEqual(Path(os.readlink(shared_vo / "Base.vo")).parent, default_cache)
 
     def test_rocq_lsp_peer_worktree_custom_cache_nonsemantic_args_and_slow_check(self):
@@ -2990,11 +2993,12 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             with patch.dict(os.environ, sym_env, clear=True):
                 self.assertEqual(proof.resolve_lsp_pointer(wt_build), custom_cache)
                 # Peer worktree (never ran rocq-proof itself) discovers custom_cache via peer pointers.
-                self.assertEqual(proof.discover_root(wt_inspect / "src"), wt_inspect)
+                self.assertEqual(lsp.discover_lsp_root(wt_inspect / "src"), wt_inspect)
                 lsp_cache = xdg / "rocq-lsp" / wt_inspect.relative_to(wt_inspect.anchor)
                 lsp_cache.mkdir(parents=True, exist_ok=True)
                 coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
-                cmd = lsp.lsp_command(wt_inspect, lsp_cache, coqlib)
+                rocq_version = subprocess.check_output(["rocq", "--print-version"], text=True).strip()
+                cmd = lsp.lsp_command(wt_inspect, lsp_cache, coqlib, rocq_version=rocq_version)
 
             shared_vo_src = (lsp_cache / "shared-vo" / "src").resolve()
             self.assertEqual(
@@ -3080,9 +3084,269 @@ class CoqProjectConfigUnitTest(unittest.TestCase):
             (wt_inspect / "src" / "ClosedCat.v").write_text(updated_cc)
             run_tool(custom_cache, "verify", "--root", str(wt_build), "-Q", str(ext), "HoTT")
             with patch.dict(os.environ, sym_env, clear=True):
-                lsp.lsp_command(wt_inspect, lsp_cache, coqlib)
+                lsp.lsp_command(wt_inspect, lsp_cache, coqlib, rocq_version=rocq_version)
             self.assertNotEqual(os.readlink(shared_vo_src / "ClosedCat.vo"), old_cc_target)
             self.assertTrue((shared_vo_src / "Main.vo").is_symlink())
+
+    def test_rocq_lsp_peer_filtering_coqlib_version_and_external_vo_digests(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            lsp = importlib.import_module("rocq_lsp")
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            ext = base / "hott"
+            _build_noinit_extlib(ext, logical="HoTT")
+            xdg = base / "xdg_cache"
+            empty_tmp = base / "empty_tmp"
+            empty_tmp.mkdir()
+            cache = base / "cache"
+            cache.mkdir(mode=0o700)
+
+            wt_build = base / "wt_build"
+            (wt_build / "src").mkdir(parents=True)
+            (wt_build / "_CoqProject").write_text("-arg -noinit -arg -indices-matter\n-Q src Presheaf\n")
+            (wt_build / "src" / "ClosedCat.v").write_text(
+                "From HoTT Require Import ExtBase.\nDefinition u_val : Unit := tt.\n"
+            )
+            (wt_build / "src" / "Main.v").write_text(
+                "From HoTT Require Import ExtBase.\nFrom Presheaf Require Import ClosedCat.\n"
+                "Definition main_val : Unit := u_val.\n"
+            )
+            (wt_build / "src" / "Extra.v").write_text(
+                "From HoTT Require Import ExtBase.\nDefinition extra_val : Unit := tt.\n"
+            )
+            (wt_build / "src" / "UseExtra.v").write_text(
+                "From HoTT Require Import ExtBase.\nFrom Presheaf Require Import Extra.\n"
+                "Definition use_extra : Unit := extra_val.\n"
+            )
+
+            wt_peer = base / "wt_peer"
+            shutil.copytree(wt_build, wt_peer)
+            # Diverge Extra.v in peer worktree (ClosedCat.v and Main.v remain identical).
+            (wt_peer / "src" / "Extra.v").write_text(
+                "From HoTT Require Import ExtBase.\nDefinition extra_val : Unit := tt.\n"
+                "Definition extra_other : Unit := tt.\n"
+            )
+
+            def run_tool(*cli_args: str) -> None:
+                env = {
+                    **os.environ,
+                    "XDG_CACHE_HOME": str(xdg),
+                    "ROCQ_PROOF_CACHE_DIR": str(cache),
+                    "ROCQ_PROOF_FLAGS": "",
+                    "ROCQ_PROOF_NO_LSP": "1",
+                }
+                proc = subprocess.run(
+                    [sys.executable, str(TOOL), *cli_args],
+                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+
+            run_tool("verify", "--root", str(wt_build), "-Q", str(ext), "HoTT")
+
+            coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
+            rocq_version = subprocess.check_output(["rocq", "--print-version"], text=True).strip()
+            sym_env = {
+                **{k: v for k, v in os.environ.items() if k not in ("ROCQ_PROOF_CACHE_DIR", "ROCQ_PROOF_FLAGS")},
+                "XDG_CACHE_HOME": str(xdg),
+                "TMPDIR": str(empty_tmp),
+            }
+            lsp_cache = base / "lsp_peer"
+
+            # 1. exact_rec is None: peer worktree receives ONLY source_sha256-matched objects
+            #    (ClosedCat.vo, Main.vo) and NEVER mismatched Extra.vo or its consumer UseExtra.vo.
+            with patch.dict(os.environ, sym_env, clear=True):
+                cmd = lsp.lsp_command(wt_peer, lsp_cache, coqlib, rocq_version=rocq_version)
+            shared_vo_src = (lsp_cache / "shared-vo" / "src").resolve()
+            self.assertIn(f"{shared_vo_src},Presheaf", cmd)
+            self.assertTrue((shared_vo_src / "ClosedCat.vo").is_symlink())
+            self.assertTrue((shared_vo_src / "Main.vo").is_symlink())
+            self.assertFalse((shared_vo_src / "Extra.vo").exists())
+            self.assertFalse((shared_vo_src / "UseExtra.vo").exists())
+
+            # 2. Different coqlib or rocq_version rejects cached objects and external maps.
+            with patch.dict(os.environ, sym_env, clear=True):
+                cmd_bad_coqlib = lsp.lsp_command(wt_build, lsp_cache, "/other/coqlib", rocq_version=rocq_version)
+                cmd_bad_ver = lsp.lsp_command(wt_build, lsp_cache, coqlib, rocq_version="9.9.9 4.14.2")
+            self.assertEqual(cmd_bad_coqlib, ["rocq-lsp", "--coqlib", "/other/coqlib"])
+            self.assertEqual(cmd_bad_ver, ["rocq-lsp", "--coqlib", coqlib])
+            self.assertFalse((lsp_cache / "shared-vo").exists())
+
+            # 3. In-place external .vo rebuild invalidates old cached .vo objects and prevents mixing.
+            (ext / "ExtBase.v").write_text(
+                (ext / "ExtBase.v").read_text() + "Definition ext_added : Unit := tt.\n"
+            )
+            subprocess.run(
+                ["rocq", "compile", "-q", "-Q", str(ext), "HoTT", "-noinit", "-indices-matter", str(ext / "ExtBase.v")],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            with patch.dict(os.environ, sym_env, clear=True):
+                cmd_stale_ext = lsp.lsp_command(wt_build, lsp_cache, coqlib, rocq_version=rocq_version)
+            self.assertEqual(cmd_stale_ext, ["rocq-lsp", "--coqlib", coqlib, "-Q", f"{ext},HoTT"])
+            self.assertFalse((lsp_cache / "shared-vo").exists())
+
+            # Rebuild ONLY ClosedCat.v against the updated external HoTT; Main.vo (old HoTT) must NOT mix in.
+            run_tool("verify", str(wt_build / "src" / "ClosedCat.v"), "-Q", str(ext), "HoTT")
+            with patch.dict(os.environ, sym_env, clear=True):
+                cmd_partial_new = lsp.lsp_command(wt_build, lsp_cache, coqlib, rocq_version=rocq_version)
+            self.assertIn(f"{shared_vo_src},Presheaf", cmd_partial_new)
+            self.assertTrue((shared_vo_src / "ClosedCat.vo").is_symlink())
+            self.assertFalse((shared_vo_src / "Main.vo").exists())
+
+    def test_rocq_lsp_exact_peer_eviction_and_multileaf_nonsemantic_args(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            lsp = importlib.import_module("rocq_lsp")
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            xdg = base / "xdg_cache"
+            cache = base / "cache"
+            cache.mkdir(mode=0o700)
+
+            wt_inspect = base / "wt_inspect"
+            (wt_inspect / "src").mkdir(parents=True)
+            (wt_inspect / "_CoqProject").write_text("-Q src Demo\n")
+            (wt_inspect / "src" / "LeafA.v").write_text("Definition a_val : nat := 1.\n")
+            (wt_inspect / "src" / "LeafB.v").write_text("Definition b_val : nat := 2.\n")
+            (wt_inspect / "src" / "Main.v").write_text(
+                "From Demo Require Import LeafA LeafB.\nDefinition total : nat := a_val + b_val.\n"
+            )
+            wt_build = base / "wt_build"
+            shutil.copytree(wt_inspect, wt_build)
+
+            def run_tool(*cli_args: str) -> None:
+                env = {
+                    **os.environ,
+                    "XDG_CACHE_HOME": str(xdg),
+                    "ROCQ_PROOF_CACHE_DIR": str(cache),
+                    "ROCQ_PROOF_FLAGS": "",
+                    "ROCQ_PROOF_NO_LSP": "1",
+                }
+                proc = subprocess.run(
+                    [sys.executable, str(TOOL), *cli_args],
+                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+
+            coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
+            rocq_version = subprocess.check_output(["rocq", "--print-version"], text=True).strip()
+            lsp_cache = base / "lsp_cache"
+            shared_vo_src = (lsp_cache / "shared-vo" / "src").resolve()
+
+            # (a) Evicted exact_rec .vo objects recover from valid peer objects in the same cache.
+            run_tool("verify", "--root", str(wt_inspect))
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache), "ROCQ_PROOF_FLAGS": ""}):
+                lsp.lsp_command(wt_inspect, lsp_cache, coqlib, rocq_version=rocq_version)
+            evict_targets = [
+                Path(os.readlink(shared_vo_src / name)) for name in ("LeafA.vo", "LeafB.vo", "Main.vo")
+            ]
+            # Build peer with a non-semantic --arg so peer produces distinct cache keys.
+            run_tool("verify", "--root", str(wt_build), "--arg", "-w", "--arg", "-all")
+            for vo in evict_targets:
+                vo.unlink(missing_ok=True)
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_evicted = lsp.lsp_command(wt_inspect, lsp_cache, coqlib, rocq_version=rocq_version)
+            self.assertIn(f"{shared_vo_src},Demo", cmd_evicted)
+            for name in ("LeafA.vo", "LeafB.vo", "Main.vo"):
+                self.assertTrue((shared_vo_src / name).is_symlink())
+                self.assertTrue((shared_vo_src / name).exists())
+
+            # (b) Multi-leaf dependency with non-semantic --arg difference: wt_inspect has normal build,
+            #     LeafA.v changes in both checkouts, wt_build rebuilds all 3 with --arg -w --arg -all.
+            run_tool("verify", "--root", str(wt_inspect))
+            updated_a = "Definition a_val : nat := 10.\n"
+            (wt_inspect / "src" / "LeafA.v").write_text(updated_a)
+            (wt_build / "src" / "LeafA.v").write_text(updated_a)
+            run_tool("verify", "--root", str(wt_build), "--arg", "-w", "--arg", "-all")
+            with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache), "ROCQ_PROOF_FLAGS": ""}):
+                cmd_multi = lsp.lsp_command(wt_inspect, lsp_cache, coqlib, rocq_version=rocq_version)
+            self.assertIn(f"{shared_vo_src},Demo", cmd_multi)
+            for name in ("LeafA.vo", "LeafB.vo", "Main.vo"):
+                self.assertTrue((shared_vo_src / name).is_symlink(), f"missing {name}")
+
+    def test_rocq_lsp_discover_root_stops_at_rocqproject_and_peer_pointer_security(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            proof = importlib.import_module("rocq_proof")
+            lsp = importlib.import_module("rocq_lsp")
+
+        with tempfile.TemporaryDirectory(dir=os.getenv("SCRATCH_DIR")) as ws:
+            base = Path(ws).resolve()
+            # 1. Nested _RocqProject under a parent _CoqProject must stop at _RocqProject.
+            parent = base / "parent"
+            (parent / "src").mkdir(parents=True)
+            (parent / "_CoqProject").write_text("-Q src ParentDemo\n")
+            sub = parent / "sub"
+            nested = sub / "theories"
+            nested.mkdir(parents=True)
+            (sub / "_RocqProject").write_text("-Q theories SubDemo\n")
+
+            self.assertEqual(lsp.discover_lsp_root(nested), sub)
+            self.assertEqual(lsp.discover_lsp_root(sub), sub)
+            self.assertEqual(lsp.discover_lsp_root(parent / "src"), parent)
+
+            xdg = base / "xdg_cache"
+            exec_calls = []
+            with (
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg), "ROCQ_PROOF_FLAGS": ""}),
+                patch.object(Path, "cwd", return_value=nested),
+                patch.object(subprocess, "check_output", side_effect=["/coqlib\n", "9.1.0 4.14.2\n"]),
+                patch.object(os, "chdir"),
+                patch.object(os, "execvp", side_effect=lambda exe, argv: exec_calls.append((exe, argv))),
+            ):
+                lsp.main()
+            self.assertEqual(exec_calls, [("rocq-lsp", ["rocq-lsp", "--coqlib", "/coqlib"])])
+
+            # 2. Peer pointer security boundaries: symlink, mode 0644, unsafe 0755 cache, deleted cache, malformed JSON.
+            ptr_dir = xdg / "rocq-lsp" / ".cache-pointers"
+            ptr_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            valid_cache = base / "valid_cache"
+            valid_cache.mkdir(mode=0o700)
+            unsafe_cache = base / "unsafe_cache"
+            unsafe_cache.mkdir(mode=0o755)
+            deleted_cache = base / "deleted_cache"
+            real_target = base / "real_ptr.json"
+
+            def write_ptr(path: Path, root_path: Path, cache_path: Path, ts: float, mode: int = 0o600) -> None:
+                path.write_text(json.dumps({
+                    "version": proof.LSP_POINTER_VERSION,
+                    "root": str(root_path),
+                    "cache_dir": str(cache_path),
+                    "updated_at": ts,
+                }))
+                os.chmod(path, mode)
+
+            write_ptr(ptr_dir / "valid.json", parent, valid_cache, 100.0)
+            write_ptr(ptr_dir / "unsafe_mode.json", base / "r1", valid_cache, 200.0, mode=0o644)
+            write_ptr(ptr_dir / "unsafe_dir.json", base / "r2", unsafe_cache, 300.0)
+            write_ptr(ptr_dir / "deleted.json", base / "r3", deleted_cache, 400.0)
+            (ptr_dir / "malformed.json").write_text("{not-json")
+            os.chmod(ptr_dir / "malformed.json", 0o600)
+            write_ptr(real_target, base / "r4", valid_cache, 500.0)
+            (ptr_dir / "symlink.json").symlink_to(real_target)
+
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg), "ROCQ_PROOF_CACHE_DIR": ""}, clear=False):
+                peers = proof._peer_lsp_pointers(ptr_dir / "exclude.json")
+            self.assertEqual(peers, [valid_cache])
+
+            # 3. _pointer_has_objects requires at least one real non-empty .vo file on disk.
+            fake_key = "a" * 64
+            proof.record_lsp_index(
+                valid_cache,
+                parent,
+                [("-Q", "src", "ParentDemo")],
+                [("-Q", str(base), "Ext")],
+                [],
+                {},
+                coqlib="/coqlib",
+                rocq_version="9.1.0 4.14.2",
+            )
+            idx_file = proof._lsp_index_file(valid_cache, parent)
+            data = json.loads(idx_file.read_text())
+            data["objects"] = {"src/A.v": {"key": fake_key, "source_sha256": "0" * 64, "deps": {}, "external_digests": {}}}
+            idx_file.write_text(json.dumps(data))
+            self.assertFalse(proof._pointer_has_objects(valid_cache, parent.resolve()))
+            (valid_cache / f"{fake_key}.vo").write_bytes(b"vo-bytes")
+            self.assertTrue(proof._pointer_has_objects(valid_cache, parent.resolve()))
 
 
 class CoqProjectExternalLibCLITest(ProofCLI):

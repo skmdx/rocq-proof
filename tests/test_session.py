@@ -814,11 +814,12 @@ class SessionTest(ProofCLI):
         self.assertIn("sessions: 1 active (", status_live)
         self.assertIn("0 stale (0.0 MB)", status_live)
 
+        coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
         lsp_cache = self.root / "lsp-cache"
         with patch.dict(os.environ, {"ROCQ_PROOF_CACHE_DIR": str(cache), "ROCQ_PROOF_FLAGS": ""}):
-            cmd = lsp.lsp_command(self.root, lsp_cache, "/coqlib")
+            cmd = lsp.lsp_command(self.root, lsp_cache, coqlib)
         shared_vo = (lsp_cache / "shared-vo").resolve()
-        self.assertEqual(cmd, ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo"])
+        self.assertEqual(cmd, ["rocq-lsp", "--coqlib", coqlib, "-Q", f"{shared_vo},Demo"])
         self.assertTrue((shared_vo / "Base.vo").is_symlink())
 
         # After SIGKILL, clean --status sees 1 stale session and clean --stale-sessions removes only it.
@@ -872,6 +873,7 @@ class SessionTest(ProofCLI):
 
             # 3. Warm daemon hit in cache_a refreshes pointer back to cache_a and indexes cached Example.vo.
             self.assertIn("checked Example.v (rocq-lsp)", invoke_with_cache(cache_a, "check", "Example.v"))
+            coqlib = subprocess.check_output(["rocq", "c", "-where"], text=True).strip()
             with patch.dict(
                 os.environ,
                 {"XDG_CACHE_HOME": str(xdg), "ROCQ_PROOF_FLAGS": ""},
@@ -880,9 +882,9 @@ class SessionTest(ProofCLI):
                 os.environ.pop("ROCQ_PROOF_CACHE_DIR", None)
                 self.assertEqual(proof.resolve_lsp_pointer(self.root), cache_a)
                 lsp_cache = self.root / "lsp-warm-cache"
-                cmd = lsp.lsp_command(self.root, lsp_cache, "/coqlib")
+                cmd = lsp.lsp_command(self.root, lsp_cache, coqlib)
             shared_vo = (lsp_cache / "shared-vo").resolve()
-            self.assertEqual(cmd, ["rocq-lsp", "--coqlib", "/coqlib", "-Q", f"{shared_vo},Demo"])
+            self.assertEqual(cmd, ["rocq-lsp", "--coqlib", coqlib, "-Q", f"{shared_vo},Demo"])
             self.assertEqual(Path(os.readlink(shared_vo / "Example.vo")).parent, cache_a)
         finally:
             invoke_with_cache(cache_a, "stop", "--all")
